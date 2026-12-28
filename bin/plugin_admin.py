@@ -22,7 +22,7 @@ def private_pins(stage, source, skills, plugin_root):
             continue
         if not name or (skills and name not in skills):
             continue
-        require(name not in incoming, f"Skill repetida na origem: {name}")
+        require(name not in incoming, f"Duplicate skill in source: {name}")
         incoming[name] = dict(source=source, sourceType="github", skillPath=path,
                               commit=head, computedHash=discovery.digest(repo, files, path))
     return {"version": 2, "skills": incoming}
@@ -30,17 +30,17 @@ def private_pins(stage, source, skills, plugin_root):
 
 def add(groups, source, name, skills, plugin_root=None, resources=None, private=False):
     require(source and re.fullmatch(r"[a-zA-Z0-9_][\w-]*/[\w-][\w.-]*", source),
-            "Indica uma origem GitHub no formato autor/repositório.")
+            "Specify a GitHub source as owner/repository.")
     owner, repo = source.split("/")
     name = name or re.sub("[_.]+", "-", (owner if repo == "skills" else repo).lower())
-    require(name != "standalone" and re.fullmatch(r"[a-z0-9][a-z0-9-]*", name), f"Nome de plugin inválido: {name}")
+    require(name != "standalone" and re.fullmatch(r"[a-z0-9][a-z0-9-]*", name), f"Invalid plugin name: {name}")
     root = groups.root
     folder = root / "capabilities/plugins" / name
-    require(not installation.present(folder), f"Já existe {folder}")
+    require(not installation.present(folder), f"Already exists: {folder}")
     require(not any((item["repo"] or "").lower() == source.lower() for item in groups.items.values()),
-            "Origem já registada. Usa plugins update para consultar novas versões.")
+            "Source already registered. Use plugins update to check for new versions.")
     require(all(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", s) for s in skills),
-            "Nome de skill inválido.")
+            "Invalid skill name.")
     with installation.changes(root) as tx:
         stage = tx.stage
         if private:
@@ -52,15 +52,15 @@ def add(groups, source, name, skills, plugin_root=None, resources=None, private=
         incoming = skill_sources.locked(lock, groups.local_skills)
         require(incoming and (not skills or set(incoming) == set(skills))
                 and all(v["source"].lower() == source.lower() for v in incoming.values()),
-                "A origem ou a seleção devolvida não corresponde ao pedido.")
+                "The returned source or selection does not match the request.")
         pins = {skill_sources.new_key(groups.entries, name, s): spec for s, spec in incoming.items()}
         if private:
             skill_sources.download(stage, incoming, {source})
         for skill in incoming:
             path = stage / ".agents/skills" / skill
-            require(path.resolve() == path and (path / "SKILL.md").is_file(), f"Falta {skill}")
+            require(path.resolve() == path and (path / "SKILL.md").is_file(), f"Missing {skill}")
             skill_sources.tree_id(path)
-        require(groups.unchanged() and not installation.present(folder), "O catálogo mudou.")
+        require(groups.unchanged() and not installation.present(folder), "The catalog changed.")
         manifest = {"skills": {"source": "github", "repo": next(iter(incoming.values()))["source"],
                                "include": sorted(incoming)}}
         if private:
@@ -75,12 +75,12 @@ def add(groups, source, name, skills, plugin_root=None, resources=None, private=
         tx.write(folder / "agent-home.json", manifest)
         tx.write(root / "skills-lock.json", {"skills": dict(sorted({**groups.entries, **pins}.items())),
                                              "version": 2})
-    print(f"Preparado {name} com {len(incoming)} skills. Revê o manifesto e as versões antes de ativar.")
+    print(f"Prepared {name} with {len(incoming)} skills. Review the manifest and versions before activation.")
 
 
 def remove(groups, name, home):
     root, item = groups.root, groups.items[name]
-    require(item["source"] != "local", "As skills próprias são geridas pelo Git do Agent Home.")
+    require(item["source"] != "local", "Manage local skills in your Agent Home configuration repository.")
     config = copy.deepcopy(groups.config)
     docs = {root / "contexts" / scope / "config.json": copy.deepcopy(doc)
             for scope, doc in groups.contexts.items()}
@@ -110,7 +110,7 @@ def remove(groups, name, home):
     # Preserva o plugin inteiro, incluindo instruções e qualquer conteúdo local.
     _, state, moves, _, unlink, _, _ = installation.plan(groups, groups.config, home,
                                                        plugin=name, removing=True)
-    require(groups.unchanged(), "O catálogo mudou.")
+    require(groups.unchanged(), "The catalog changed.")
     backup = installation.archive(root)
     with installation.changes(root) as tx:
         for path in unlink:
@@ -134,6 +134,6 @@ def remove(groups, name, home):
             tx.write(root / "skills-lock.json", {"skills": entries, "version": 2})
         updated = plugins.Catalog(root, config, groups.index, dict(version=2, skills=entries))
         installation.native_plan(updated, home).apply(tx)
-    print(f"Guardado em {backup / name}. Revê as alterações antes de publicar.")
+    print(f"Saved to {backup / name}. Review changes before publishing.")
     if item["mcps"]:
-        print("Confirma os MCPs no T3. A configuração remota permanece inalterada.")
+        print("Check MCP servers in T3. Remote settings are unchanged.")

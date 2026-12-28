@@ -15,7 +15,7 @@ def present(path):
 
 
 def directory(path):
-    require(path.resolve() == path, f"Diretório redirecionado: {path}")
+    require(path.resolve() == path, f"Redirected directory: {path}")
     return path
 
 
@@ -31,7 +31,7 @@ class Changes:
 
     def move(self, src, dest):
         directory(dest.parent).mkdir(parents=True, exist_ok=True)
-        require(not present(dest), f"Destino ocupado: {dest}")
+        require(not present(dest), f"Destination already in use: {dest}")
         src.rename(dest)
         self.undo.append((dest, src))
 
@@ -85,7 +85,7 @@ def managed_links(groups, home):
     receipt = directory(root / ".local/managed-links.json")
     previous = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
     require(isinstance(previous, dict) and all(isinstance(v, str) for v in previous.values()),
-            "Revê o registo das ligações locais.")
+            "Check the local link registry.")
     folders, _ = destinations(groups.config, home, groups.config["harnesses"])
     current = {}
     for folder, separator in folders.items():
@@ -107,19 +107,19 @@ def destinations(config, home, harnesses):
     folders, rules = {}, set()
     for name in harnesses or config["active"]:
         spec = config["harnesses"].get(name)
-        require(spec is not None, f"Harness desconhecido: {name}")
+        require(spec is not None, f"Unknown harness: {name}")
         for key in ("skills", "rules"):
             if key in spec:
                 path = Path(spec[key])
                 require(path.parts and not path.is_absolute() and ".." not in path.parts,
-                        f"Caminho inválido: {path}")
+                        f"Invalid path: {path}")
                 if key == "rules":
                     rules.add(home / path)
                 else:
                     separator = spec.get("skillSeparator")
                     configured = folders.setdefault(home / path, separator)
                     require(separator in (None, ":", "_") and configured == separator,
-                            f"Separador de skill inválido ou incompatível em {path}")
+                            f"Invalid or incompatible skill separator in {path}")
     return folders, rules
 
 
@@ -156,7 +156,7 @@ def plan(groups, config, home, harnesses=(), plugin=None, removing=False, *, def
         if present(path):
             current = target(path)
             require(current and (current == source or str(current) == previous_links.get(str(path))),
-                    f"Preservado destino ocupado: {path}")
+                    f"Kept occupied destination: {path}")
             if current != source or key in groups.excluded or not source.is_dir():
                 unlink.add(path)
                 if key not in groups.excluded and source.is_dir():
@@ -166,7 +166,7 @@ def plan(groups, config, home, harnesses=(), plugin=None, removing=False, *, def
     if not plugin:
         for path in rules - {deferred_rule}:
             src = root / "AGENTS.md"
-            require(src.is_file(), f"Falta {src}")
+            require(src.is_file(), f"Missing {src}")
             if path.resolve() == src or (path.is_file() and src.read_bytes() in path.read_bytes()):
                 continue
             directory(path.parent)
@@ -175,7 +175,7 @@ def plan(groups, config, home, harnesses=(), plugin=None, removing=False, *, def
         # Após um pull, remove da descoberta as skills retiradas noutra máquina.
         for skill in state.keys() - groups.owners.keys():
             owner = state[skill].get("plugin")
-            require(owner, f"Revê o registo antigo de {skill} antes de a retirar.")
+            require(owner, f"Review the old record for {skill} before removing it.")
             dest = root / "capabilities/plugins" / owner / "skills" / skill_sources.short(skill)
             retired[skill] = skill_sources.existing(root, skill, state[skill], dest)
             chosen.add(skill)
@@ -211,10 +211,10 @@ def plan(groups, config, home, harnesses=(), plugin=None, removing=False, *, def
             if current is not None:
                 require((current in (src, previous) or str(current) == previous_links.get(str(path)))
                         and current != path,
-                        f"Preservada ligação alheia: {path}")
+                        f"Kept unrelated link: {path}")
                 unlink.add(path)
             elif present(path):
-                raise ValueError(f"Preservado destino ocupado: {path}")
+                raise ValueError(f"Kept occupied destination: {path}")
             if wanted:
                 links[path] = src
     resources = {} if removing else skill_sources.resource_plan(groups, plugin)
@@ -330,7 +330,7 @@ def install(groups, config, home, harnesses, apply, check, plugin=None):
             for issue in issues.values():
                 print(issue, file=sys.stderr)
         require(groups.unchanged() and plan(*args) == first,
-                "A instalação mudou durante a preparação. Repete a operação.")
+                "Installation changed during preparation. Try again.")
         apply_plan(tx, groups, first, downloads, shared)
         if refresh:
             native = native_plan(groups, home, harnesses)

@@ -19,11 +19,11 @@ def validate(groups, key, harness, *, skip_missing=False):
         # Claude e Codex usam o instalador externo. As vistas adaptam só os nomes declarados.
         source = groups.linked[key]
         require(harness == "opencode" and installation.target(folder / "skills") == source,
-                f"Revê a instalação externa de {key}.")
+                f"Check the external installation of {key}.")
         for name in groups.linked_views[key]:
             path = source / name
             require(path.is_dir() and not path.is_symlink() and (path / "SKILL.md").is_file(),
-                    f"Skill externa inválida em {key}.")
+                    f"Invalid external skill in {key}.")
             tree_id(path)
         return folder, {}
     docs, issues = groups.verified_plugin(key) if item["source"] == "github" else ({}, {})
@@ -32,18 +32,18 @@ def validate(groups, key, harness, *, skip_missing=False):
     require(not issues, " ".join(issues.values()))
     # Um plugin nativo descobre a pasta inteira. Não publiques entradas fora da seleção.
     require({p.name for p in (folder / "skills").iterdir()} == {short(s) for s in item["skills"]},
-            f"Seleção de skills divergente em {key}.")
+            f"Skill selection mismatch in {key}.")
     allowed = {"agent-home.json", "skills", ".codex-plugin", ".claude-plugin"}
     if item["instructions"]:
         allowed.add("instructions.md")
     for resource in groups.resources.get(key, {}).get("resources", []):
         require(resource in ("agents", "references", "scripts", "assets"),
-                f"Recurso nativo por rever em {key}: {resource}")
+                f"Review native resource in {key}: {resource}")
         allowed.add(resource)
-    require(all(p.name in allowed for p in folder.iterdir()), f"Conteúdo nativo por rever em {key}.")
+    require(all(p.name in allowed for p in folder.iterdir()), f"Review native content in {key}.")
     if "agents" in allowed:
         require({p.name for p in (folder / "agents").iterdir()} == {name + ".md" for name in docs},
-                f"Seleção de agentes divergente em {key}.")
+                f"Agent selection mismatch in {key}.")
     tree_id(folder)  # Inclui skills locais e recusa links, sockets e outros tipos especiais.
     if harness != "opencode":
         manifest = folder / f".{harness}-plugin/plugin.json"
@@ -53,12 +53,12 @@ def validate(groups, key, harness, *, skip_missing=False):
                 and set(manifest.parent.iterdir()) == {manifest} and set(data) <= {
             "name", "version", "description", "author", "license", "keywords", "interface", "skills"
         } and data.get("skills", "./skills/") == "./skills/",
-                f"Manifesto nativo inválido em {key}.")
+                f"Invalid native manifest in {key}.")
     return folder, docs
 
 
 def sources(groups, target, harness):
-    require(harness in groups.active, f"Harness inativo nesta máquina: {harness}")
+    require(harness in groups.active, f"Inactive harness on this machine: {harness}")
     for key, skills, agents, _ in groups.selected(target, linked=harness == "opencode"):
         item = groups.items[key]
         if not skills and not agents:  # MCPs, instruções e instalações externas usam o gestor de origem.
@@ -109,11 +109,11 @@ def filtered(folder, skills, docs, harness, stage, home):
     market = "agent-home-" + digest
     cache = installation.directory(home / "plugins/cache" / market / key)
     version = json.loads(files[manifest])["version"]
-    require(Path(version).name == version and version != "..", f"Versão nativa inválida em {key}.")
+    require(Path(version).name == version and version != "..", f"Invalid native version in {key}.")
     dest = installation.directory(cache / version)
     if not installation.present(dest):
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        require(not any(cache.iterdir()), f"Revê a cache nativa de {key}.")
+        require(not any(cache.iterdir()), f"Check the native cache for {key}.")
         with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
             candidate = Path(tmp) / version
             populate(candidate)
@@ -123,7 +123,7 @@ def filtered(folder, skills, docs, harness, stage, home):
             and {p.name for p in dest.iterdir()} == {".codex-plugin", "skills", *(n for n in links if "/" not in n)}
             and {p.name for p in installation.directory(dest / "skills").iterdir()} == set(skills)
             and all(installation.target(dest / k) == v for k, v in links.items()),
-            f"Cache nativa divergente em {cache}. Preservada.")
+            f"Native cache mismatch at {cache}. Kept the existing cache.")
     return dest, ["-c", f"plugins.{key}@{market}.enabled=true"]
 
 
@@ -134,16 +134,16 @@ def codex_plugin(folder, home):
     data = (folder / manifest).read_bytes()
     version = json.loads(data)["version"]
     require(isinstance(version, str) and version and Path(version).name == version and version != "..",
-            f"Versão nativa inválida em {folder.name}.")
+            f"Invalid native version in {folder.name}.")
     dest = installation.directory(cache / version)
     links = {p.name: p for p in folder.iterdir() if p.is_dir() and not p.name.startswith(".")}
     if dest.is_dir() and not (dest / "skills").is_symlink():
         require(set(cache.iterdir()) == {dest} and tree_id(dest) == tree_id(folder),
-                f"Cache nativa divergente em {cache}. Preservada.")
+                f"Native cache mismatch at {cache}. Kept the existing cache.")
         return ["-c", f"plugins.{folder.name}@agent-home-local.enabled=true"]
     if not installation.present(dest):
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        require(not any(cache.iterdir()), f"Revê a cache nativa de {folder.name}.")
+        require(not any(cache.iterdir()), f"Check the native cache for {folder.name}.")
         with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
             stage = Path(tmp).resolve() / version
             (stage / manifest.parent).mkdir(parents=True)
@@ -155,7 +155,7 @@ def codex_plugin(folder, home):
             and set((dest / manifest.parent).iterdir()) == {dest / manifest}
             and {p.name for p in dest.iterdir()} == set(links) | {".codex-plugin"}
             and all(installation.target(dest / k) == v for k, v in links.items()),
-            f"Cache nativa divergente em {cache}. Preservada.")
+            f"Native cache mismatch at {cache}. Kept the existing cache.")
     return ["-c", f"plugins.{folder.name}@agent-home-local.enabled=true"]
 
 
@@ -178,7 +178,7 @@ def opencode_skills(folder, stage, separator):
         found = [i for i, line in enumerate(lines) if line.startswith("name:")]
         match = PROFILE_NAME.fullmatch(lines[found[0]]) if len(found) == 1 else None
         require(header.startswith("---\n") and end and match and match[2] == src.name,
-                f"Nome de skill inválido em {file}")
+                f"Invalid skill name in {file}")
         lines[found[0]] = f"name: {name}"
         # Mantém as referências entre skills irmãs, incluindo fragmentos Markdown.
         body = re.sub(r"(?<=\]\(\.\./)([\w-]+)(?=/)", lambda m: names.get(m[0], m[0]), body)
@@ -202,7 +202,7 @@ def prepare(groups, target, harness, stage):
     overrides = {}
     if configured:
         require(not installation.native_plan(groups, Path.home().resolve(), [harness]),
-                "Plugins nativos desatualizados. Revê agent-home install.")
+                "Native plugins are out of date. Review agent-home install.")
         from native_plugins import selection, SUFFIX
         public = selection(groups)
     for folder, skills, docs, full in candidates:
@@ -236,8 +236,8 @@ def prepare(groups, target, harness, stage):
                 command.extend(["-c", f"agents.{name}.description=" + json.dumps(summary or name, ensure_ascii=False),
                                 "-c", f"agents.{name}.config_file=" + json.dumps(str(config), ensure_ascii=False)])
         return command, env
-    require(harness == "opencode", "Harness sem adaptador nativo.")
-    require(not os.environ.get("OPENCODE_CONFIG_DIR"), "Já existe um OPENCODE_CONFIG_DIR nesta sessão.")
+    require(harness == "opencode", "No native adapter for this harness.")
+    require(not os.environ.get("OPENCODE_CONFIG_DIR"), "OPENCODE_CONFIG_DIR is already set in this session.")
     separator = groups.config["harnesses"][harness].get("skillSeparator", ":")
     paths = [opencode_skills(folder, stage, separator) for folder, _ in selected]
     (stage / "opencode.json").write_text(json.dumps(dict(skills=paths)))

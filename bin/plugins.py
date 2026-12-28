@@ -13,7 +13,7 @@ from capabilities import names, require
 
 
 def skill_id(plugin, skill, separator=":"):
-    require(separator in (":", "_"), f"Separador de skill inválido: {separator}")
+    require(separator in (":", "_"), f"Invalid skill separator: {separator}")
     return f"{plugin}{separator}{skill_sources.short(skill)}"
 
 
@@ -55,33 +55,33 @@ def parse_profile(data, key, profile):
     fields = [line for line in lines if re.match(r"^name[ \t]*:", line)]
     match = PROFILE_NAME.fullmatch(fields[0]) if len(fields) == 1 else None
     require(header.startswith("---\n") and sep and match and match[2] == profile and body.strip(),
-            f"Perfil inválido em {key}: {profile}")
+            f"Invalid profile in {key}: {profile}")
     return " ".join(description_lines(lines).split()), body.strip()
 
 
 def server(spec):
     """Só referências a variáveis, sem credenciais nos manifestos."""
-    require(isinstance(spec, dict), "MCP inválido")
+    require(isinstance(spec, dict), "Invalid MCP server")
     if "url" in spec:
-        require(isinstance(spec["url"], str), "URL MCP inválido")
+        require(isinstance(spec["url"], str), "Invalid MCP URL")
         url = urlsplit(spec["url"])
         if "oauth" in spec:
             oauth = spec["oauth"]
             require(isinstance(oauth, dict) and set(oauth) == {"clientId"} and
                     isinstance(oauth["clientId"], str) and re.fullmatch(r"[a-zA-Z0-9._-]+", oauth["clientId"]),
-                    "Declara apenas o identificador público do cliente OAuth.")
+                    "Specify only the public OAuth client ID.")
         require(set(spec) <= {"url", "headers", "oauth"} and url.scheme == "https" and url.hostname
-                and url.username is None and not url.query and not url.fragment, "URL MCP inválido")
+                and url.username is None and not url.query and not url.fragment, "Invalid MCP URL")
         fields = spec.get("headers", {})
     else:
         require(set(spec) <= {"command", "args", "env", "enabled"} and
                 isinstance(spec.get("enabled", True), bool) and isinstance(spec.get("command"), str)
                 and spec["command"] and isinstance(spec.get("args", []), list)
-                and all(isinstance(s, str) for s in spec.get("args", [])), "Comando MCP inválido")
+                and all(isinstance(s, str) for s in spec.get("args", [])), "Invalid MCP command")
         fields = spec.get("env", {})
     require(isinstance(fields, dict) and all(isinstance(v, str) and
             re.fullmatch(r"(?:Bearer )?\$\{[A-Za-z_][A-Za-z_0-9]*\}", v)
-            for v in fields.values()), "Usa referências a variáveis para headers e env.")
+            for v in fields.values()), "Use environment variable references for headers and env.")
     return spec
 
 
@@ -90,11 +90,11 @@ def resource_spec(selection, entries):
     require(isinstance(root, str) and re.fullmatch(r"[\w-]+(?:/[\w-]+)*", root)
             and resources and all(skill_sources.resource_name(n) for n in resources)
             and len({n.lower() for n in resources}) == len(resources),
-            "Indica uma raiz relativa e pastas de recursos distintas, fora de skills.")
+            "Specify a relative root and distinct resource directories outside skills.")
     commits = {spec["commit"] for spec in entries.values()}
     require(len(commits) == 1 and all(re.fullmatch(re.escape(root) + r"/skills/[\w-]+/SKILL\.md",
                                                    spec["skillPath"]) for spec in entries.values()),
-            "As skills com recursos partilhados têm de estar na mesma raiz e revisão.")
+            "Skills with shared resources must use the same root and revision.")
     spec = dict(root=root, resources=sorted(resources), repo=selection["repo"], commit=commits.pop())
     if selection.get("private"):
         spec["private"] = True
@@ -108,7 +108,7 @@ class Catalog:
         self.manifests = {}
         self.entries = skill_sources.locked(lock)
         self.local_skills = set()
-        require("plugins" not in config, "Usa capabilities no config.json global e nos contextos.")
+        require("plugins" not in config, "Use capabilities in the global and context config.json files.")
         self.index = index
         self.contexts = caps.contexts(root, index)
         self.scopes = {"global": config.get("capabilities", {})}
@@ -130,33 +130,33 @@ class Catalog:
         for path in sorted((root / "capabilities/plugins").glob("*/agent-home.json")):
             name = path.parent.name
             require(name != "standalone" and path.resolve() == path and re.fullmatch(r"[a-z0-9][a-z0-9-]*", name),
-                    f"Manifesto inválido: {path}")
+                    f"Invalid manifest: {path}")
             spec = json.loads(path.read_bytes())
             self.manifests[path] = spec
             require(isinstance(spec, dict) and spec and set(spec) <= {"skills", "mcps", "instructions", "delegations"},
-                    f"Campos inválidos em {name}")
+                    f"Invalid fields in {name}")
             selected = self.select(name, spec["skills"]) if "skills" in spec else []
             roles = spec.get("delegations", {})
             require(isinstance(roles, dict) and (not roles or
                     "agents" in self.resources.get(name, {}).get("resources", [])),
-                    f"Os perfis de {name} exigem o recurso agents.")
+                    f"Profiles for {name} require the agents resource.")
             for profile, role in roles.items():
                 require(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", profile) and profile not in self.profiles
                         and role in ("design", "research", "review"),
-                        f"Perfil de delegação inválido ou repetido em {name}: {profile}")
+                        f"Invalid or duplicate delegation profile in {name}: {profile}")
                 self.profiles[profile] = name
             for skill in selected:
-                require(skill not in self.owners, f"Skill repetida: {skill}")
+                require(skill not in self.owners, f"Duplicate skill: {skill}")
                 self.owners[skill] = name
             mcps = spec.get("mcps", {})
-            require(isinstance(mcps, dict), f"MCPs inválidos em {name}")
+            require(isinstance(mcps, dict), f"Invalid MCP servers in {name}")
             for key, value in mcps.items():
                 self.register_mcp(key, value)
             note = None
             if "instructions" in spec:
                 note = path.parent / "instructions.md"
                 require(spec["instructions"] == note.name and note.is_file() and note.resolve() == note,
-                        f"Instruções inválidas em {name}")
+                        f"Invalid instructions in {name}")
             origin = spec.get("skills", {})
             self.items[name] = dict(skills=selected, mcps=mcps, instructions=note, delegations=roles,
                                     source=origin.get("source"), repo=origin.get("repo"))
@@ -186,23 +186,23 @@ class Catalog:
                               if (s if owner == "standalone" else skill_id(owner, s)) in public}
 
     def register_mcp(self, key, spec):
-        require(re.fullmatch(r"[\w.-]+", key) and isinstance(spec, dict), f"MCP inválido: {key}")
+        require(re.fullmatch(r"[\w.-]+", key) and isinstance(spec, dict), f"Invalid MCP server: {key}")
         transport = server({k: v for k, v in spec.items() if k != "profiles"})
         names = {key: key}
         if "profiles" in spec:
             profiles = spec["profiles"]
             require(set(transport) == {"url"} and isinstance(profiles, dict) and profiles,
-                    f"Os perfis de {key} exigem um URL HTTPS sem headers e pelo menos uma identidade.")
+                    f"Profiles for {key} require an HTTPS URL without headers and at least one identity.")
             names = {}
             for profile, options in profiles.items():
                 require(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", profile) and options == {},
-                        f"Perfil MCP inválido em {key}.")
+                        f"Invalid MCP profile in {key}.")
                 # O nome original só é reutilizado por seleção explícita de :default.
                 names[f"{key}:{profile}"] = key if profile == "default" else f"{key}-{profile}"
         # Reserva também o nome sem perfil para detetar instalações anteriores.
         used = {name.casefold() for name in self.mcp_services}
         for name in {key, *names.values()}:
-            require(name.casefold() not in used, f"MCP inválido ou repetido: {name}")
+            require(name.casefold() not in used, f"Invalid or duplicate MCP server: {name}")
             self.mcp_services[name] = key
         self.servers[key] = transport
         self.mcp_names.update(names)
@@ -212,7 +212,7 @@ class Catalog:
             if path.name == "SKILL.md":
                 name = path.parent.name
                 require(not name.startswith("ns__") and name not in self.owners and name not in self.entries,
-                        f"Skill repetida ou reservada: {name}")
+                        f"Duplicate or reserved skill: {name}")
                 self.owners[name] = "standalone"
                 self.local_skills.add(name)
             elif path.suffix == ".json":
@@ -222,7 +222,7 @@ class Catalog:
                 header = data.decode().replace("\r\n", "\n").partition("\n---\n")[0]
                 roles = [line[5:].strip() for line in header.splitlines() if line.startswith("role:")]
                 require(name not in self.profiles and len(roles) == 1 and roles[0] in ("design", "research", "review"),
-                        f"Perfil autónomo inválido ou repetido: {name}")
+                        f"Invalid or duplicate standalone profile: {name}")
                 self.roles[name] = roles[0]
                 self.agents[name] = parse_profile(data, "standalone", name)
 
@@ -230,7 +230,7 @@ class Catalog:
         # O hook do Git lê o mesmo catálogo em isolamento, sem importar código da frota.
         rules = self.config.get("machineExclusions", {})
         active = self.config["active"]
-        require(isinstance(rules, dict), "Exceções por máquina inválidas.")
+        require(isinstance(rules, dict), "Invalid machine exclusions.")
         if not rules:
             return set(), active
         fleet = json.loads((self.root / "fleet/machines.json").read_bytes())
@@ -245,41 +245,41 @@ class Catalog:
                                 if v["host"] == local and v["environment"] == env), None)
         for key, spec in rules.items():
             require(key in fleet and isinstance(spec, dict) and set(spec) <= {"plugins", "harnesses"},
-                    f"Exceção de máquina inválida em {key}")
+                    f"Invalid machine exclusion in {key}")
             hidden = set(names(spec.get("plugins", []), key))
             skip = set(names(spec.get("harnesses", []), key))
             require(hidden <= self.items.keys(),
-                    f"Exclusão de plugin inválida em {key}")
+                    f"Invalid plugin exclusion in {key}")
             require(skip <= self.config["harnesses"].keys() and set(active) - skip,
-                    f"Revê os harnesses em {key}. Mantém pelo menos um ativo.")
+                    f"Check the harnesses in {key}. Keep at least one active.")
         spec = rules.get(machine, {})
         return set(spec.get("plugins", [])), [h for h in active if h not in spec.get("harnesses", [])]
 
     def select(self, name, skills):
-        require(isinstance(skills, dict), f"Seleção inválida em {name}")
+        require(isinstance(skills, dict), f"Invalid selection in {name}")
         source = skills.get("source")
         if source == "linked":
             value = skills.get("path")
             require(set(skills) <= {"source", "path", "include"} and isinstance(value, str) and Path(value).parts
                     and not Path(value).is_absolute() and ".." not in Path(value).parts,
-                    f"Indica em {name} o caminho das skills relativo à pasta pessoal.")
+                    f"Set the home-relative skills path in {name}.")
             # Preserva a ligação à versão corrente, sem fixar o destino de um symlink.
             self.linked[name] = Path.home().resolve() / value
             include = names(skills.get("include", []), name)
             require(all(skill_sources.KEY.fullmatch(s) and not s.startswith("ns__") for s in include),
-                    f"Skill externa inválida em {name}")
+                    f"Invalid external skill in {name}")
             self.linked_views[name] = include
             return []
         if source == "local":
             require(set(skills) == {"source", "include"} and skills["include"],
-                    f"Indica as skills locais de {name}")
+                    f"Specify local skills for {name}")
             selected = names(skills["include"], name)
             for skill in selected:
                 require(skill_sources.KEY.fullmatch(skill) and not skill.startswith("ns__")
                         and skill not in self.entries,
-                        f"Skill local inválida ou também externa: {skill}")
+                        f"Invalid local skill or duplicate external skill: {skill}")
                 file = self.root / "capabilities/plugins" / name / "skills" / skill / "SKILL.md"
-                require(file.resolve() == file and file.is_file(), f"Skill local inválida: {file}")
+                require(file.resolve() == file and file.is_file(), f"Invalid local skill: {file}")
             self.local_skills.update(selected)
             return selected
 
@@ -287,21 +287,21 @@ class Catalog:
         require(source == "github" and isinstance(repo, str)
                 and isinstance(skills.get("private", False), bool)
                 and set(skills) <= {"source", "repo", "include", "exclude", "pending", "root", "resources", "private"},
-                f"Origem inválida em {name}. Usa local, linked com path ou github com repo.")
+                f"Invalid source in {name}. Use local, linked with path, or github with repo.")
         if skills.get("private"):
             self.private_sources.add(repo)
         available = {}
         for k, spec in self.entries.items():
             if spec["source"] == repo and skill_sources.namespace(k) in ("", name):
                 short = skill_sources.short(k)
-                require(short not in available, f"Skill repetida em {name}: {short}")
+                require(short not in available, f"Duplicate skill in {name}: {short}")
                 available[short] = k
         inc = skills.get("include", "*")
         inc = list(available) if inc == "*" else names(inc, name)
         exc = names(skills.get("exclude", []), name)
         names(skills.get("pending", []), name)
         require(inc and set(inc) <= set(available) and set(exc) <= set(inc),
-                f"Revê a origem e a seleção de {name} no skills-lock.json")
+                f"Check the source and selection for {name} in skills-lock.json")
         selected = [available[s] for s in inc if s not in exc]
         if "root" in skills or "resources" in skills:
             self.resources[name] = resource_spec(skills, {s: self.entries[s] for s in selected})
@@ -325,7 +325,7 @@ class Catalog:
         unavailable = {k: "machineExclusions" for k in sorted(self.excluded)}
         for key, folder in self.linked.items():
             if not folder.is_dir():
-                unavailable.setdefault(key, "indisponível nesta máquina")
+                unavailable.setdefault(key, "unavailable on this machine")
         return caps.resolve(self.scopes, self.members, target, unavailable, self.mcp_names)
 
     def resolve(self, target):
@@ -360,10 +360,10 @@ class Catalog:
         for profile in self.items[key]["delegations"]:
             file = folder / "agents" / (profile + ".md")
             try:
-                require(file.resolve() == file and file.is_file(), f"Falta o perfil {profile} em {key}.")
+                require(file.resolve() == file and file.is_file(), f"Missing profile {profile} in {key}.")
                 docs[profile] = parse_profile(file.read_bytes(), key, profile)
             except (OSError, ValueError, RuntimeError):
-                issues[profile] = f"Perfil indisponível em {key}: {profile}. Verifica o ficheiro e o cabeçalho."
+                issues[profile] = f"Profile unavailable in {key}: {profile}. Check the file and its header."
         return docs, issues
 
     def profile_issues(self, plugin=None, pending=()):
@@ -375,15 +375,15 @@ class Catalog:
         entries = {s: self.entries[s] for s in self.items[key]["skills"]}
         pending, _, moves = skill_sources.inspect(self, entries)
         require(not pending and not moves and not skill_sources.resource_plan(self, key),
-                f"versões pendentes em {key}")
+                f"pending versions in {key}")
         return self.profile_docs(key)
 
     def delegation(self, target, profile, task):
         key = self.profiles.get(profile)
         identifier = f"{key}:{profile}" if key else profile
         require(identifier in self.capabilities(target)["enabled"]["agents"],
-                f"Perfil indisponível neste contexto: {profile}")
-        require(task.strip(), "Indica a tarefa a delegar.")
+                f"Profile unavailable in this context: {profile}")
+        require(task.strip(), "Specify the task to delegate.")
         if identifier in self.agents:
             _, body = self.agents[identifier]
             role = self.roles[identifier]
@@ -407,7 +407,7 @@ class Catalog:
                 try:
                     docs, issues = self.verified_plugin(name)
                 except (OSError, ValueError) as error:
-                    print(f"{name} indisponível · {error}", file=sys.stderr)
+                    print(f"{name} unavailable · {error}", file=sys.stderr)
                     continue
                 for profile in agents:
                     if profile in issues:

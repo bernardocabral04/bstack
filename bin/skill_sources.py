@@ -33,10 +33,10 @@ def blobs(folder, ids):
     for key in ids:
         oid, kind, size = raw.readline().split()
         if oid != key or kind != b"blob":
-            raise ValueError("Objeto Git inesperado")
+            raise ValueError("Unexpected Git object")
         result[key] = raw.read(int(size))
         if raw.read(1) != b"\n":
-            raise ValueError("Objeto Git incompleto")
+            raise ValueError("Incomplete Git object")
     return result
 
 
@@ -49,7 +49,7 @@ def tree_id(folder):
     entries = []
     for path in folder.iterdir():
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            raise ValueError(f"Entrada não suportada em {path}")
+            raise ValueError(f"Unsupported entry in {path}")
         name = os.fsencode(path.name)
         if path.is_dir():
             mode, digest, key = b"40000", tree_id(path), name + b"/"
@@ -83,16 +83,16 @@ def qualified(plugin, name):
 def new_key(entries, plugin, name):
     scoped = qualified(plugin, name)
     if scoped in entries or name.startswith("ns__") or not KEY.fullmatch(name):
-        raise ValueError(f"Nome ocupado ou reservado em {plugin}: {name}")
+        raise ValueError(f"Name already in use or reserved in {plugin}: {name}")
     return scoped if name in entries else name
 
 
 def locked(data, own=()):
     if not isinstance(data, dict):
-        raise ValueError("Esperado skills-lock.json v2.")
+        raise ValueError("Expected skills-lock.json v2.")
     entries = data.get("skills")
     if data.get("version") != 2 or not isinstance(entries, dict):
-        raise ValueError("Esperado skills-lock.json v2.")
+        raise ValueError("Expected skills-lock.json v2.")
     for name, spec in entries.items():
         if (short(name) in own or not KEY.fullmatch(name)
                 or short(name).startswith("ns__")
@@ -103,21 +103,21 @@ def locked(data, own=()):
                 or not re.fullmatch(r"[0-9a-f]{40}", spec["commit"])
                 or not re.fullmatch(r"[0-9a-f]{64}", spec["computedHash"])
                 or not re.fullmatch(r"(?:[\w-]+/)*SKILL\.md", spec["skillPath"])):
-            raise ValueError(f"Entrada inválida no skills-lock.json: {name}")
+            raise ValueError(f"Invalid skills-lock.json entry: {name}")
     return entries
 
 
 def recorded(root):
     receipt = root / ".local/installed-skills.json"
     if receipt.resolve() != receipt:
-        raise ValueError(f"Diretório ou ficheiro redirecionado: {receipt}")
+        raise ValueError(f"Redirected directory or file: {receipt}")
     state = json.loads(receipt.read_text()) if receipt.exists() else {}
     if not isinstance(state, dict) or not all(
             KEY.fullmatch(k) and not short(k).startswith("ns__") and isinstance(v, dict)
             and (not namespace(k) or namespace(k) == v.get("plugin"))
             and re.fullmatch(r"[a-z0-9][a-z0-9-]*", v.get("plugin", ""))
             for k, v in state.items()):
-        raise ValueError(f"Registo de instalação inválido: {receipt}")
+        raise ValueError(f"Invalid installation record: {receipt}")
     return state
 
 
@@ -129,16 +129,16 @@ def existing(root, name, record, dest):
     found = []
     for path in dict.fromkeys(paths):
         if path.resolve() != path:
-            raise ValueError(f"Diretório redirecionado: {path}")
+            raise ValueError(f"Redirected directory: {path}")
         if path.exists():
             found.append(path)
     if len(found) > 1:
-        raise ValueError(f"Duas instalações locais de {name}. Preservadas ambas.")
+        raise ValueError(f"Found two local installations of {name}. Kept both.")
     if not found:
         return None
     folder = found[0]
     if not (folder / "SKILL.md").is_file() or tree_id(folder).hex() != record.get("tree"):
-        raise ValueError(f"Preservada a skill local {name}. Verifica a origem e as alterações.")
+        raise ValueError(f"Kept local skill {name}. Check the source and local changes.")
     return folder
 
 
@@ -199,9 +199,9 @@ def download(stage, pending, private_sources=()):
             for key in batch:
                 src = work / ".agents/skills" / short(key)
                 if src.resolve() != src or incoming.resolve() != incoming:
-                    raise ValueError(f"Diretório redirecionado: {key}")
+                    raise ValueError(f"Redirected directory: {key}")
                 if not (src / "SKILL.md").is_file():
-                    raise ValueError(f"Restauro incompleto: {key}")
+                    raise ValueError(f"Incomplete restore: {key}")
                 src.rename(incoming / key)
     for index, ((source, rev), skills) in enumerate(private.items()):
         repo = stage / f"private-{index}"
@@ -213,13 +213,13 @@ def download(stage, pending, private_sources=()):
             dest = stage / ".agents/skills" / name
             contents = extract_tree(repo, tree, dest)
             if computed_hash(contents) != spec["computedHash"]:
-                raise ValueError(f"Conteúdo diferente da versão aprovada de {name}")
+                raise ValueError(f"Content differs from the approved version of {name}")
     incoming = stage / ".agents/skills"
     records = {}
     for name, spec in pending.items():
         src = incoming / name
         if src.resolve() != src or not (src / "SKILL.md").is_file():
-            raise ValueError(f"Restauro incompleto: {name}")
+            raise ValueError(f"Incomplete restore: {name}")
         records[name] = dict(tree=tree_id(src).hex(), version=spec)
     return records
 
@@ -234,10 +234,10 @@ def upstream(catalog, action, selected=None):
         selected = {s for s in entries.keys() & catalog.owners.keys()
                     if catalog.owners[s] not in catalog.excluded}
         if not selected:
-            print("Sem skills externas para verificar nesta máquina.")
+            print("No external skills to check on this machine.")
             return
     if not selected:
-        raise ValueError("Não há skills externas nesta seleção.")
+        raise ValueError("No external skills in this selection.")
     shared, sources = set(), {}
     for name in sorted(selected):
         key = catalog.owners[name]
@@ -263,10 +263,10 @@ def upstream(catalog, action, selected=None):
             candidate = Path(tmp) / lock.name
             candidate.write_text(json.dumps(data, indent=2) + "\n")
             if lock.read_bytes() != original or not catalog.unchanged():
-                raise ValueError("O catálogo mudou. Preservado o ficheiro atual.")
+                raise ValueError("The catalog changed. Kept the current file.")
             candidate.replace(lock)
         catalog.entries.update(changes)
-        print("Revê git diff -- skills-lock.json e aplica install --apply antes de aprovar outros plugins.")
+        print("Review git diff -- skills-lock.json and run install --apply before approving other plugins.")
 
     import maintenance
     for key in sorted(shared):
@@ -278,9 +278,9 @@ def upstream(catalog, action, selected=None):
             continue
         if (report["errors"] or report["sources"][key]["warnings"]
                 or (action == "check" and report["changes"])):
-            failures.append(f"Revê plugins discover {key}.")
+            failures.append(f"Review plugins discover {key}.")
         elif report["changes"]:
-            print(f"Usa plugins approve {code} para atualizar {key} em conjunto.")
+            print(f"Use plugins approve {code} to update {key} together.")
     if failures:
         raise ValueError("\n".join(failures))
 
@@ -289,13 +289,13 @@ def conventional(catalog, action, subset):
     root, own = catalog.root, catalog.local_skills
     pending, _, moves = inspect(catalog, subset)
     if pending or moves:
-        raise ValueError("Aplica primeiro as versões fixadas com install --apply.")
+        raise ValueError("Apply pinned versions first with install --apply.")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
         candidate = stage / "skills-lock.json"
         keys = {short(k): k for k in subset}
         if len(keys) != len(subset):
-            raise ValueError("Skill repetida na mesma origem.")
+            raise ValueError("Duplicate skill in the same source.")
         candidate.write_text(json.dumps({"version": 2, "skills": {s: subset[k] for s, k in keys.items()}}))
         for name in subset:
             shutil.copytree(catalog.folder(name), stage / ".agents/skills" / short(name), symlinks=True)
@@ -306,7 +306,7 @@ def conventional(catalog, action, subset):
         proposed = locked(json.loads(candidate.read_bytes()), own)
         if (proposed.keys() != keys.keys()
                 or any(proposed[s]["source"] != subset[k]["source"] for s, k in keys.items())):
-            raise ValueError("A seleção de skills mudou. Preservadas as versões desta origem.")
+            raise ValueError("Skill selection changed. Kept the existing versions for this source.")
         return {keys[s]: spec for s, spec in proposed.items() if spec != subset[keys[s]]}
 
 
@@ -315,7 +315,7 @@ def resource_trees(repo, rev, root, names):
     for name in names:
         ref = f"{rev}:{root}/{name}"
         if git(repo, "cat-file", "-t", ref).strip() != b"tree":
-            raise ValueError(f"Recurso inválido: {name}")
+            raise ValueError(f"Invalid resource: {name}")
         trees[name] = git(repo, "rev-parse", ref).decode().strip()
     return trees
 
@@ -339,7 +339,7 @@ def stage_resources(stage, key, spec):
 
 def extract_tree(repo, tree, dest):
     if dest.resolve() != dest:
-        raise ValueError(f"Diretório redirecionado: {dest}")
+        raise ValueError(f"Redirected directory: {dest}")
     dest.mkdir(parents=True)
     files = {}
     for line in git(repo, "ls-tree", "-rz", tree).split(b"\0"):
@@ -350,7 +350,7 @@ def extract_tree(repo, tree, dest):
         parts = raw.decode().split("/")
         if (mode not in (b"100644", b"100755") or kind != b"blob"
                 or any(p.lower() in ("", ".", "..", ".git") for p in parts)):
-            raise ValueError(f"Entrada não suportada em {dest.name}")
+            raise ValueError(f"Unsupported entry in {dest.name}")
         files[dest.joinpath(*parts)] = (mode, oid)
     contents = blobs(repo, (oid for _, oid in files.values()))
     for path, (mode, oid) in files.items():
@@ -359,7 +359,7 @@ def extract_tree(repo, tree, dest):
             stream.write(contents[oid])
         path.chmod(int(mode, 8) & 0o777)
     if tree_id(dest).hex() != tree:
-        raise ValueError(f"Conteúdo diferente da revisão fixada em {dest.name}")
+        raise ValueError(f"Content differs from the pinned revision in {dest.name}")
     return {path.relative_to(dest).as_posix(): contents[oid] for path, (_, oid) in files.items()}
 
 
@@ -370,13 +370,13 @@ def resource_name(name):
 def resource_state(root):
     path = root / ".local/installed-resources.json"
     if path.resolve() != path:
-        raise ValueError(f"Registo redirecionado: {path}")
+        raise ValueError(f"Redirected record: {path}")
     state = json.loads(path.read_bytes()) if path.exists() else {}
     if not isinstance(state, dict) or not all(
             re.fullmatch(r"[a-z0-9][a-z0-9-]*", key) and isinstance(row, dict)
             and isinstance(row.get("trees"), dict) and all(resource_name(n) for n in row["trees"])
             for key, row in state.items()):
-        raise ValueError(f"Registo de recursos inválido: {path}")
+        raise ValueError(f"Invalid resource record: {path}")
     return state
 
 
@@ -393,11 +393,11 @@ def resource_plan(groups, plugin=None):
         for name in sorted(wanted | trees.keys()):
             path = groups.root / "capabilities/plugins" / key / name
             if path.resolve() != path or path.is_symlink():
-                raise ValueError(f"Recurso redirecionado: {path}")
+                raise ValueError(f"Redirected resource: {path}")
             if not path.exists():
                 missing = missing or name in wanted
             elif not path.is_dir() or name not in trees or tree_id(path).hex() != trees[name]:
-                raise ValueError(f"Preservado recurso local: {path}")
+                raise ValueError(f"Kept local resource: {path}")
         if missing or old.get("spec") != spec or wanted != trees.keys():
             pending[key] = (old, spec)
     return pending

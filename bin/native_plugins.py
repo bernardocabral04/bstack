@@ -32,19 +32,19 @@ def parse_toml(text):
         try:
             import tomli as tomllib
         except ImportError:
-            raise ValueError("Para configurar o Codex usa Python 3.11+ ou instala tomli.") from None
+            raise ValueError("Use Python 3.11+ to configure Codex.") from None
 
     try:
         return tomllib.loads(text)
     except ValueError:
-        raise ValueError("Preservada configuração TOML inválida no Codex.") from None
+        raise ValueError("Kept invalid Codex TOML configuration.") from None
 
 
 def remote_blocks(settings, cache):
     """O Codex pode carregar os plugins da conta depois da primeira consulta de skills."""
     names = settings.get("disabledRemotePlugins", [])
     require(isinstance(names, list) and all(isinstance(s, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", s)
-            for s in names), "Revê harnesses.codex.disabledRemotePlugins em config.json.")
+            for s in names), "Check harnesses.codex.disabledRemotePlugins in config.json.")
     blocked = set(names)
     if settings.get("features", {}).get("remote_plugin") is False and cache.is_dir():
         blocked.update(p.name for p in cache.iterdir() if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", p.name)
@@ -58,16 +58,16 @@ def codex_config(text, root, enabled, previous=(), blocked=()):
     market = {"source_type": "local", "source": str(root)}
     markets = expected.get("marketplaces", {})
     plugins = expected.get("plugins", {})
-    require(isinstance(markets, dict) and isinstance(plugins, dict), "Preservada configuração do Codex.")
-    require(MARKET not in markets or markets[MARKET] == market, "Preservado marketplace externo no Codex.")
+    require(isinstance(markets, dict) and isinstance(plugins, dict), "Kept existing Codex configuration.")
+    require(MARKET not in markets or markets[MARKET] == market, "Kept external Codex marketplace.")
     owned = {key + SUFFIX for key in set(previous) | set(enabled)}
     current = {key: value for key, value in plugins.items() if key.endswith(SUFFIX)}
     require((not current or MARKET in markets) and current.keys() <= owned,
-            "Preservado registo personalizado no Codex.")
+            "Kept custom Codex registration.")
     current.update({key: plugins[key] for key in blocked if key in plugins})
     require(all(
         isinstance(spec, dict) and set(spec) == {"enabled"} and isinstance(spec["enabled"], bool)
-        for spec in current.values()), "Preservado registo personalizado no Codex.")
+        for spec in current.values()), "Kept custom Codex registration.")
 
     # Mantém tabelas intercaladas, comentários e formatação de terceiros. A comparação
     # final também protege contra falsos cabeçalhos dentro de strings multilinha.
@@ -101,7 +101,7 @@ def codex_config(text, root, enabled, previous=(), blocked=()):
         kept.append(line)
 
     require(seen == set(current) | ({MARKET} if MARKET in markets else set()),
-            "Preservado formato personalizado no Codex.")
+            "Kept custom Codex formatting.")
     result = "".join(kept)
     additions = []
     if enabled and MARKET not in markets:
@@ -129,17 +129,17 @@ def codex_config(text, root, enabled, previous=(), blocked=()):
     for name in ("plugins", "marketplaces"):
         if expected.get(name) == {} and name not in actual:
             del expected[name]
-    require(actual == expected, "Preservada configuração personalizada no Codex.")
+    require(actual == expected, "Kept custom Codex configuration.")
     return result
 
 
 def codex_features(text, features):
     """Fixa as funcionalidades declaradas em [features] sem tocar nas restantes linhas."""
     require(isinstance(features, dict) and all(re.fullmatch("[a-z0-9_]+", str(key)) and isinstance(flag, bool)
-            for key, flag in features.items()), "Revê harnesses.codex.features em config.json.")
+            for key, flag in features.items()), "Check harnesses.codex.features in config.json.")
     expected = parse_toml(text)
     table = expected.get("features", {})
-    require(isinstance(table, dict), "Preservada configuração do Codex.")
+    require(isinstance(table, dict), "Kept existing Codex configuration.")
     pending = {key: flag for key, flag in features.items() if table.get(key) is not flag}
     if not pending:
         return text
@@ -159,7 +159,7 @@ def codex_features(text, features):
     lines[start + 1:start + 1] = [f"{key} = {str(flag).lower()}\n" for key, flag in pending.items()]
     result = "".join(lines)
     expected["features"] = {**table, **features}
-    require(parse_toml(result) == expected, "Preservada configuração personalizada no Codex.")
+    require(parse_toml(result) == expected, "Kept custom Codex configuration.")
     return result
 
 
@@ -167,7 +167,7 @@ def claude_config(plan, home, root, enabled, versions, fixed=None):
     """`fixed` são as definições booleanas declaradas em harnesses.claude.settings."""
     fixed = fixed or {}
     require(isinstance(fixed, dict) and all(re.fullmatch("[A-Za-z][A-Za-z0-9]*", str(key)) and isinstance(flag, bool)
-            for key, flag in fixed.items()), "Revê harnesses.claude.settings em config.json.")
+            for key, flag in fixed.items()), "Check harnesses.claude.settings in config.json.")
     config = home / ".claude"
     settings = config / "settings.json"
     markets = config / "plugins/known_marketplaces.json"
@@ -177,7 +177,7 @@ def claude_config(plan, home, root, enabled, versions, fixed=None):
     known = plan.read_json(markets)
     registry = plan.read_json(installed, {"version": 2, "plugins": {}})
     require(registry.get("version") == 2 and isinstance(registry.get("plugins"), dict),
-            "Formato do registo de plugins do Claude desconhecido.")
+            "Unknown Claude plugin registry format.")
     flags = user.setdefault("enabledPlugins", {})
     extra = user.setdefault("extraKnownMarketplaces", {})
     entries = registry["plugins"]
@@ -186,7 +186,7 @@ def claude_config(plan, home, root, enabled, versions, fixed=None):
             and (MARKET not in extra or extra[MARKET].get("source") == source)
             and (MARKET not in known or known[MARKET].get("source") == source
                  and known[MARKET].get("installLocation") == str(root)),
-            "Preservado marketplace externo no Claude.")
+            "Kept external Claude marketplace.")
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     if enabled:
         extra.setdefault(MARKET, dict(source=source))
@@ -201,7 +201,7 @@ def claude_config(plan, home, root, enabled, versions, fixed=None):
         rows = entries.get(identifier, [])
         require(not rows or len(rows) == 1 and rows[0].get("scope") == "user"
                 and Path(rows[0]["installPath"]).parent == config / "plugins/cache" / MARKET / key,
-                f"Preservada instalação personalizada no Claude de {key}.")
+                f"Kept custom Claude installation of {key}.")
         if key not in enabled:
             entries.pop(identifier, None)
             flags.pop(identifier, None)
@@ -245,7 +245,7 @@ class Plan:
     def read_json(self, path, default=None):
         data = self.read(path)
         doc = json.loads(data) if data is not None else (default or {})
-        require(isinstance(doc, dict), f"Revê {path}")
+        require(isinstance(doc, dict), f"Review {path}")
         return doc
 
     def write_json(self, path, data):
@@ -260,13 +260,13 @@ class Plan:
             if src:
                 new = tx.stage / ("native-" + str(len(tx.undo)))
                 shutil.copytree(src, new, symlinks=True)
-                require(tree_id(new).hex() == digest, f"O conteúdo de {src.name} mudou.")
+                require(tree_id(new).hex() == digest, f"The contents of {src.name} changed.")
             if dest in self.previous:
                 old = tx.stage / ("cache-" + str(len(tx.undo)))
                 tx.move(dest, old)
                 expected = self.previous[dest]
                 require(old_cache(old, src) if expected is None else tree_id(old).hex() == expected,
-                        f"A cache mudou durante a instalação em {dest}.")
+                        f"The cache changed during installation at {dest}.")
             if src:
                 tx.move(new, dest)
         for path, data in self.files.items():
@@ -274,12 +274,12 @@ class Plan:
             new.write_bytes(data)
             new.chmod(0o600)
             require((path.read_bytes() if present(path) else None) == self.original[path],
-                    f"Alteração concorrente em {path}. Repete a operação.")
+                    f"Concurrent change at {path}. Try again.")
             if self.original[path] is not None:
                 old = tx.stage / ("original-" + str(len(tx.undo)))
                 tx.move(path, old)
                 require(not old.is_symlink() and old.read_bytes() == self.original[path],
-                        f"Alteração concorrente em {path}. Repete a operação.")
+                        f"Concurrent change at {path}. Try again.")
             tx.move(new, path)
 
 
@@ -304,7 +304,7 @@ def build(groups, home, harnesses=()):
                 continue
             meta = json.loads((folder / f".{harness}-plugin/plugin.json").read_bytes())
             version = meta["version"]
-            require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", version), f"Versão inválida em {key}.")
+            require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", version), f"Invalid version in {key}.")
             versions[key] = version
             enabled[key] = active
             digest = tree_id(folder).hex()
@@ -316,7 +316,7 @@ def build(groups, home, harnesses=()):
             else:
                 items.append(dict(name=key, source=source, version=version, description=meta.get("description", key)))
         for key in sorted(old.keys() | state.keys()):
-            require(re.fullmatch("[a-z0-9][a-z0-9-]*", key), "Recibo nativo inválido.")
+            require(re.fullmatch("[a-z0-9][a-z0-9-]*", key), "Invalid native installation receipt.")
             folder = root / "plugins" / key
             parent = directory(cache / key)
             dest = parent / versions[key] if key in state else None
@@ -332,7 +332,7 @@ def build(groups, home, harnesses=()):
                         dest = None
                         continue
                     require(previous == dict(version=path.name, tree=digest),
-                            f"Cache nativa divergente em {path}. Preservada.")
+                            f"Native cache mismatch at {path}. Kept the existing cache.")
                     plan.previous[path] = digest
                     plan.copies[path] = (None, None)
             if dest:

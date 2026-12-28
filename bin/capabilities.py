@@ -14,13 +14,13 @@ def require(condition, message):
 
 def names(items, label):
     require(isinstance(items, list) and all(isinstance(s, str) for s in items)
-            and len(items) == len(set(items)), f"Lista inválida em {label}")
+            and len(items) == len(set(items)), f"Invalid list in {label}")
     return items
 
 
 def documents(root, pattern):
     for path in sorted(root.glob(pattern)):
-        require(path.resolve() == path and path.is_file(), f"Ficheiro inválido ou redirecionado: {path}")
+        require(path.resolve() == path and path.is_file(), f"Invalid or redirected file: {path}")
         yield path, path.read_bytes()
 
 
@@ -28,20 +28,20 @@ def contexts(root, index):
     valid = set()
     for key in index:
         path = Path(key)
-        require(not path.is_absolute() and ".." not in path.parts and path.parts, "Contexto inválido.")
+        require(not path.is_absolute() and ".." not in path.parts and path.parts, "Invalid context.")
         valid.update(str(p) for p in (path, *path.parents) if p != Path("."))
     directory = root / "contexts"
     result = {}
     for path, data in documents(directory, "**/config.json"):
         scope = str(path.parent.relative_to(directory))
-        require(scope in valid and scope != "global", f"Âmbito desconhecido: {scope}")
+        require(scope in valid and scope != "global", f"Unknown scope: {scope}")
         doc = json.loads(data)
-        require(isinstance(doc, dict) and set(doc) <= {"capabilities"}, f"Configuração inválida em {scope}")
+        require(isinstance(doc, dict) and set(doc) <= {"capabilities"}, f"Invalid configuration in {scope}")
         result[scope] = doc
     # glob não percorre diretórios simbólicos. Não ignores uma exclusão redirecionada.
     for scope in valid:
         path = directory / scope / "config.json"
-        require(path.resolve() == path, f"Configuração redirecionada em {scope}")
+        require(path.resolve() == path, f"Redirected configuration in {scope}")
     return result
 
 
@@ -51,7 +51,7 @@ def independent(root):
     for pattern in ("skills/*/SKILL.md", "agents/*.md", "mcps/*.json"):
         for path, data in documents(folder, pattern):
             name = path.parent.name if path.name == "SKILL.md" else path.stem
-            require(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name), f"Nome inválido: {path}")
+            require(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name), f"Invalid name: {path}")
             result[path] = data
     return result
 
@@ -59,24 +59,24 @@ def independent(root):
 def validate(scopes, available, mcp_names):
     for scope, selection in scopes.items():
         require(isinstance(selection, dict) and set(selection) <= {*KINDS, "exclude"},
-                f"Capabilities inválidas em {scope}")
+                f"Invalid capabilities in {scope}")
         exclude = selection.get("exclude", {})
-        require(isinstance(exclude, dict) and set(exclude) <= set(KINDS), f"Exclusões inválidas em {scope}")
+        require(isinstance(exclude, dict) and set(exclude) <= set(KINDS), f"Invalid exclusions in {scope}")
         for rules in (selection, exclude):
             for kind in KINDS:
                 values = rules.get(kind, [])
-                require(isinstance(values, list), f"Lista inválida em {scope}: {kind}")
+                require(isinstance(values, list), f"Invalid list in {scope}: {kind}")
                 if kind == "mcps" and rules is selection:
                     services = set()
                     for key in values:
                         require(isinstance(key, str) and key in mcp_names,
-                                f"MCP ou perfil desconhecido em {scope}: {key}")
+                                f"Unknown MCP server or profile in {scope}: {key}")
                         service = key.partition(":")[0]
-                        require(service not in services, f"Escolhe um só perfil de {service} em {scope}.")
+                        require(service not in services, f"Select a single profile for {service} in {scope}.")
                         services.add(service)
                     continue
                 for key in values:
-                    require(isinstance(key, str) and key in available[kind], f"{kind} desconhecido em {scope}: {key}")
+                    require(isinstance(key, str) and key in available[kind], f"Unknown {kind} in {scope}: {key}")
 
 
 def resolve(scopes, members, target, unavailable, mcp_names):

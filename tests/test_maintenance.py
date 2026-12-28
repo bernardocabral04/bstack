@@ -115,7 +115,7 @@ class Maintenance(unittest.TestCase):
             installation.install(groups, self.config, self.home, (), True, False)
             self.assertEqual((groups.folder("added") / "notes.md").read_bytes(), b"private\r\n")
             wrong = dict(groups.entries["added"], computedHash="0"*64)
-            with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "versão aprovada"):
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "approved version"):
                 skill_sources.download(Path(tmp).resolve(), {"added": wrong}, groups.private_sources)
 
     def test_namespaced_add_restore_update_and_remove(self):
@@ -207,7 +207,7 @@ class Maintenance(unittest.TestCase):
         self.assertFalse((self.root / "skills/demo/old").is_symlink())
         self.assertTrue(list((self.root / ".local/removed").glob("*/drop/SKILL.md")))
         installation.install(groups, self.config, self.home, (), False, True)
-        with self.assertRaisesRegex(ValueError, "catálogo mudou"):
+        with self.assertRaisesRegex(ValueError, "catalog changed"):
             self.approve(code, [ids["update"]])
 
     def test_reject_invalid_or_tampered_selection(self):
@@ -217,7 +217,7 @@ class Maintenance(unittest.TestCase):
                 self.approve(code, choice)
         path = self.root / ".local/reviews" / (code+".json")
         path.write_text(path.read_text()+" ")
-        with self.assertRaisesRegex(ValueError, "alterado"):
+        with self.assertRaisesRegex(ValueError, "modified"):
             self.approve(code, [ids["add"]])
 
     def test_excluded_plugin_not_scanned_or_approved(self):
@@ -225,7 +225,7 @@ class Maintenance(unittest.TestCase):
         groups = self.catalog()
         groups.excluded.add("demo")
         self.assertFalse(maintenance.discover(groups)[1]["sources"])
-        with self.assertRaisesRegex(ValueError, "excluído"):
+        with self.assertRaisesRegex(ValueError, "excluded"):
             maintenance.approve(groups, self.home, code, [ids["update"]], True)
 
     def test_wildcard_keeps_selection_and_ignores_commit_only_changes(self):
@@ -243,7 +243,7 @@ class Maintenance(unittest.TestCase):
         code, ids = self.report()
         before = self.lock.read_bytes(), self.manifest.read_bytes()
         with patch.object(skill_sources, "download", return_value={}):
-            with self.assertRaisesRegex(ValueError, "conteúdo"):
+            with self.assertRaisesRegex(ValueError, "content"):
                 self.approve(code, [ids["add"]])
         occupied = self.root / "skills/demo/added"
         occupied.write_text("private")
@@ -269,11 +269,11 @@ class Maintenance(unittest.TestCase):
         code, ids = self.report()
         skill = self.root / "skills/demo/changed/SKILL.md"
         skill.write_text("local")
-        with self.assertRaisesRegex(ValueError, "Preservada"):
+        with self.assertRaisesRegex(ValueError, "Kept"):
             self.approve(code, [ids["update"]])
         self.assertEqual(skill.read_text(), "local")
         self.config["capabilities"]["plugins"] = []
-        with self.assertRaisesRegex(ValueError, "catálogo mudou"):
+        with self.assertRaisesRegex(ValueError, "catalog changed"):
             self.approve(code, [ids["update"]])
 
     def test_incomplete_catalog_cannot_retire_everything(self):
@@ -282,7 +282,7 @@ class Maintenance(unittest.TestCase):
         self.head = self.commit()
         _, report = maintenance.discover(self.catalog())
         self.assertFalse(report["changes"])
-        self.assertIn("Catálogo vazio", report["errors"]["demo"])
+        self.assertIn("Empty catalog", report["errors"]["demo"])
 
     def test_partial_approval_after_last_old_pin(self):
         self.selection(["changed"])
@@ -301,7 +301,7 @@ class Maintenance(unittest.TestCase):
         self.manifest.write_text(json.dumps(spec))
         installation.install(self.catalog(), self.config, self.home, (), True, False)
         code, ids = self.report()
-        with self.assertRaisesRegex(ValueError, "Última"):
+        with self.assertRaisesRegex(ValueError, "Last skill"):
             self.approve(code, [ids["remove"]])
         plugin_admin.remove(self.catalog(), "demo", self.home)
         self.assertFalse(json.loads(self.lock.read_bytes())["skills"])
@@ -391,7 +391,7 @@ class Maintenance(unittest.TestCase):
         installation.install(self.catalog(), self.config, self.home, (), True, False)
         self.assertEqual(ref.read_text(), "v2")
         ref.write_text("local")
-        with self.assertRaisesRegex(ValueError, "Preservado recurso"):
+        with self.assertRaisesRegex(ValueError, "Kept local resource"):
             installation.install(self.catalog(), self.config, self.home, (), True, False)
         self.assertEqual(ref.read_text(), "local")
 
@@ -404,7 +404,7 @@ class Maintenance(unittest.TestCase):
         code, ids = self.report()
         before = self.lock.read_bytes()
         for kind in ("resources", "update", "add"):
-            with self.assertRaisesRegex(ValueError, "em conjunto"):
+            with self.assertRaisesRegex(ValueError, "together"):
                 self.approve(code, [ids[kind]])
         selected = [ids["resources"], ids["update"]]
         with patch.object(installation, "apply_plan", side_effect=self.fail_after_install):
@@ -430,12 +430,12 @@ class Maintenance(unittest.TestCase):
         (plugin / "references/bad").symlink_to("../scripts/test")
         self.head = self.commit()
         code, ids = self.report()
-        with self.assertRaisesRegex(ValueError, "Entrada não suportada"):
+        with self.assertRaisesRegex(ValueError, "Unsupported entry"):
             self.approve(code, [ids["resources"]])
         lock = json.loads(self.lock.read_text())
         lock["skills"]["changed"]["commit"] = self.head
         self.lock.write_text(json.dumps(lock))
-        with self.assertRaisesRegex(ValueError, "mesma raiz"):
+        with self.assertRaisesRegex(ValueError, "same root"):
             self.catalog()
 
     def test_shared_resources_validate_paths_and_retire(self):
@@ -509,9 +509,9 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(set(ids), {"resources"})
         report = maintenance.load(self.catalog(), code)
         self.assertIn("inspect", report["sources"]["demo"]["warnings"][0])
-        with self.assertRaisesRegex(ValueError, "Perfil inválido"):
+        with self.assertRaisesRegex(ValueError, "Invalid or missing profile"):
             self.approve(code, [ids["resources"]], False)
-        with self.assertRaisesRegex(ValueError, "Perfil inválido"):
+        with self.assertRaisesRegex(ValueError, "Invalid or missing profile"):
             self.approve(code, [ids["resources"]])
         self.assertIn("Instructions for inspect.", self.catalog().delegation(None, "inspect", "Read")["task"])
         doc.write_text("---\nname: inspect\n---\nUpdated.\n")
@@ -521,7 +521,7 @@ class Maintenance(unittest.TestCase):
         groups = self.catalog()
         self.assertIn("Updated.", groups.delegation(None, "inspect", "Read")["task"])
         groups.excluded.add("demo")
-        with self.assertRaisesRegex(ValueError, "indisponível"):
+        with self.assertRaisesRegex(ValueError, "unavailable"):
             groups.delegation(None, "inspect", "Read")
 
     def test_delegations_require_agents_and_valid_roles(self):
@@ -529,13 +529,13 @@ class Maintenance(unittest.TestCase):
         manifest = json.loads(self.manifest.read_text())
         manifest["delegations"] = {"check": "review"}
         self.manifest.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(ValueError, "recurso agents"):
+        with self.assertRaisesRegex(ValueError, "agents resource"):
             self.catalog()
         manifest["skills"]["resources"].append("agents")
         for bad in [{"../check": "review"}, {"check": "implementation"}]:
             manifest["delegations"] = bad
             self.manifest.write_text(json.dumps(manifest))
-            with self.assertRaisesRegex(ValueError, "Perfil de delegação inválido"):
+            with self.assertRaisesRegex(ValueError, "Invalid or duplicate delegation profile"):
                 self.catalog()
 
     def test_profile_header_syntax(self):
@@ -544,7 +544,7 @@ class Maintenance(unittest.TestCase):
             self.assertEqual(plugins.parse_profile(data.encode(), "demo", "inspect"), ("a b", "Read."))
         for line in ["name:inspect", "name: 'inspect\"", "name: inspect\nname: inspect",
                      "name: inspect#comment", "name: other", "name: inspect\nname:"]:
-            with self.assertRaisesRegex(ValueError, "Perfil inválido"):
+            with self.assertRaisesRegex(ValueError, "Invalid profile"):
                 plugins.parse_profile(f"---\n{line}\n---\nRead.".encode(), "demo", "inspect")
 
     def test_missing_manifest_profile_is_isolated_on_install_and_sync(self):

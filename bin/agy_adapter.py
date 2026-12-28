@@ -21,7 +21,7 @@ BINARY = HOME / ".local/bin/agy"
 
 
 def views(groups, scope, common):
-    require("agy" in groups.active, "Agy inativo.")
+    require("agy" in groups.active, "Antigravity is inactive.")
     for key, names, _, _ in groups.selected(scope, linked=True):
         if common:
             names = [name for name in names if skill_id(key, name) in groups.global_ids]
@@ -67,7 +67,7 @@ def publish(apply):
     previous = installation.target(MANIFEST)
     if installation.present(MANIFEST):
         require(previous and previous.parent.parent == STATE and previous.name == "skills.json",
-                "Preservado skills.json local.")
+                "Kept local skills.json.")
     with tempfile.TemporaryDirectory(dir=ROOT if apply else None) as tmp:
         stage = Path(tmp).resolve()
         paths = build(catalog(), None, stage, common=True)
@@ -80,7 +80,7 @@ def publish(apply):
         data = manifest(paths, dest)
         if dest.exists():
             require(contents(dest / "plugins-view") == contents(candidate) and not output.is_symlink()
-                    and json.loads(output.read_bytes()) == data, "Vista do Agy alterada.")
+                    and json.loads(output.read_bytes()) == data, "The Antigravity view was modified.")
             if previous == output:
                 return False
         if apply:
@@ -92,7 +92,7 @@ def publish(apply):
                 (ready / "skills.json").write_text(json.dumps(data))
                 ready.rename(dest)
             with installation.changes(ROOT) as tx:
-                require(installation.target(MANIFEST) == previous, "O catálogo mudou.")
+                require(installation.target(MANIFEST) == previous, "The catalog changed.")
                 if previous:
                     tx.save(MANIFEST)
                 tx.link(MANIFEST, output)
@@ -130,7 +130,7 @@ def launch(args):
                 try:
                     view = profile(base, Path(tmp).resolve(), Path.cwd())
                 except Exception:
-                    print("Agent Home · mantida a configuração nativa do Agy.", file=sys.stderr)
+                    print("Agent Home · kept the native Antigravity configuration.", file=sys.stderr)
                 else:
                     args[index] = str(view)
                     child = subprocess.Popen([BINARY, *args], env=dict(os.environ, GEMINI_HOME=str(view)))

@@ -30,7 +30,7 @@ def catalog():
 
 def target(groups, cwd):
     if not cwd.is_absolute() or not cwd.is_dir():
-        raise ValueError("Pasta indisponível.")
+        raise ValueError("Directory unavailable.")
     return context_paths.resolve_path(groups.index, HOME, None, True, cwd.resolve())
 
 
@@ -63,7 +63,7 @@ def opencode(cwd):
             path = folder / "skills" / name / "SKILL.md"
             header, sep, body = path.read_text().partition("\n---\n")
             if not header.startswith("---\n") or not sep or not body.strip():
-                raise ValueError("Skill inválida.")
+                raise ValueError("Invalid skill.")
             identifier = plugins.skill_id(key, name)
             skills.append(dict(id=identifier, name=identifier, description=plugins.description(path) or name,
                                path=str(path), content=body.strip()))
@@ -95,7 +95,7 @@ def claude_dirs(groups, scope, apply):
                         return {p.relative_to(base): p.readlink() if p.is_symlink() else
                                 None if p.is_dir() else p.read_bytes() for p in base.rglob("*")}
                     if contents(candidate) != contents(dest):
-                        raise ValueError("Vista local alterada.")
+                        raise ValueError("Local view was modified.")
         yield key, dest
 
 
@@ -126,7 +126,7 @@ def claude_catalog(roots, apply):
         for key, folder in cache[scope]:
             identifier = key + "@inline"
             if identifier in original["plugins"] or flags.get(identifier) is False:
-                raise ValueError("Configuração inline personalizada.")
+                raise ValueError("Existing custom inline configuration.")
             if identifier not in flags or identifier in previous:
                 selected.add(identifier)
                 flags[identifier] = True
@@ -154,7 +154,7 @@ def claude(args):
             folders = list(claude_dirs(groups, target(groups, Path.cwd()), True))
             args = [arg for _, folder in folders for arg in ("--plugin-dir", str(folder))] + args
         except Exception:
-            print("Agent Home · mantidas as skills nativas.", file=sys.stderr)
+            print("Agent Home · kept the native skills.", file=sys.stderr)
     os.execv(binary, [binary, *args])
 
 
@@ -167,4 +167,4 @@ if __name__ == "__main__":
         elif sys.argv[1] == "opencode":
             print(json.dumps(opencode(Path(sys.argv[2]))))
     except Exception:
-        sys.exit("Agent Home · seleção indisponível.")
+        sys.exit("Agent Home · selection unavailable.")

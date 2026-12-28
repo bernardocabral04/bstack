@@ -38,7 +38,7 @@ def digest(folder, files, path):
     # Formato computedHash de skills@1.11.0. O restauro frozen confirma a versão.
     prefix = path[:-len("SKILL.md")]
     children = {p[len(prefix):]: oid for p, oid in files.items() if p.startswith(prefix)}
-    require(all(children.values()), "Pasta com ligação simbólica ou submódulo")
+    require(all(children.values()), "Directory contains a symlink or submodule")
     contents = blobs(folder, children.values())
     return computed_hash({name: contents[oid] for name, oid in children.items()})
 
@@ -54,7 +54,7 @@ def compare(folder, groups, key, head):
         latest = {p: v for p, v in latest.items() if pattern.fullmatch(p)}
         history = {s: {p: v for p, v in catalog.items() if pattern.fullmatch(p)}
                    for s, catalog in history.items()}
-    require(latest, f"Catálogo vazio. Possível remoção de {', '.join(pins)}. Confirmar manualmente.")
+    require(latest, f"Empty catalog. These skills may have been removed: {', '.join(pins)}. Confirm manually.")
     by_name = defaultdict(list)
     for path, (name, _, _) in latest.items():
         by_name[name].append(path)
@@ -74,7 +74,7 @@ def compare(folder, groups, key, head):
             if (not name or name.startswith("ns__") or not re.fullmatch(r"(?:[\w-]+/)*SKILL\.md", path)
                     or (name != old and (name in groups.local_skills or name in registered))
                     or path in used):
-                warnings.append(f"Rever nome, caminho ou conflito em {path}")
+                warnings.append(f"Check name, path or conflict in {path}")
                 return
             used.add(path)
         spec = dict(source=item["repo"], sourceType="github", skillPath=path, commit=head,
@@ -87,18 +87,18 @@ def compare(folder, groups, key, head):
     for old, entry in sorted(pins.items()):
         path = entry["skillPath"]
         before = history[entry["commit"]].get(path)
-        require(before and before[0] == old, f"Não foi possível confirmar a origem de {old}")
+        require(before and before[0] == old, f"Could not verify the source of {old}")
         if path in by_name[old]:
             if latest[path][1] != before[1]:
                 propose("update", old, path)
         elif len(by_name[old]) == 1:
             propose("move", old, by_name[old][0])
         elif by_name[old]:
-            warnings.append(f"{old} tem vários destinos possíveis")
+            warnings.append(f"{old} has multiple possible destinations")
         elif path in latest and latest[path][0] and len(by_name[latest[path][0]]) == 1:
             propose("rename", old, path)
         elif path in latest:
-            warnings.append(f"Nome novo em falta ou ambíguo para {old}")
+            warnings.append(f"Missing or ambiguous new name for {old}")
         else:
             # Um nome e caminho novos só formam um par se o corpo for único.
             matches = [p for p, (n, _, body) in latest.items()
@@ -107,7 +107,7 @@ def compare(folder, groups, key, head):
                     and sum(v[2] == before[2] for v in history[entry["commit"]].values()) == 1):
                 propose("rename", old, matches[0])
             elif matches:
-                warnings.append(f"Renomeação ambígua de {old}")
+                warnings.append(f"Ambiguous rename of {old}")
                 used.update(matches)
             else:
                 propose("remove", old, None)
@@ -115,7 +115,7 @@ def compare(folder, groups, key, head):
         if path in used or name in known or name in pins:
             continue
         if not name or len(by_name[name]) != 1:
-            warnings.append(f"Nome ausente, incompatível ou repetido em {path}")
+            warnings.append(f"Missing, incompatible or duplicate name in {path}")
         else:
             propose("add", None, path)
     extra = {}
@@ -127,10 +127,10 @@ def compare(folder, groups, key, head):
         docs = blobs(folder, (oid for oid in profiles.values() if oid))
         for profile, oid in profiles.items():
             try:
-                require(oid, f"Falta o perfil {profile} em {key}.")
+                require(oid, f"Missing profile {profile} in {key}.")
                 parse_profile(docs[oid], key, profile)
             except ValueError:
-                warnings.append(f"Perfil inválido ou ausente em {key}: {profile}")
+                warnings.append(f"Invalid or missing profile in {key}: {profile}")
         if before != after:
             changes.append(dict(kind="resources", old=None, name=None, spec=None, otherPlugin=None,
                                 previous=before, tree=after))
@@ -148,7 +148,7 @@ def compare(folder, groups, key, head):
 def scan(groups, key):
     item = groups.items[key]
     refs = sorted({groups.entries[k]["commit"] for k in item["skills"]})
-    require(refs, "Sem versão de referência")
+    require(refs, "No baseline version")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         git(folder, "init", "--bare", "-q")

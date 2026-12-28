@@ -38,7 +38,7 @@ def context(name):
             continue
         file = CONTEXTS / folder / "context.md"
         if file.resolve() != file:
-            raise ValueError(f"Ligação inválida no contexto {folder}")
+            raise ValueError(f"Invalid link in context {folder}")
         chain.append(f"# {folder}\n{file.read_text(encoding='utf-8').strip()}")
     print("\n\n".join(chain))
 
@@ -70,7 +70,7 @@ def toggle(groups, name, scope, enable):
     if not exclude:
         caps.pop("exclude")
     with installation.changes(ROOT) as tx:
-        plugins.require(groups.unchanged(), "A configuração mudou. Repete a operação.")
+        plugins.require(groups.unchanged(), "Configuration changed. Try again.")
         tx.write(path, config)
         catalog()  # Desfaz a escrita se a seleção violar uma regra do catálogo.
     print(f"Review {path.relative_to(ROOT)}, run agent-home t3 --apply and check the MCP Gateway in T3.")
@@ -98,46 +98,46 @@ def linked_version(name, skills):
 
 def plugin_action(args):
     if args.context is not None and not args.context.strip():
-        raise ValueError("Indica um contexto válido ou global.")
+        raise ValueError("Specify a valid context or global.")
     groups = catalog()
     if args.action != "add" and (args.root is not None or args.resource or args.private):
-        raise ValueError("Usa --private, --root e --resource apenas com plugins add.")
+        raise ValueError("Use --private, --root and --resource only with plugins add.")
     if args.action in ("discover", "approve"):
         import maintenance
         if args.context or args.skill or args.plugin_name:
-            raise ValueError("A manutenção segue os âmbitos do catálogo.")
+            raise ValueError("Maintenance uses the scopes defined in the catalog.")
         if args.action == "approve":
             if args.details:
-                raise ValueError("Usa --details com discover.")
+                raise ValueError("Use --details with discover.")
             return maintenance.approve(groups, HOME, args.name, args.change, args.apply)
         if args.change or args.apply:
-            raise ValueError("A descoberta não aplica alterações.")
+            raise ValueError("Discovery does not apply changes.")
         code, report = maintenance.discover(groups, args.name)
         maintenance.show(code, report, args.details)
         if report["errors"]:
             raise SystemExit(1)
         return
     if args.change or args.apply:
-        raise ValueError("Usa --change e --apply com plugins approve.")
+        raise ValueError("Use --change and --apply with plugins approve.")
     if args.details and args.action != "load":
-        raise ValueError("Usa --details com plugins load.")
+        raise ValueError("Use --details with plugins load.")
     if args.action == "add":
         if args.context:
-            raise ValueError("Ativa o plugin com plugins enable depois de rever as versões.")
+            raise ValueError("Review the versions, then run plugins enable to activate the plugin.")
         return plugin_admin.add(groups, args.name, args.plugin_name, args.skill, args.root, args.resource, args.private)
     if args.skill or args.plugin_name:
-        raise ValueError("Usa --name e --skill apenas com plugins add.")
+        raise ValueError("Use --name and --skill only with plugins add.")
     named = args.action not in ("list", "resolve", "load")
     if named and args.name not in groups.items:
-        raise ValueError(f"Indica o nome de um plugin conhecido: {args.name}")
+        raise ValueError(f"Specify a known plugin name: {args.name}")
     if not named and args.name:
-        raise ValueError("Para escolher o contexto usa --context.")
+        raise ValueError("Use --context to select the context.")
     if args.name in groups.linked:
         if args.action in ("enable", "disable", "remove"):
-            raise ValueError("Gere a ativação e remoção destas skills na instalação de origem.")
+            raise ValueError("Manage activation and removal in the source installation.")
         if args.action in ("check", "update", "install"):
             if not groups.linked[args.name].is_dir():
-                raise ValueError("Pasta de skills indisponível nesta máquina.")
+                raise ValueError("Skills directory unavailable on this machine.")
             if args.action != "install":
                 print("Linked skills found. Update them at the source.")
                 return
@@ -145,7 +145,7 @@ def plugin_action(args):
         if args.action == "install" and args.name in groups.excluded:
             raise ValueError(f"{args.name} is excluded on this machine. Check machineExclusions.")
         if args.context:
-            raise ValueError("Usa --context com enable ou disable.")
+            raise ValueError("Use --context with enable or disable.")
         if args.action == "remove":
             return plugin_admin.remove(groups, args.name, HOME)
         return installation.install(groups, groups.config, HOME, (), True, False, args.name)

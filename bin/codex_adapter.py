@@ -31,7 +31,7 @@ def executable():
                  Path("/opt/homebrew/bin/codex")):
         if path and Path(path).is_absolute() and os.access(path, os.X_OK):
             return str(path)
-    sys.exit("Codex indisponível.")
+    sys.exit("Codex is unavailable.")
 
 
 def filtered_id(folder, skills):
@@ -63,7 +63,7 @@ def selection(cwd):
             cache = installation.directory(CODEX / "plugins/cache" / native_plugins.MARKET / key)
             if (list(cache.iterdir()) != [cache / version] or (cache / version).is_symlink()
                     or tree_id(folder).hex() != meta["tree"] or tree_id(cache / version).hex() != meta["tree"]):
-                raise ValueError("Cache nativa divergente.")
+                raise ValueError("Native cache mismatch.")
             plugin_id = key + native_plugins.SUFFIX
         else:
             plugin_id = filtered_id(folder, skills)
@@ -81,7 +81,7 @@ async def resolve(cwd):
     try:
         return await asyncio.to_thread(selection, cwd)
     except Exception:
-        print("Agent Home · seleção indisponível, mantidas as skills nativas.", file=sys.stderr)
+        print("Agent Home · selection unavailable. Kept the native skills.", file=sys.stderr)
         return {}
 
 
@@ -148,7 +148,7 @@ async def augment(binary, row):
         names = {s["name"].casefold() for s in row["skills"]}
         row["skills"].extend(s for s in entries if s["name"].casefold() not in names)
     except Exception:
-        print("Agent Home · consulta de skills incompleta.", file=sys.stderr)
+        print("Agent Home · incomplete skill list.", file=sys.stderr)
 
 
 def override(params, extra):
@@ -255,4 +255,4 @@ if __name__ == "__main__":
     except (asyncio.CancelledError, BrokenPipeError):
         pass
     except Exception:
-        sys.exit("Agent Home · falhou a comunicação com o Codex.")
+        sys.exit("Agent Home · could not communicate with Codex.")

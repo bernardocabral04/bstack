@@ -27,13 +27,13 @@ class NativePlugins(NativeFixture):
         config = self.home / ".codex/config.toml"
         cache = self.home / ".codex/plugins/cache/agent-home-local/agent-home/1.0.0"
         (cache / "hooks").mkdir()
-        self.assertIn("divergente", self.cli("install", "--apply", ok=False))
+        self.assertIn("mismatch", self.cli("install", "--apply", ok=False))
         self.assertTrue((cache / "hooks").is_dir())
         (cache / "hooks").rmdir()
         modified = config.read_text().replace("enabled = true\n", "enabled = true\nother = 1\n", 1)
         self.assertIn("other = 1", modified)
         config.write_text(modified)
-        self.assertIn("Preservado", self.cli("install", "--apply", ok=False))
+        self.assertIn("Kept", self.cli("install", "--apply", ok=False))
         self.assertEqual(config.read_text(), modified)
 
     def test_codex_interleaved_markets_and_missing_marker(self):
