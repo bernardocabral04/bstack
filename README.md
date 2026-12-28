@@ -1,4 +1,4 @@
-# Agent Home core
+# Agent Home
 
 Local context resolution, plugin selection and installation for coding agents. Python 3.11+ on Linux or macOS. A local configuration works without a fleet, hosted database or account.
 
