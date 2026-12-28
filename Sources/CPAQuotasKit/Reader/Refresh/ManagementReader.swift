@@ -167,20 +167,20 @@ public actor ManagementReader: PoolReader {
         await withCheckedContinuation { continuation in
             // Quem chegar primeiro, a resposta ou o corte, é quem responde.
             let pending = Mutex<CheckedContinuation<Result<ManagementResponse, TransportFailure>, Never>?>(continuation)
-            @Sendable func finish(_ result: Result<ManagementResponse, TransportFailure>) {
+            let finish: @Sendable (Result<ManagementResponse, TransportFailure>) -> Void = { result in
                 pending.withLock { pending in
                     defer { pending = nil }
                     return pending
                 }?.resume(returning: result)
             }
-            let send = Task {
+            let send = Task { @Sendable in
                 do throws(TransportFailure) {
                     finish(.success(try await transport.send(request)))
                 } catch {
                     finish(.failure(error))
                 }
             }
-            let deadline = Task {
+            let deadline = Task { @Sendable in
                 do { try await Task.sleep(for: .seconds(request.timeout)) } catch { return }
                 finish(.failure(.timedOut))
                 send.cancel()
