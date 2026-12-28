@@ -1,0 +1,29 @@
+{
+  "personal": {
+    "status": 404,
+    "headers": {
+      "Content-Type": "text/plain"
+    },
+    "body": "404 page not found"
+  },
+  "work": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "X-CPA-VERSION": "8.0.47"
+    },
+    "body": {
+      "files": []
+    }
+  },
+  "studio": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "X-CPA-VERSION": "8.1.27"
+    },
+    "body": {
+      "credentials": []
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "cpa-management",
+  "version": "3.0.0",
+  "description": "Set up and operate CLIProxyAPI pools: usage, quotas, accounts and clients, with the cpa-status, cpa-inventory and cpa-reauth commands.",
+  "skills": "./skills/"
+}

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>CPA Quotas: ícone da aplicação (Grafite)</title>
+  <desc>Desenho-mestre. Corpo de 824 em 1024 com raio de 185; os Três níveis em repouso, a branco sobre grafite, com a calha a 26 %. Os acabamentos de sistema do macOS aplicam-se na construção.</desc>
+  <defs>
+    <linearGradient id="grafite" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7c7c82"/><stop offset="1" stop-color="#29292b"/></linearGradient>
+    <linearGradient id="brilho" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".45"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#grafite)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="none" stroke="url(#brilho)" stroke-width="8"/>
+  <rect x="272" y="302" width="120" height="420" rx="60" fill="#fff" opacity=".26"/>
+  <rect x="272" y="302" width="120" height="420" rx="60" fill="#fff"/>
+  <rect x="452" y="302" width="120" height="420" rx="60" fill="#fff" opacity=".26"/>
+  <rect x="452" y="452" width="120" height="270" rx="60" fill="#fff"/>
+  <rect x="632" y="302" width="120" height="420" rx="60" fill="#fff" opacity=".26"/>
+  <rect x="632" y="572" width="120" height="150" rx="60" fill="#fff"/>
+</svg>

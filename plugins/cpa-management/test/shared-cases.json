@@ -1,0 +1,819 @@
+{
+  "about": [
+    "Os casos partilhados entre o CLI de gestão (Python) e a app CPA Quotas (Swift).",
+    "Três regras estão escritas dos dois lados: o estado de uma medição, a leitura das janelas pelos cabeçalhos do provider e os níveis de 20% e 5%.",
+    "Este ficheiro é lido por test_shared_cases.py, aqui ao lado, e por um teste Swift em Tests/CPAQuotasKitTests/Rules/SharedCases/. Mudar uma regra de um lado sem mudar a do outro falha um dos dois testes.",
+    "Os casos são escritos à mão, com contas e números inventados. Nunca se copiam de uma resposta real.",
+    "As horas vêm em UTC, e as dos cabeçalhos em segundos Unix. Os estados são current, old e resetWithoutReading; os níveis são normal, attention e critical, ou null quando a medição não marca a sua janela.",
+    "Em windowHeaders, cada janela esperada vem pelo nome que o provider lhe dá nos cabeçalhos, em minúsculas, e a quota restante vem arredondada a duas casas.",
+    "Em windowHeadersInAPool, a regra é a mesma de windowHeaders, com as contas de um pool pela ordem em que a resposta as traz: o que uma conta traz não muda o que se lê das outras.",
+    "Três coisas diferem de propósito e não têm casos: o estado da conta (a app não interpreta status_message, e o CLI interpreta), o histórico do Keeper (só o CLI o lê) e os nomes das janelas (cada lado mostra-as com os seus nomes, e a app aceita nomes de janela que o CLI não conhece).",
+    "leftOut tem os desacordos que o ADR 0019 deixa só escritos: em cada um, what diz o desacordo e why porque não se vê."
+  ],
+  "leftOut": [
+    {
+      "what": "As horas de observação com frações de segundo: o CLI compara-as ao segundo, e a app com as frações.",
+      "why": "No mesmo pool, quota é sempre tão recente como qualquer model_quotas e ganha dos dois lados. Entre pools, a diferença é menos de um segundo de consumo."
+    },
+    {
+      "what": "Os cabeçalhos de um provider numa conta do outro: o CLI lê as duas famílias em qualquer conta, e a app só a do provider da conta.",
+      "why": "O CLIProxyAPI filtra os cabeçalhos por provider."
+    },
+    {
+      "what": "Um empate de horas entre dois grupos de model_quotas: o CLI segue a ordem do JSON, e a app a das chaves.",
+      "why": "quota é tão recente como os dois e ganha. Além disso, o Go escreve as chaves de um mapa por ordem, o que não foi verificado no código do CLIProxyAPI."
+    },
+    {
+      "what": "Dois cabeçalhos do mesmo grupo cujos nomes só diferem nas maiúsculas: cada lado fica com o seu.",
+      "why": "O CLIProxyAPI escreve os nomes na forma canónica de cabeçalho do Go."
+    },
+    {
+      "what": "Um número com espaços à volta: o CLI lê-o, e a app ignora a janela.",
+      "why": "O CLIProxyAPI guarda o valor do cabeçalho tal como o Go o lê."
+    },
+    {
+      "what": "Uma hora de observação (observed_at) vazia: o CLI salta o grupo, e a app dá a conta por ilegível.",
+      "why": "O CLIProxyAPI omite o campo quando não há observação."
+    },
+    {
+      "what": "Um valor de cabeçalho que não é texto: o CLI lê um número do JSON, e true e false como 1 e 0, e perde a janela com null, uma lista ou um objeto; a app dá a conta por ilegível.",
+      "why": "O CLIProxyAPI só guarda texto e rejeita valores vazios."
+    }
+  ],
+  "readingState": [
+    {
+      "name": "medição recente, com a reposição por vir",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 62, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "state": "current"
+    },
+    {
+      "name": "medição com 24 horas certas",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 62, "observedAt": "2026-12-15T12:00:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "state": "current"
+    },
+    {
+      "name": "antiga pela primeira cláusula: mais de 24 horas",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 62, "observedAt": "2026-12-15T11:59:59Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "state": "old"
+    },
+    {
+      "name": "medição com a idade certa da duração da janela",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 48, "observedAt": "2026-12-16T07:00:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "state": "current"
+    },
+    {
+      "name": "antiga pela segunda cláusula: mais velha do que a duração da janela",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 48, "observedAt": "2026-12-16T06:59:59Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "state": "old"
+    },
+    {
+      "name": "medição 2 minutos certos no futuro",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 71, "observedAt": "2026-12-16T12:02:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "state": "current"
+    },
+    {
+      "name": "antiga pela terceira cláusula: mais de 2 minutos no futuro",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 71, "observedAt": "2026-12-16T12:02:01Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "state": "old"
+    },
+    {
+      "name": "a reposição 1 segundo depois da hora dada ainda está por vir",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 9, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T12:00:01Z", "durationSeconds": 18000},
+      "state": "current"
+    },
+    {
+      "name": "reposta sem leitura: a reposição já passou",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 9, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T11:59:00Z", "durationSeconds": 18000},
+      "state": "resetWithoutReading"
+    },
+    {
+      "name": "reposta sem leitura: a reposição é à hora dada",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 9, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T12:00:00Z", "durationSeconds": 18000},
+      "state": "resetWithoutReading"
+    },
+    {
+      "name": "a reposição passada vale mais do que a idade da medição",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 33, "observedAt": "2026-12-13T12:00:00Z", "resetAt": "2026-12-16T11:00:00Z", "durationSeconds": 604800},
+      "state": "resetWithoutReading"
+    },
+    {
+      "name": "a reposição passada vale mais do que uma medição do futuro",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 33, "observedAt": "2026-12-16T12:10:00Z", "resetAt": "2026-12-16T11:00:00Z", "durationSeconds": 604800},
+      "state": "resetWithoutReading"
+    }
+  ],
+  "windowHeaders": [
+    {
+      "name": "Claude: cada janela sai da utilização e da reposição, como quota restante",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "0.38",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800",
+          "anthropic-ratelimit-unified-7d_oi-utilization": "0.25",
+          "anthropic-ratelimit-unified-7d_oi-reset": "1797681600"
+        }}
+      },
+      "windows": {
+        "5h": {"remainingPercent": 62, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+        "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800},
+        "7d_oi": {"remainingPercent": 75, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: vale a medição mais recente, a de model_quotas",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }},
+        "model_quotas": {"model-a": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.57",
+          "anthropic-ratelimit-unified-7d-reset": "1797681600"
+        }}}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 43, "observedAt": "2026-12-16T11:45:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: vale a medição mais recente, a de quota",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:50:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.9",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }},
+        "model_quotas": {"model-a": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.57",
+          "anthropic-ratelimit-unified-7d-reset": "1797681600"
+        }}}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 10, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: num empate de horas vale a medição de quota",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.5",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }},
+        "model_quotas": {"model-a": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.75",
+          "anthropic-ratelimit-unified-7d-reset": "1797681600"
+        }}}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 50, "observedAt": "2026-12-16T11:45:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: os nomes dos cabeçalhos comparam-se sem distinguir maiúsculas",
+      "account": {
+        "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "Anthropic-RateLimit-Unified-5H-Utilization": "0.8765",
+          "ANTHROPIC-RATELIMIT-UNIFIED-5H-RESET": "1797435600"
+        }}
+      },
+      "windows": {
+        "5h": {"remainingPercent": 12.35, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000}
+      }
+    },
+    {
+      "name": "Claude: sem hora de observação não há medição",
+      "account": {
+        "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+        "quota": {"signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "0.38",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600"
+        }}
+      },
+      "windows": {}
+    },
+    {
+      "name": "Claude: vale o grupo que tem hora de observação",
+      "account": {
+        "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+        "quota": {"signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "0.38",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600"
+        }},
+        "model_quotas": {"model-a": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "0.6",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600"
+        }}}
+      },
+      "windows": {
+        "5h": {"remainingPercent": 40, "observedAt": "2026-12-16T11:45:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000}
+      }
+    },
+    {
+      "name": "Claude: uma janela precisa dos seus dois cabeçalhos",
+      "account": {
+        "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "0.38",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }}
+      },
+      "windows": {}
+    },
+    {
+      "name": "Claude: a utilização nos limites, 0 e 1",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "0",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "1",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }}
+      },
+      "windows": {
+        "5h": {"remainingPercent": 100, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+        "7d": {"remainingPercent": 0, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: sem cabeçalhos de quota não há janelas",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {}}
+      },
+      "windows": {}
+    },
+    {
+      "name": "Codex: cada janela sai da percentagem usada, da reposição e dos minutos",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "37.5",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 62.5, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+        "secondary": {"remainingPercent": 20, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: uma janela de 0 minutos ignora-se",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "12.34",
+          "x-codex-primary-reset-at": "1797670800",
+          "x-codex-primary-window-minutes": "10080",
+          "x-codex-secondary-used-percent": "100",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "0"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 87.66, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: uma janela precisa dos seus três cabeçalhos",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "37.5",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-window-minutes": "10080"
+        }},
+        "model_quotas": {"model-b": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300"
+        }}}
+      },
+      "windows": {}
+    },
+    {
+      "name": "Codex: vale a medição mais recente, entre quota e model_quotas",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "40",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300"
+        }},
+        "model_quotas": {"model-b": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "x-codex-primary-used-percent": "55",
+          "x-codex-primary-reset-at": "1797429600",
+          "x-codex-primary-window-minutes": "300"
+        }}}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 45, "observedAt": "2026-12-16T11:45:00Z", "resetAt": "2026-12-16T14:00:00Z", "durationSeconds": 18000}
+      }
+    },
+    {
+      "name": "Codex: vale a medição 1 segundo mais recente",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "x-codex-primary-used-percent": "40",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300"
+        }},
+        "model_quotas": {"model-b": {"observed_at": "2026-12-16T11:45:01Z", "signals": {
+          "x-codex-primary-used-percent": "55",
+          "x-codex-primary-reset-at": "1797429600",
+          "x-codex-primary-window-minutes": "300"
+        }}}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 45, "observedAt": "2026-12-16T11:45:01Z", "resetAt": "2026-12-16T14:00:00Z", "durationSeconds": 18000}
+      }
+    },
+    {
+      "name": "Codex: uma janela de 1 minuto conta",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "30",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "1"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 70, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 60}
+      }
+    },
+    {
+      "name": "Codex: num empate de horas vale a medição de quota",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "x-codex-secondary-used-percent": "40",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }},
+        "model_quotas": {"model-b": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "x-codex-secondary-used-percent": "55",
+          "x-codex-secondary-reset-at": "1797681600",
+          "x-codex-secondary-window-minutes": "10080"
+        }}}
+      },
+      "windows": {
+        "secondary": {"remainingPercent": 60, "observedAt": "2026-12-16T11:45:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: os nomes dos cabeçalhos comparam-se sem distinguir maiúsculas",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "X-Codex-Primary-Used-Percent": "91",
+          "X-CODEX-PRIMARY-RESET-AT": "1797435600",
+          "X-Codex-Primary-Window-Minutes": "300"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 9, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000}
+      }
+    },
+    {
+      "name": "Codex: a percentagem usada nos limites, 0 e 100",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "0",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "100",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 100, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+        "secondary": {"remainingPercent": 0, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: sem hora de observação não há medição",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"signals": {
+          "x-codex-primary-used-percent": "37.5",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300"
+        }}
+      },
+      "windows": {}
+    },
+    {
+      "name": "Claude: uma utilização acima de 1 é uma conta esgotada, com 0% de quota restante",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "1.04",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "37",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }}
+      },
+      "windows": {
+        "5h": {"remainingPercent": 0, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+        "7d": {"remainingPercent": 0, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: uma utilização abaixo de zero não é medição, e só essa janela se ignora",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "-0.2",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: por pouco que seja abaixo de zero, a utilização não é medição, nunca um 100% presumido",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "-0.00000000000000001",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: a quota restante arredonda-se a partir de 1 menos a utilização: 0,00025 são 99,98",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.00025",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 99.98, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: um valor abaixo de zero não tira o lugar a uma medição mais antiga da mesma janela",
+      "account": {
+        "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800"
+        }},
+        "model_quotas": {"model-a": {"observed_at": "2026-12-16T11:45:00Z", "signals": {
+          "anthropic-ratelimit-unified-7d-utilization": "-0.01",
+          "anthropic-ratelimit-unified-7d-reset": "1797681600"
+        }}}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: um cabeçalho que não se lê perde só a sua janela",
+      "account": {
+        "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "high",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800",
+          "anthropic-ratelimit-unified-7d_oi-utilization": "0.25",
+          "anthropic-ratelimit-unified-7d_oi-reset": "soon"
+        }}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Claude: uma utilização que não é um número finito perde só a sua janela",
+      "account": {
+        "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "anthropic-ratelimit-unified-5h-utilization": "inf",
+          "anthropic-ratelimit-unified-5h-reset": "1797435600",
+          "anthropic-ratelimit-unified-7d-utilization": "0.56",
+          "anthropic-ratelimit-unified-7d-reset": "1797670800",
+          "anthropic-ratelimit-unified-7d_oi-utilization": "nan",
+          "anthropic-ratelimit-unified-7d_oi-reset": "1797681600"
+        }}
+      },
+      "windows": {
+        "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: uma percentagem usada acima de 100 é uma conta esgotada, com 0% de quota restante",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "100.5",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "250",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 0, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+        "secondary": {"remainingPercent": 0, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: uma percentagem usada abaixo de zero não é medição, e só essa janela se ignora",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "-3",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "secondary": {"remainingPercent": 20, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: por pouco que seja abaixo de zero, a percentagem usada não é medição, nunca um 100% presumido",
+      "account": {
+        "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "-0.00000000000000001",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "secondary": {"remainingPercent": 20, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: uma percentagem usada que não se lê perde só a sua janela",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "low",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "secondary": {"remainingPercent": 20, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+      }
+    },
+    {
+      "name": "Codex: uma reposição que não se lê perde só a sua janela",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "37.5",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-reset-at": "later",
+          "x-codex-secondary-window-minutes": "10080"
+        }}
+      },
+      "windows": {
+        "primary": {"remainingPercent": 62.5, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000}
+      }
+    },
+    {
+      "name": "Codex: uns minutos que não se leem, ou abaixo de zero, perdem só a sua janela",
+      "account": {
+        "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+        "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+          "x-codex-primary-used-percent": "37.5",
+          "x-codex-primary-reset-at": "1797435600",
+          "x-codex-primary-window-minutes": "5h",
+          "x-codex-secondary-used-percent": "80",
+          "x-codex-secondary-reset-at": "1797670800",
+          "x-codex-secondary-window-minutes": "-10080"
+        }},
+        "model_quotas": {"model-b": {"observed_at": "2026-12-16T11:20:00Z", "signals": {
+          "x-codex-secondary-used-percent": "55",
+          "x-codex-secondary-reset-at": "1797681600",
+          "x-codex-secondary-window-minutes": "10080"
+        }}}
+      },
+      "windows": {
+        "secondary": {"remainingPercent": 45, "observedAt": "2026-12-16T11:20:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800}
+      }
+    }
+  ],
+  "windowHeadersInAPool": [
+    {
+      "name": "Claude: uma conta com um cabeçalho que não se lê, seguida de outra conta que se lê",
+      "accounts": [
+        {
+          "account": {
+            "name": "claude-ana@example.com", "provider": "claude", "email": "ana@example.com",
+            "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+              "anthropic-ratelimit-unified-5h-utilization": "0.38",
+              "anthropic-ratelimit-unified-5h-reset": "2026-12-16T15:40:00Z",
+              "anthropic-ratelimit-unified-7d-utilization": "0.56",
+              "anthropic-ratelimit-unified-7d-reset": "1797670800"
+            }}
+          },
+          "windows": {
+            "7d": {"remainingPercent": 44, "observedAt": "2026-12-16T11:30:00Z", "resetAt": "2026-12-19T09:00:00Z", "durationSeconds": 604800}
+          }
+        },
+        {
+          "account": {
+            "name": "claude-rui@example.org", "provider": "claude", "email": "rui@example.org",
+            "quota": {"observed_at": "2026-12-16T11:40:00Z", "signals": {
+              "anthropic-ratelimit-unified-5h-utilization": "0.6",
+              "anthropic-ratelimit-unified-5h-reset": "1797435600",
+              "anthropic-ratelimit-unified-7d-utilization": "0.9",
+              "anthropic-ratelimit-unified-7d-reset": "1797681600"
+            }}
+          },
+          "windows": {
+            "5h": {"remainingPercent": 40, "observedAt": "2026-12-16T11:40:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000},
+            "7d": {"remainingPercent": 10, "observedAt": "2026-12-16T11:40:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800}
+          }
+        }
+      ]
+    },
+    {
+      "name": "Codex: uma conta com um cabeçalho que não se lê, seguida de outra conta que se lê",
+      "accounts": [
+        {
+          "account": {
+            "name": "codex-bea@example.com", "provider": "codex", "email": "bea@example.com",
+            "quota": {"observed_at": "2026-12-16T11:30:00Z", "signals": {
+              "x-codex-primary-used-percent": "n/a",
+              "x-codex-primary-reset-at": "1797435600",
+              "x-codex-primary-window-minutes": "300"
+            }}
+          },
+          "windows": {}
+        },
+        {
+          "account": {
+            "name": "codex-tiago@example.org", "provider": "codex", "email": "tiago@example.org",
+            "quota": {"observed_at": "2026-12-16T11:40:00Z", "signals": {
+              "x-codex-primary-used-percent": "91",
+              "x-codex-primary-reset-at": "1797435600",
+              "x-codex-primary-window-minutes": "300"
+            }}
+          },
+          "windows": {
+            "primary": {"remainingPercent": 9, "observedAt": "2026-12-16T11:40:00Z", "resetAt": "2026-12-16T15:40:00Z", "durationSeconds": 18000}
+          }
+        }
+      ]
+    }
+  ],
+  "levels": [
+    {
+      "name": "quota inteira",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 100, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "normal"
+    },
+    {
+      "name": "logo acima dos 20%",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 20.01, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "normal"
+    },
+    {
+      "name": "nos 20% certos",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 20, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "attention"
+    },
+    {
+      "name": "logo abaixo dos 20%",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 19.99, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "attention"
+    },
+    {
+      "name": "compara-se a percentagem arredondada a duas casas: 20,004 são 20",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 20.004, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "attention"
+    },
+    {
+      "name": "a meio de duas centésimas vale o arredondamento do Python: 20,005 são 20",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 20.005, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "attention"
+    },
+    {
+      "name": "compara-se a percentagem arredondada a duas casas: 20,006 são 20,01",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 20.006, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": "normal"
+    },
+    {
+      "name": "logo acima dos 5%",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 5.01, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "attention"
+    },
+    {
+      "name": "nos 5% certos",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 5, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "critical"
+    },
+    {
+      "name": "logo abaixo dos 5%",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 4.99, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "critical"
+    },
+    {
+      "name": "compara-se a percentagem arredondada a duas casas: 5,004 são 5",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 5.004, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "critical"
+    },
+    {
+      "name": "a meio de duas centésimas vale o arredondamento do Python: 5,005 são 5",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 5.005, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "critical"
+    },
+    {
+      "name": "compara-se a percentagem arredondada a duas casas: 5,006 são 5,01",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 5.006, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "attention"
+    },
+    {
+      "name": "quota esgotada",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 0, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T13:00:00Z", "durationSeconds": 18000},
+      "level": "critical"
+    },
+    {
+      "name": "uma medição antiga não marca a sua janela",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 3, "observedAt": "2026-12-15T11:00:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": null
+    },
+    {
+      "name": "uma medição do futuro não marca a sua janela",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 12, "observedAt": "2026-12-16T12:10:00Z", "resetAt": "2026-12-19T12:00:00Z", "durationSeconds": 604800},
+      "level": null
+    },
+    {
+      "name": "uma janela reposta sem leitura não tem nível",
+      "now": "2026-12-16T12:00:00Z",
+      "window": {"remainingPercent": 3, "observedAt": "2026-12-16T11:50:00Z", "resetAt": "2026-12-16T11:59:00Z", "durationSeconds": 18000},
+      "level": null
+    }
+  ]
+}

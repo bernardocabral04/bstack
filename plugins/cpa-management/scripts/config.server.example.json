@@ -1,0 +1,17 @@
+{
+  "server": "cpa-server",
+  "pools": [
+    {
+      "name": "alpha",
+      "config": "/home/cpa/pools/alpha/config.yaml",
+      "keeper": "/home/cpa/keepers/alpha",
+      "unit": "cliproxyapi-alpha.service"
+    },
+    {
+      "name": "beta",
+      "config": "/home/cpa/pools/beta/config.yaml",
+      "keeper": "/home/cpa/keepers/beta",
+      "unit": "cliproxyapi-beta.service"
+    }
+  ]
+}

@@ -1,0 +1,124 @@
+{
+  "observed_at": "2026-12-16T12:00:00Z",
+  "files": [
+    {
+      "id": "claude-ana@example.com",
+      "auth_index": "1111111111111111",
+      "name": "claude-ana@example.com",
+      "provider": "claude",
+      "email": "ana@example.com",
+      "status": "active",
+      "status_message": "",
+      "disabled": false,
+      "unavailable": false,
+      "quota_blocked": false,
+      "requires_sign_in": false,
+      "renewal_state": "renewal_verified",
+      "recovery_stage": "inference_verified",
+      "access_token_expires_at": "2026-12-16T19:30:00Z",
+      "priority": 2,
+      "success": 41,
+      "failed": 0,
+      "cooldowns": [],
+      "quota": {
+        "observed_at": "2026-12-16T11:30:00Z",
+        "signals": {
+          "Anthropic-Ratelimit-Unified-Status": "allowed",
+          "Anthropic-Ratelimit-Unified-5h-Utilization": "0.38",
+          "Anthropic-Ratelimit-Unified-5h-Reset": "1797435600",
+          "Anthropic-Ratelimit-Unified-7d-Utilization": "0.56",
+          "Anthropic-Ratelimit-Unified-7d-Reset": "1797670800"
+        }
+      },
+      "model_quotas": {
+        "claude-opus-5": {
+          "observed_at": "2026-12-16T11:45:00Z",
+          "signals": {
+            "Anthropic-Ratelimit-Unified-7d-Utilization": "0.57",
+            "Anthropic-Ratelimit-Unified-7d-Reset": "1797670800",
+            "Anthropic-Ratelimit-Unified-7d_oi-Utilization": "0.25",
+            "Anthropic-Ratelimit-Unified-7d_oi-Reset": "1797670800"
+          }
+        }
+      }
+    },
+    {
+      "id": "claude-bruno@example.org",
+      "auth_index": "2222222222222222",
+      "name": "claude-bruno@example.org",
+      "provider": "claude",
+      "email": "bruno@example.org",
+      "status": "active",
+      "disabled": false,
+      "unavailable": false,
+      "requires_sign_in": false,
+      "renewal_state": "renewal_verified",
+      "access_token_expires_at": "2026-12-16T20:10:00Z",
+      "cooldowns": [
+        {
+          "scope": "model",
+          "model_key": "claude-opus-5",
+          "reason": "quota",
+          "http_status": 429,
+          "retry_at": "2026-12-16T15:40:00Z",
+          "remaining_seconds": 13200
+        },
+        {
+          "scope": "model",
+          "model_key": "claude-sonnet-5",
+          "reason": "transient_rate_limit",
+          "http_status": 429,
+          "retry_at": "2026-12-16T11:00:00Z",
+          "remaining_seconds": 0
+        }
+      ],
+      "quota": {
+        "signals": {}
+      }
+    },
+    {
+      "id": "codex-plus-carla@example.com",
+      "auth_index": "3333333333333333",
+      "name": "codex-plus-carla@example.com",
+      "provider": "codex",
+      "email": "carla@example.com",
+      "status": "active",
+      "disabled": false,
+      "unavailable": false,
+      "requires_sign_in": false,
+      "renewal_state": "renewal_verified",
+      "access_token_expires_at": "2026-12-20T08:00:00Z",
+      "priority": -1,
+      "cooldowns": [],
+      "quota": {
+        "observed_at": "2026-12-16T11:50:00Z",
+        "signals": {
+          "X-Codex-Plan-Type": "plus",
+          "X-Codex-Primary-Used-Percent": "63",
+          "X-Codex-Primary-Reset-At": "1797927300",
+          "X-Codex-Primary-Window-Minutes": "10080",
+          "X-Codex-Secondary-Used-Percent": "0",
+          "X-Codex-Secondary-Reset-At": "1797927300",
+          "X-Codex-Secondary-Window-Minutes": "0"
+        }
+      }
+    },
+    {
+      "id": "gemini-duarte@example.com",
+      "name": "gemini-duarte@example.com",
+      "provider": "gemini",
+      "email": "duarte@example.com",
+      "status": "active",
+      "disabled": false,
+      "unavailable": false,
+      "cooldowns": [],
+      "quota": {
+        "signals": {}
+      }
+    },
+    {
+      "name": "devin-sem-campos.json",
+      "provider": "devin"
+    }
+  ]
+}
