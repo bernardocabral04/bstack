@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Install and inspect a private Agent Home configuration."""
+import argparse
+from contextlib import redirect_stdout
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import plugins
+from context_paths import relative, resolve_path
+import installation
+import plugin_admin
+import skill_sources
+
+ROOT = Path(os.environ.get("AGENT_HOME_DIR") or Path.home() / ".agents").absolute()
+HOME = Path.home().resolve()
+CONTEXTS = ROOT / "contexts"
+
+
+def read(name):
+    return json.loads((ROOT / name).read_text(encoding="utf-8"))
+
+
+def resolve(name, optional=False, cwd=None):
+    return resolve_path(read("contexts/index.json"), HOME, name, optional, cwd)
+
+
+def context(name):
+    target = resolve(name)
+    chain = []
+    for folder in reversed([target, *target.parents]):
+        if folder == Path("."):
+            continue
+        file = CONTEXTS / folder / "context.md"
+        if file.resolve() != file:
+            raise ValueError(f"Ligação inválida no contexto {folder}")
+        chain.append(f"# {folder}\n{file.read_text(encoding='utf-8').strip()}")
+    print("\n\n".join(chain))
+
+
+def catalog(machine=None):
+    return plugins.Catalog(ROOT, read("config.json"), read("contexts/index.json"), read("skills-lock.json"), machine)
+
+
+def toggle(groups, name, scope, enable):
+    """Edita apenas a seleção declarativa. A instalação é uma operação explícita."""
+    path = CONTEXTS / scope / "config.json" if scope else ROOT / "config.json"
+    if name in groups.excluded:
+        raise ValueError(f"{name} excluído nesta máquina. Revê machineExclusions.")
+    if (name in groups.resolve(scope)) == enable:
+        print("Seleção em dia.")
+        return
+    config = json.loads(path.read_bytes()) if path.exists() else {}
+    caps = config.setdefault("capabilities", {})
+    exclude = caps.setdefault("exclude", {})
+    inherited = scope is not None and name in groups.resolve(scope.parent)
+    for section in (caps, exclude):
+        rules = section.get("plugins", [])
+        while name in rules:
+            rules.remove(name)
+        if not rules:
+            section.pop("plugins", None)
+    if enable != inherited:
+        (caps if enable else exclude).setdefault("plugins", []).append(name)
+    if not exclude:
+        caps.pop("exclude")
+    with installation.changes(ROOT) as tx:
+        plugins.require(groups.unchanged(), "A configuração mudou. Repete a operação.")
+        tx.write(path, config)
+        catalog()  # Desfaz a escrita se a seleção violar uma regra do catálogo.
+    print(f"Revê {path.relative_to(ROOT)}, aplica install --apply e confirma os MCPs no T3.")
+
+
+def linked_version(name, skills):
+    """Mostra a versão da origem ligada quando os manifestos nativos concordam."""
+    versions = set()
+    for harness in ("claude", "codex"):
+        manifest = skills.parent / f".{harness}-plugin" / "plugin.json"
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_bytes())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("name") != name:
+            return None
+        version = data.get("version")
+        if not isinstance(version, str) or not version.strip():
+            return None
+        versions.add(version)
+    return versions.pop() if len(versions) == 1 else None
+
+
+def plugin_action(args):
+    if args.context is not None and not args.context.strip():
+        raise ValueError("Indica um contexto válido ou global.")
+    groups = catalog()
+    if args.action != "add" and (args.root is not None or args.resource or args.private):
+        raise ValueError("Usa --private, --root e --resource apenas com plugins add.")
+    if args.action in ("discover", "approve"):
+        import maintenance
+        if args.context or args.skill or args.plugin_name:
+            raise ValueError("A manutenção segue os âmbitos do catálogo.")
+        if args.action == "approve":
+            if args.details:
+                raise ValueError("Usa --details com discover.")
+            return maintenance.approve(groups, HOME, args.name, args.change, args.apply)
+        if args.change or args.apply:
+            raise ValueError("A descoberta não aplica alterações.")
+        code, report = maintenance.discover(groups, args.name)
+        maintenance.show(code, report, args.details)
+        if report["errors"]:
+            raise SystemExit(1)
+        return
+    if args.change or args.apply:
+        raise ValueError("Usa --change e --apply com plugins approve.")
+    if args.details and args.action != "load":
+        raise ValueError("Usa --details com plugins load.")
+    if args.action == "add":
+        if args.context:
+            raise ValueError("Ativa o plugin com plugins enable depois de rever as versões.")
+        return plugin_admin.add(groups, args.name, args.plugin_name, args.skill, args.root, args.resource, args.private)
+    if args.skill or args.plugin_name:
+        raise ValueError("Usa --name e --skill apenas com plugins add.")
+    named = args.action not in ("list", "resolve", "load")
+    if named and args.name not in groups.items:
+        raise ValueError(f"Indica o nome de um plugin conhecido: {args.name}")
+    if not named and args.name:
+        raise ValueError("Para escolher o contexto usa --context.")
+    if args.name in groups.linked:
+        if args.action in ("enable", "disable", "remove"):
+            raise ValueError("Gere a ativação e remoção destas skills na instalação de origem.")
+        if args.action in ("check", "update", "install"):
+            if not groups.linked[args.name].is_dir():
+                raise ValueError("Pasta de skills indisponível nesta máquina.")
+            if args.action != "install":
+                print("Pasta de skills disponível. Atualiza as skills na instalação de origem.")
+                return
+    if args.action in ("install", "remove"):
+        if args.action == "install" and args.name in groups.excluded:
+            raise ValueError(f"{args.name} excluído nesta máquina. Revê machineExclusions.")
+        if args.context:
+            raise ValueError("Usa --context com enable ou disable.")
+        if args.action == "remove":
+            return plugin_admin.remove(groups, args.name, HOME)
+        return installation.install(groups, groups.config, HOME, (), True, False, args.name)
+    if args.action in ("check", "update"):
+        if args.name in groups.excluded:
+            raise ValueError(f"{args.name} excluído nesta máquina. Revê machineExclusions.")
+        item = groups.items[args.name]
+        if item["source"] == "local":
+            print("Skills locais verificadas. As atualizações vêm do Git do Agent Home.")
+            return
+        skill_sources.upstream(groups, args.action, item["skills"])
+        return
+    if args.action in ("enable", "disable"):
+        scope = resolve(args.context) if args.context and args.context != "global" else None
+        toggle(groups, args.name, scope, args.action == "enable")
+        return
+    target = None if args.context == "global" else resolve(args.context, optional=args.context is None)
+    if args.action == "load":
+        result = groups.load(target, args.details)
+        if result:
+            print(result)
+        return
+    active = groups.resolve(target)
+    keys = [args.name] if named else active if args.action == "resolve" else groups.items
+    selection = groups.capabilities(target)["enabled"] if args.action == "resolve" else None
+    result = groups.describe(active, keys, selection)
+    for name, folder in groups.linked.items():
+        if name in result and result[name]["available"]:
+            version = linked_version(name, folder)
+            if version:
+                result[name]["version"] = version
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def initialize():
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for folder in ("contexts", "capabilities/plugins"):
+        (ROOT / folder).mkdir(parents=True)
+    config = {"active": ["codex"], "capabilities": {"plugins": []}, "harnesses": {
+        "codex": {"nativePlugins": True, "rules": ".codex/AGENTS.md"},
+        "claude": {"nativePlugins": True, "rules": ".claude/rules/agent-home.md"},
+        "opencode": {"skills": ".config/opencode/skills", "skillSeparator": ":"},
+    }}
+    for name, value in (("config.json", config), ("contexts/index.json", {}),
+                        ("skills-lock.json", {"version": 2, "skills": {}})):
+        (ROOT / name).write_text(installation.json_text(value))
+    (ROOT / "AGENTS.md").write_text("# Agent instructions\n")
+    (ROOT / ".gitignore").write_text(".local/\ncapabilities/.agents/\ncapabilities/.claude-plugin/\n")
+    print(ROOT)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init")
+    commands.add_parser("context").add_argument("name", nargs="?")
+    setup = commands.add_parser("install")
+    mode = setup.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    group = commands.add_parser("plugins", help="Consulta plugins e prepara versões por coleção")
+    group.add_argument("action", choices=["list", "show", "resolve", "load", "check", "update", "enable", "disable",
+                                         "add", "install", "remove", "discover", "approve"])
+    group.add_argument("name", nargs="?")
+    group.add_argument("--name", dest="plugin_name", help="Nome local para plugins add")
+    group.add_argument("--private", action="store_true", help="Usar a autenticação local do gh em plugins add")
+    group.add_argument("--root", help="Raiz do plugin no repositório")
+    group.add_argument("--resource", action="append", default=[], help="Pasta partilhada na raiz (repetível)")
+    group.add_argument("--skill", action="append", default=[], help="Skill a incluir (repetível em add)")
+    group.add_argument("--details", action="store_true", help="Detalhes das skills em load ou relatório JSON em discover")
+    group.add_argument("--change", type=int, action="append", help="Número de alteração do relatório (repetível)")
+    group.add_argument("--apply", action="store_true", help="Aplica a seleção de plugins approve nesta máquina")
+    group.add_argument("--context", help="Pasta atual para consulta, global para enable e disable")
+    args = parser.parse_args()
+    if ROOT.resolve() != ROOT:
+        parser.error("Choose a configuration directory without symbolic links")
+    if args.command == "init":
+        initialize()
+        return
+    with (ROOT / "config.json").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == "context":
+            context(args.name)
+        elif args.command == "plugins":
+            plugin_action(args)
+        else:
+            groups = catalog()
+            installation.install(groups, groups.config, HOME, (), args.apply, args.check)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))
