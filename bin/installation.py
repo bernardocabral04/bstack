@@ -170,7 +170,7 @@ def plan(groups, config, home, harnesses=(), plugin=None, removing=False, *, def
             if path.resolve() == src or (path.is_file() and src.read_bytes() in path.read_bytes()):
                 continue
             directory(path.parent)
-            require(not present(path), f"Preservado {path}. Integra primeiro as regras.")
+            require(not present(path), f"Kept existing file {path}. Merge the rules manually first.")
             links[path] = src
         # Após um pull, remove da descoberta as skills retiradas noutra máquina.
         for skill in state.keys() - groups.owners.keys():
@@ -269,7 +269,7 @@ def apply_plan(tx, groups, plan, downloads, shared):
             if src:
                 tx.move(src, backup / skill)
             del updated[skill]
-        print(f"Skills retiradas guardadas em {backup}")
+        print(f"Retired skills saved in {backup}")
     for skill in pending:
         dest = groups.folder(skill)
         tx.save(dest)
@@ -300,24 +300,24 @@ def install(groups, config, home, harnesses, apply, check, plugin=None):
     refresh = any((pending, moves, retired, resources))
     native = None if refresh else native_plan(groups, home, harnesses)
     if not any((refresh, links, unlink, native)):
-        print("Integrações em dia.")
+        print("Integrations up to date.")
         if apply and old != current and not plugin:
             with changes(root) as tx:
                 tx.write(receipt, current)
         return
-    require(not check, "Integrações em falta.")
+    require(not check, "Integrations need an update.")
     if native:
-        print(f"Plugins nativos · {len(native.copies)} caches e {len(native.files)} ficheiros a sincronizar")
+        print(f"Native plugins · {len(native.copies)} caches and {len(native.files)} files to update")
     for key, (_, spec) in resources.items():
-        print(f"Recursos de {key} · " + (", ".join(spec["resources"]) if spec else "arquivar"))
+        print(f"Resources for {key} · " + (", ".join(spec["resources"]) if spec else "archive"))
     for name, spec in pending.items():
         print(f"{spec['source']} → {groups.folder(name)}")
     for src, dest in moves.items():
         print(f"{src} → {dest}")
     for path in sorted(unlink):
-        print(f"Desligar {path}")
+        print(f"Unlink {path}")
     for name in retired:
-        print(f"Arquivar {name}")
+        print(f"Archive {name}")
     for path, src in links.items():
         print(f"{path} -> {src}")
     if not apply:

@@ -72,6 +72,8 @@ def publish(apply):
         stage = Path(tmp).resolve()
         paths = build(catalog(), None, stage, common=True)
         candidate = stage / "plugins-view"
+        # A configuration can have only project skills or no plugins at all.
+        candidate.mkdir(mode=0o700, exist_ok=True)
         fingerprint = json.dumps(contents(candidate), sort_keys=True).encode()
         dest = installation.directory(STATE / hashlib.sha256(fingerprint).hexdigest()[:24])
         output = dest / "skills.json"

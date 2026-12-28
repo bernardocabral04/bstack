@@ -5,7 +5,7 @@ from pathlib import Path
 def relative(name):
     path = Path(name)
     if path.is_absolute() or ".." in path.parts or not path.parts:
-        raise ValueError(f"Caminho inválido: {name}")
+        raise ValueError(f"Invalid path: {name}")
     return path
 
 
@@ -58,8 +58,8 @@ def resolve_path(index, home, name, optional=False, cwd=None):
     if not matches and optional:
         return None
     if not matches:
-        raise ValueError("Sem contexto associado. Usa as regras globais.")
+        raise ValueError("No matching context. Use the global rules.")
     if len(matches) > 1:
-        raise ValueError("Contexto ambíguo. Indica o caminho completo.")
+        raise ValueError("Ambiguous context. Specify the full name.")
     (target,) = matches
     return target

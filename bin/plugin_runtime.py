@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import tempfile
@@ -238,11 +237,6 @@ def prepare(groups, target, harness, stage):
                                 "-c", f"agents.{name}.config_file=" + json.dumps(str(config), ensure_ascii=False)])
         return command, env
     require(harness == "opencode", "Harness sem adaptador nativo.")
-    spec = json.loads((groups.root / "harnesses/opencode/harness.json").read_bytes())
-    arch = platform.machine().replace("x86_64", "x64").replace("aarch64", "arm64")
-    pkg = spec["packages"][platform.system().lower() + "-" + arch]
-    managed = spec["config"]["binaryPath"].format(home=Path.home(), version=spec["version"], package=pkg)
-    command = [managed if os.access(managed, os.X_OK) else binary]
     require(not os.environ.get("OPENCODE_CONFIG_DIR"), "Já existe um OPENCODE_CONFIG_DIR nesta sessão.")
     separator = groups.config["harnesses"][harness].get("skillSeparator", ":")
     paths = [opencode_skills(folder, stage, separator) for folder, _ in selected]

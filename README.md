@@ -1,26 +1,69 @@
 # Agent Home
 
-Local context resolution, plugin selection and installation for coding agents. Python 3.11+ on Linux or macOS. A local configuration works without a fleet, hosted database or account.
+Keep one set of instructions, contexts and skills for your coding agents in [T3 Code](https://t3.codes/). Select a plugin for a whole team, narrow it to one project or exclude a skill in a subfolder. Each agent gets the selection for its working directory.
 
-## First use
+The program lives in this repository. Your instructions and plugin choices live in a separate directory you control. You can version that directory privately and reuse it across machines. Fleet is optional.
 
-Clone the code outside the private configuration directory. Start with a new, empty location. The CLI refuses to initialize an existing directory.
+## Try it
+
+Use Linux or macOS with Git, Python 3.11 or later, T3 Code on your PATH and at least one installed agent. The default agent is Codex. The local example needs no model calls or downloads after cloning.
 
 ```sh
-export AGENT_HOME_DIR="$HOME/.config/my-agent-home"
-bin/agent-home init
-bin/agent-home plugins load
-bin/agent-home install
+git clone https://github.com/bernardocabral04/agent-home.git
+cd agent-home
+export PATH="$PWD/bin:$PATH"
+export AGENT_HOME_DIR="$HOME/.config/agent-home"
+agent-home init
+agent-home t3
 ```
 
-Edit AGENTS.md and config.json. The initial target is Codex. Review all changes first. Running `install --apply` writes user settings, links rules and installs selected skills for the active harnesses. Check with `install --check`. Keep your configuration under private version control and secrets outside it. The CLI uses ~/.agents by default. Use a single checkout to administer each user.
+Choose a **new directory** for `init`. It refuses to overwrite an existing one. Keep the two exports in your shell configuration with the absolute path to this checkout. Without `AGENT_HOME_DIR` the default is `~/.agents`. Use a single configuration per OS user. Changing this variable alone does not isolate your agent profiles.
 
-## Project settings
+For several agents, replace the init command with this one.
 
-Map a context such as org/demo to a list of project paths relative to the user home in contexts/index.json. Put instructions in contexts/org/context.md and contexts/org/demo/context.md. Read the inherited text with `bin/agent-home context org/demo`. Add per-context plugin selections and exclusions under capabilities in each context's config.json.
+```sh
+agent-home init --harness codex --harness claude --harness opencode --harness agy
+```
 
-A local plugin lives at capabilities/plugins/NAME and needs an agent-home.json declaring the skill source and included names, skills/NAME/SKILL.md for each skill, and plugin manifests for any active native harness. Check the effective selection with `plugins resolve --context org/demo`. For third-party content review the pinned source and each change before applying it.
+### Add your first project
 
-## Scope
+On a fresh configuration only, copy the [example](examples/demo) from this checkout. It maps `~/Projects/demo-site` to `team/site`. The site inherits team writing rules and adds a proofreading skill.
 
-This extraction supplies the shared Python modules and a small CLI. Native Claude Code and Codex installation uses the user profile. The optional workspace and Antigravity adapters expect a standard ~/.agents layout and a host application to launch them. Machine-specific bootstrap, provider credentials, gateway registration and deployment policies belong to the operator. Run `python3 -B -m unittest discover -s tests` for isolated smoke tests.
+```sh
+cp -R examples/demo/. "$AGENT_HOME_DIR/"
+agent-home context team/site
+agent-home plugins load --context team/site
+agent-home plugins load --context global
+```
+
+The site lists `editorial:proofread`. The global selection is empty. Edit `contexts/index.json` in your private directory to point to a real project, using paths relative to your home directory. From a project folder you can omit the context name.
+
+### Connect T3 Code
+
+Review the paths and settings in the preview before applying. Back up your existing agent settings first.
+
+```sh
+agent-home t3
+agent-home t3 --apply
+agent-home t3 --check
+```
+
+Use the printed paths in your [T3 provider settings](docs/t3.md) to enable project-specific discovery. The command manages local rules, plugin caches and catalogs. You retain control of provider profiles, credentials and the MCP Gateway. If you also want a T3 project for the private configuration directory, use `agent-home t3 --add-project --apply` once.
+
+## Manage a workspace
+
+- Run `agent-home capabilities` to inspect the effective selection and its origins.
+- Run `agent-home plugins resolve --context team/site` to inspect the plugin list.
+- Run `agent-home run claude` from the workspace for a local session with the selected plugins.
+- Follow the [configuration guide](docs/configuration.md) for private version control, exclusions, sources and updates.
+
+## Development
+
+The tests use disposable profiles and stand-ins for provider processes. Run them with Python, Git and Node.js 22 or later. No account is needed.
+
+```sh
+python3 -B -m unittest discover -s tests
+node tests/opencode.mjs
+```
+
+See [security and dependencies](SECURITY.md) and the [MIT license](LICENSE).

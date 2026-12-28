@@ -12,12 +12,12 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 import plugins
-from context_paths import relative, resolve_path
+from context_paths import resolve_path
 import installation
 import plugin_admin
 import skill_sources
 
-ROOT = Path(os.environ.get("AGENT_HOME_DIR") or Path.home() / ".agents").absolute()
+ROOT = Path(os.environ.get("AGENT_HOME_DIR") or Path.home().resolve() / ".agents")
 HOME = Path.home().resolve()
 CONTEXTS = ROOT / "contexts"
 
@@ -51,9 +51,9 @@ def toggle(groups, name, scope, enable):
     """Edita apenas a seleção declarativa. A instalação é uma operação explícita."""
     path = CONTEXTS / scope / "config.json" if scope else ROOT / "config.json"
     if name in groups.excluded:
-        raise ValueError(f"{name} excluído nesta máquina. Revê machineExclusions.")
+        raise ValueError(f"{name} is excluded on this machine. Check machineExclusions.")
     if (name in groups.resolve(scope)) == enable:
-        print("Seleção em dia.")
+        print("Selection up to date.")
         return
     config = json.loads(path.read_bytes()) if path.exists() else {}
     caps = config.setdefault("capabilities", {})
@@ -73,7 +73,7 @@ def toggle(groups, name, scope, enable):
         plugins.require(groups.unchanged(), "A configuração mudou. Repete a operação.")
         tx.write(path, config)
         catalog()  # Desfaz a escrita se a seleção violar uma regra do catálogo.
-    print(f"Revê {path.relative_to(ROOT)}, aplica install --apply e confirma os MCPs no T3.")
+    print(f"Review {path.relative_to(ROOT)}, run agent-home t3 --apply and check the MCP Gateway in T3.")
 
 
 def linked_version(name, skills):
@@ -139,11 +139,11 @@ def plugin_action(args):
             if not groups.linked[args.name].is_dir():
                 raise ValueError("Pasta de skills indisponível nesta máquina.")
             if args.action != "install":
-                print("Pasta de skills disponível. Atualiza as skills na instalação de origem.")
+                print("Linked skills found. Update them at the source.")
                 return
     if args.action in ("install", "remove"):
         if args.action == "install" and args.name in groups.excluded:
-            raise ValueError(f"{args.name} excluído nesta máquina. Revê machineExclusions.")
+            raise ValueError(f"{args.name} is excluded on this machine. Check machineExclusions.")
         if args.context:
             raise ValueError("Usa --context com enable ou disable.")
         if args.action == "remove":
@@ -151,10 +151,10 @@ def plugin_action(args):
         return installation.install(groups, groups.config, HOME, (), True, False, args.name)
     if args.action in ("check", "update"):
         if args.name in groups.excluded:
-            raise ValueError(f"{args.name} excluído nesta máquina. Revê machineExclusions.")
+            raise ValueError(f"{args.name} is excluded on this machine. Check machineExclusions.")
         item = groups.items[args.name]
         if item["source"] == "local":
-            print("Skills locais verificadas. As atualizações vêm do Git do Agent Home.")
+            print("Local skills verified. Edit them in the configuration repository.")
             return
         skill_sources.upstream(groups, args.action, item["skills"])
         return
@@ -180,19 +180,27 @@ def plugin_action(args):
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-def initialize():
+HARNESSES = ("codex", "claude", "opencode", "agy")
+
+
+def initialize(active):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=False)
     for folder in ("contexts", "capabilities/plugins"):
         (ROOT / folder).mkdir(parents=True)
-    config = {"active": ["codex"], "capabilities": {"plugins": []}, "harnesses": {
+    config = {"active": active, "capabilities": {"plugins": []}, "harnesses": {
         "codex": {"nativePlugins": True, "rules": ".codex/AGENTS.md"},
         "claude": {"nativePlugins": True, "rules": ".claude/rules/agent-home.md"},
-        "opencode": {"skills": ".config/opencode/skills", "skillSeparator": ":"},
+        "agy": {"rules": ".gemini/AGENTS.md"},
+        "opencode": {"rules": ".config/opencode/AGENTS.md", "skills": ".config/opencode/skills", "skillSeparator": ":"},
     }}
     for name, value in (("config.json", config), ("contexts/index.json", {}),
                         ("skills-lock.json", {"version": 2, "skills": {}})):
         (ROOT / name).write_text(installation.json_text(value))
-    (ROOT / "AGENTS.md").write_text("# Agent instructions\n")
+    (ROOT / "AGENTS.md").write_text(
+        "# Agent instructions\n\nAt the start of a task or when switching projects, run "
+        "`agent-home plugins load` in the workspace. Follow applicable instructions and "
+        "read the relevant skills. Use `agent-home context` for project preferences. "
+        "If no context matches, use the global rules.\n")
     (ROOT / ".gitignore").write_text(".local/\ncapabilities/.agents/\ncapabilities/.claude-plugin/\n")
     print(ROOT)
 
@@ -200,30 +208,54 @@ def initialize():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init")
-    commands.add_parser("context").add_argument("name", nargs="?")
-    setup = commands.add_parser("install")
+    parser.add_argument("--version", action="version", version="agent-home 0.1.0")
+    init = commands.add_parser("init", help="Create a new private configuration")
+    init.add_argument("--harness", choices=HARNESSES, action="append", help="Repeat to select more than one")
+    run = commands.add_parser("run", help="Launch a local agent with the current project's plugins")
+    run.add_argument("harness", choices=HARNESSES)
+    run.add_argument("arguments", nargs=argparse.REMAINDER)
+    delegate = commands.add_parser("delegation", help="Print a T3 delegation payload without sending it")
+    delegate.add_argument("profile")
+    delegate.add_argument("--task", required=True, help="Task description or - for stdin")
+    commands.add_parser("capabilities", help="Show effective skills, profiles and MCP selections").add_argument("--context")
+    commands.add_parser("context", help="Read inherited instructions for a workspace or context name").add_argument("name", nargs="?")
+    setup = commands.add_parser("install", help="Preview or install local integrations")
+    setup.add_argument("harness", choices=HARNESSES, nargs="?")
+    t3 = commands.add_parser("t3", help="Install local integrations and refresh T3 catalogs")
+    t3.add_argument("--add-project", action="store_true", help="Register the configuration directory in T3")
+    plan = t3.add_mutually_exclusive_group()
+    plan.add_argument("--apply", action="store_true")
+    plan.add_argument("--check", action="store_true")
     mode = setup.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--check", action="store_true")
-    group = commands.add_parser("plugins", help="Consulta plugins e prepara versões por coleção")
+    group = commands.add_parser("plugins", help="Manage plugins and review pinned versions")
     group.add_argument("action", choices=["list", "show", "resolve", "load", "check", "update", "enable", "disable",
                                          "add", "install", "remove", "discover", "approve"])
     group.add_argument("name", nargs="?")
-    group.add_argument("--name", dest="plugin_name", help="Nome local para plugins add")
-    group.add_argument("--private", action="store_true", help="Usar a autenticação local do gh em plugins add")
-    group.add_argument("--root", help="Raiz do plugin no repositório")
-    group.add_argument("--resource", action="append", default=[], help="Pasta partilhada na raiz (repetível)")
-    group.add_argument("--skill", action="append", default=[], help="Skill a incluir (repetível em add)")
-    group.add_argument("--details", action="store_true", help="Detalhes das skills em load ou relatório JSON em discover")
-    group.add_argument("--change", type=int, action="append", help="Número de alteração do relatório (repetível)")
-    group.add_argument("--apply", action="store_true", help="Aplica a seleção de plugins approve nesta máquina")
-    group.add_argument("--context", help="Pasta atual para consulta, global para enable e disable")
+    group.add_argument("--name", dest="plugin_name", help="Local name for plugins add")
+    group.add_argument("--private", action="store_true", help="Use local gh authentication for plugins add")
+    group.add_argument("--root", help="Plugin root in the source repository")
+    group.add_argument("--resource", action="append", default=[], help="Shared root directory (repeatable)")
+    group.add_argument("--skill", action="append", default=[], help="Skill to include (repeatable)")
+    group.add_argument("--details", action="store_true", help="Include skill details or print a JSON discovery report")
+    group.add_argument("--change", type=int, action="append", help="Change number from the report (repeatable)")
+    group.add_argument("--apply", action="store_true", help="Apply approved changes to this machine")
+    group.add_argument("--context", help="Defaults to the current directory for queries and global for enable/disable")
     args = parser.parse_args()
-    if ROOT.resolve() != ROOT:
-        parser.error("Choose a configuration directory without symbolic links")
+    if not ROOT.is_absolute() or ROOT.resolve() != ROOT:
+        parser.error("Choose an absolute configuration directory without symbolic links")
+    if args.command == "capabilities" and args.context is not None and not args.context.strip():
+        parser.error("Choose a context or global")
+    if args.command == "t3" and args.add_project and args.check:
+        parser.error("--add-project is only available for preview or apply")
     if args.command == "init":
-        initialize()
+        initialize(list(dict.fromkeys(args.harness or ["codex"])))
+        return
+    if args.command == "delegation" and args.task == "-":
+        args.task = sys.stdin.read()
+    if args.command == "run":
+        launch(args)
         return
     with (ROOT / "config.json").open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -231,9 +263,70 @@ def main():
             context(args.name)
         elif args.command == "plugins":
             plugin_action(args)
+        elif args.command == "capabilities":
+            scope = None if args.context == "global" else resolve(args.context, optional=args.context is None)
+            print(json.dumps(catalog().capabilities(scope), indent=2, ensure_ascii=False))
+        elif args.command == "delegation":
+            payload = catalog().delegation(resolve(None, optional=True), args.profile, args.task)
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            groups = catalog()
-            installation.install(groups, groups.config, HOME, (), args.apply, args.check)
+            install(args)
+
+
+def install(args):
+    import t3_setup
+    groups = catalog()
+    t3 = args.command == "t3"
+    selected = [] if t3 or not args.harness else [args.harness]
+    if selected and args.harness not in groups.active:
+        raise ValueError(f"Inactive harness: {args.harness}")
+    active = selected or groups.active
+    if t3:
+        t3_setup.probe(active)
+        if args.add_project:
+            print(f"Register configuration project in T3: {ROOT}")
+    if args.check:
+        with redirect_stdout(None):
+            installation.install(groups, groups.config, HOME, selected, False, True)
+        pending = t3_setup.catalogs(active)
+        if pending:
+            raise ValueError("Run agent-home t3 --apply to refresh " + ", ".join(pending))
+        print("Integrations up to date.")
+        return
+    installation.install(groups, groups.config, HOME, selected, args.apply, False)
+    if t3 and args.apply:
+        changed = t3_setup.catalogs(active, apply=True)
+        if changed:
+            print("Updated catalogs: " + ", ".join(changed))
+        if args.add_project:
+            subprocess.run(["t3", "project", "add", str(ROOT), "--title", "Agent Home"], check=True)
+    elif t3:
+        for name in ("claude", "agy"):
+            if name in active:
+                print(f"Will reconcile the {name} catalog after installation.")
+
+
+def launch(args):
+    import plugin_runtime
+    if args.harness == "codex" and any(a.startswith("-C") or a.split("=")[0] == "--cd" for a in args.arguments):
+        raise ValueError("Run Agent Home from the target directory.")
+    if args.harness == "agy":
+        if "agy" not in catalog().active:
+            raise ValueError("Inactive harness: agy")
+        adapter = Path(__file__).resolve().parent / "t3/agy"
+        os.execv(adapter, [str(adapter), *args.arguments])
+    if args.harness == "opencode":
+        if any(a.split("=")[0] == "--server" for a in args.arguments):
+            raise ValueError("Launch OpenCode locally to select workspace skills.")
+        first = args.arguments[0] if args.arguments else ""
+        if (not first or first.startswith("-") or first in ("run", "api")) and "--standalone" not in args.arguments:
+            args.arguments.insert(0, "--standalone")
+    with tempfile.TemporaryDirectory() as tmp:
+        with (ROOT / "config.json").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            command, env = plugin_runtime.prepare(catalog(), resolve(None, optional=True),
+                                                  args.harness, Path(tmp).resolve())
+        sys.exit(subprocess.run([*command, *args.arguments], env={**os.environ, **env}).returncode)
 
 
 if __name__ == "__main__":

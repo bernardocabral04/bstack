@@ -16,7 +16,9 @@ import plugins
 from skill_sources import tree_id
 
 HOME = Path.home().resolve()
-ROOT = HOME / ".agents"
+ROOT = Path(os.environ.get("AGENT_HOME_DIR") or HOME / ".agents")
+if not ROOT.is_absolute() or ROOT.resolve() != ROOT:
+    sys.exit("AGENT_HOME_DIR must be an absolute path without symlinks")
 STATE = HOME / ".local/share/agent-home/claude-catalog"
 
 

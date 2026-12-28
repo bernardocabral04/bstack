@@ -29,7 +29,7 @@ class CleanInstall(unittest.TestCase):
         self.cli("install", "--apply")
         self.assertTrue((self.home / ".codex/AGENTS.md").samefile(self.root / "AGENTS.md"))
         self.cli("install", "--check")
-        self.assertIn("em dia", self.cli("install", "--apply"))
+        self.assertIn("up to date", self.cli("install", "--apply"))
 
     def test_preserve(self):
         path = self.home / ".codex/AGENTS.md"

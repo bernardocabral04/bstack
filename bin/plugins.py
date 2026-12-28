@@ -184,11 +184,6 @@ class Catalog:
         self.global_ids = public
         self.global_skills = {s for s, owner in self.owners.items()
                               if (s if owner == "standalone" else skill_id(owner, s)) in public}
-        if "agent-home" in self.items:
-            require("agent-home" in self.always, "O plugin agent-home tem de ser global e sem exclusões.")
-            require(self.items["agent-home"]["source"] == "local" and
-                    "agent-home:project-context" in public,
-                    "Mantém project-context global no plugin agent-home.")
 
     def register_mcp(self, key, spec):
         require(re.fullmatch(r"[\w.-]+", key) and isinstance(spec, dict), f"MCP inválido: {key}")
@@ -253,7 +248,7 @@ class Catalog:
                     f"Exceção de máquina inválida em {key}")
             hidden = set(names(spec.get("plugins", []), key))
             skip = set(names(spec.get("harnesses", []), key))
-            require(hidden <= self.items.keys() and "agent-home" not in hidden,
+            require(hidden <= self.items.keys(),
                     f"Exclusão de plugin inválida em {key}")
             require(skip <= self.config["harnesses"].keys() and set(active) - skip,
                     f"Revê os harnesses em {key}. Mantém pelo menos um ativo.")
@@ -400,7 +395,7 @@ class Catalog:
             _, body = docs[profile]
             role = self.items[key]["delegations"][profile]
         return dict(title=profile, role=role,
-                    task=f"{body}\n\nTrabalha apenas em leitura, sem editar ficheiros nem delegar.\n\n{task.strip()}")
+                    task=f"{body}\n\nWork in read-only mode. Do not edit files or delegate.\n\n{task.strip()}")
 
     def load(self, target, details=False):
         """As instruções vêm do clone privado, nunca da pasta do projeto."""
@@ -419,7 +414,7 @@ class Catalog:
                         print(issues[profile], file=sys.stderr)
                 docs = {p: doc for p, doc in docs.items() if p in agents}
                 if docs:
-                    parts.append(f"Perfis de delegação T3 · {name} · agent-home delegation PERFIL --task -")
+                    parts.append(f"T3 delegation profiles · {name} · agent-home delegation PROFILE --task -")
                     for profile, (summary, _) in docs.items():
                         role = item["delegations"][profile]
                         parts.append(f"{profile} ({role}) · {summary or name}")
