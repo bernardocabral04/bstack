@@ -147,6 +147,8 @@ fn main() {
                 // test state explicitly before checking layout or capturing pixels.
                 for name in [
                     "machines",
+                    "machine-summary",
+                    "machine-linux",
                     "available",
                     "archived",
                     "groups",

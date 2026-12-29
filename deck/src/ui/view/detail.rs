@@ -1,6 +1,6 @@
 use super::*;
 
-fn state(item: &Item) -> Div {
+pub(super) fn state(item: &Item) -> Div {
     row()
         .gap(px(7.))
         .child(dot(tint(item)))
@@ -241,6 +241,13 @@ impl Deck {
             && let Some(home) = self.home()
         {
             return self.context_view(item, home, cx);
+        }
+        if let Some(resources) = item
+            .resources
+            .as_deref()
+            .filter(|s| self.options.demo || s.fresh())
+        {
+            return self.machine_resources(item, resources, cx);
         }
         let machine_group = r.page() == Page::Section(Tool::Fleet, 1);
         let pool = r.page() == Page::Section(Tool::Cpa, 0);

@@ -696,3 +696,66 @@ fn live_agent_home_overview() {
     }
     println!("Verified {} contexts", contexts.len());
 }
+
+#[test]
+fn fleet_resources_are_optional_and_independent_of_capacity() {
+    struct Monitor(AtomicUsize);
+    impl Query for Monitor {
+        fn json(&self, args: &[&str]) -> Result<Value, Error> {
+            let mut result = Demo.json(args)?;
+            if args == ["inspect", "Boreal", "--json"] {
+                result["data"]["environment_matches"] = json!(false);
+            }
+            Ok(result)
+        }
+        fn resources(&self) -> Option<Value> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Demo.resources()
+        }
+    }
+    let monitor = Monitor(AtomicUsize::new(0));
+    let groups = collect(Tool::Fleet, &monitor, None).unwrap();
+    assert_eq!(monitor.0.load(Ordering::Relaxed), 1);
+    let machines = &groups[0].items;
+    let r = machines[0].resources.as_ref().unwrap();
+    assert_eq!(r.cpu.as_ref().unwrap().value, "29%");
+    assert_eq!(r.pressure, ["Est. Normal", "Normal", "Est. Normal"]);
+    assert_eq!(machines[0].slots, Some((2, 4)));
+    assert_eq!(machines[1].status, "Unverified");
+    assert!(machines[1].resources.is_none());
+    assert!(machines[2].resources.is_none());
+    assert_eq!(machines[2].slots, Some((0, 2)));
+}
+
+#[test]
+#[ignore = "queries the configured Fleet collector and inventory"]
+fn live_fleet_resources() {
+    let program =
+        crate::command::Program::discover(Tool::Fleet, std::env::current_dir().unwrap()).unwrap();
+    let groups = collect(Tool::Fleet, &program, None).unwrap();
+    let mut count = 0;
+    for machine in groups[0].items.iter().filter(|m| m.occupied.is_some()) {
+        let Some(r) = &machine.resources else {
+            println!("{}: inventory only", machine.key);
+            continue;
+        };
+        assert!(r.fresh());
+        let gauges = [&r.cpu, &r.ram, &r.disk, &r.swap]
+            .into_iter()
+            .flatten()
+            .count();
+        let rates = r
+            .disk_io
+            .iter()
+            .chain(&r.network)
+            .filter(|v| *v != "—")
+            .count();
+        let pressure = r.pressure.iter().filter(|v| *v != "—").count();
+        println!(
+            "{}: {gauges}/4 gauges, {rates}/4 rates, {pressure}/3 pressure readings",
+            machine.key
+        );
+        count += 1;
+    }
+    assert!(count > 0);
+}

@@ -56,6 +56,7 @@ pub struct Deck {
     expanded: Option<String>,
     home_ui: home::HomeUi,
     machine_tab: MachineTab,
+    resources_collapsed: bool,
     show_slots: bool,
     copied: bool,
     nav: ScrollHandle,
@@ -78,6 +79,7 @@ impl Deck {
             expanded: None,
             home_ui: Default::default(),
             machine_tab: MachineTab::Active,
+            resources_collapsed: false,
             show_slots: false,
             copied: false,
             nav: ScrollHandle::new(),
@@ -309,6 +311,11 @@ impl Deck {
             })
             .or_else(|| rows.first().map(|(r, _)| r.clone()))
     }
+    fn toggle_resources(&mut self, cx: &mut Context<Self>) {
+        self.resources_collapsed = !self.resources_collapsed;
+        cx.notify();
+    }
+
     fn toggle_member(&mut self, key: &str, cx: &mut Context<Self>) {
         self.cursor = self.selected();
         self.copied = false;
@@ -516,6 +523,21 @@ impl Deck {
                 }
                 assert_eq!(self.machine_tab, MachineTab::Active);
                 assert_eq!(self.entries(self.page).len(), 5);
+            }
+            "machine-summary" => {
+                assert!(
+                    self.item(&self.selected().unwrap())
+                        .unwrap()
+                        .resources
+                        .is_some()
+                );
+                self.toggle_resources(cx);
+                assert!(self.resources_collapsed);
+            }
+            "machine-linux" => {
+                self.toggle_resources(cx);
+                self.focus_row(1, cx);
+                assert_eq!(self.selected().unwrap().key, "Boreal");
             }
             "archived" => {
                 self.select_machine_tab(MachineTab::Archived, cx);

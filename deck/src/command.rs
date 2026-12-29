@@ -13,6 +13,10 @@ use std::{
 };
 
 pub trait Query: Sync {
+    fn resources(&self) -> Option<Value> {
+        None
+    }
+
     fn running(&self, _machine: &str) -> Option<Value> {
         None
     }
@@ -122,7 +126,56 @@ impl Program {
 
 const CAP: u64 = 4 * 1024 * 1024;
 
+fn resource_url(origin: &str) -> Option<String> {
+    let origin = origin.trim().trim_end_matches('/');
+    let authority = origin.strip_prefix("https://")?;
+    let host = match authority.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|n| n > 0) => host,
+        _ => authority,
+    };
+    if host.len() > 253
+        || host.split('.').any(|part| {
+            part.is_empty()
+                || part.len() > 63
+                || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return None;
+    }
+    Some(format!("{origin}/v1/resources"))
+}
+
 impl Query for Program {
+    fn resources(&self) -> Option<Value> {
+        if self.tool != Tool::Fleet {
+            return None;
+        }
+        let config = env::home_dir()?.join(".config/bstack/deck/fleet-origin");
+        let origin = std::fs::read_to_string(config).ok()?;
+        let url = resource_url(&origin)?;
+        #[cfg(windows)]
+        let curl = PathBuf::from(env::var_os("SystemRoot")?).join("System32/curl.exe");
+        #[cfg(not(windows))]
+        let curl = PathBuf::from("/usr/bin/curl");
+        // No curlrc, proxies, redirects, credentials or identity headers.
+        self.run(
+            &curl,
+            &[
+                "-q",
+                "--fail",
+                "--silent",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "3",
+                "--max-filesize",
+                "4194304",
+                &url,
+            ],
+        )
+        .ok()
+    }
+
     fn running(&self, machine: &str) -> Option<Value> {
         if self.tool != Tool::Fleet || !self.job_details {
             return None;
@@ -213,11 +266,12 @@ impl Program {
                 }
             }
         };
-        let partial = machine_check && matches!(status.code(), Some(1 | 2))
-            || matches!(
-                (self.tool, status.code()),
-                (Tool::Cpa, Some(2)) | (Tool::Fleet, Some(5))
-            );
+        let partial = path.file_stem().is_some_and(|name| name != "curl")
+            && (machine_check && matches!(status.code(), Some(1 | 2))
+                || matches!(
+                    (self.tool, status.code()),
+                    (Tool::Cpa, Some(2)) | (Tool::Fleet, Some(5))
+                ));
         if !status.success() && !partial {
             return Err(if status.code() == Some(2) {
                 Error::Arguments
@@ -233,5 +287,24 @@ impl Program {
             return Err(Error::Output);
         }
         serde_json::from_slice(&data).map_err(|_| Error::Output)
+    }
+}
+
+#[test]
+fn resource_origin_is_https_only_without_credentials_or_path() {
+    assert_eq!(
+        resource_url("https://collector.example:443/\n").unwrap(),
+        "https://collector.example:443/v1/resources"
+    );
+    for invalid in [
+        "http://example.org",
+        "https://a@b",
+        "https://a/path",
+        "https://a?b",
+        "https://a:0",
+        "https://a,b",
+        "https://",
+    ] {
+        assert!(resource_url(invalid).is_none());
     }
 }

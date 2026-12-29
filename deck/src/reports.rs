@@ -1,4 +1,5 @@
 pub(crate) mod home;
+pub(crate) mod resources;
 use crate::{
     command::{Error, Query},
     model::{
@@ -458,6 +459,18 @@ fn fleet(q: &dyn Query) -> Report {
                     .items
                     .extend(work.into_iter().filter_map(|task| task.join().ok()));
             });
+        }
+        // The collector is optional. Its readings never participate in admission.
+        if !machines.items.is_empty()
+            && let Some(data) = q.resources()
+        {
+            for machine in &mut machines.items {
+                if machine.occupied.is_some()
+                    && let Some(host) = map.get(&machine.key).and_then(|spec| spec["host"].as_str())
+                {
+                    machine.resources = resources::for_host(&data, host).map(Box::new);
+                }
+            }
         }
         if map.len() > 12 {
             machines.note = Some("Showing the first 12 machines to limit network probes.");

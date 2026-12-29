@@ -3,6 +3,7 @@ mod detail;
 mod home;
 mod jobs;
 mod navigation;
+mod resources;
 
 use super::{
     Deck, Page, Row,
@@ -92,6 +93,7 @@ fn icon(name: &str, size: f32, c: u32) -> impl IntoElement {
         "Machine Groups" => {
             r#"<rect x="8" y="2" width="8" height="6" rx="1.5"/><path d="M12 8v4M5 16v-4h14v4"/><rect x="1.5" y="16" width="7" height="6" rx="1.5"/><rect x="15.5" y="16" width="7" height="6" rx="1.5"/>"#
         }
+        "laptop" => r#"<rect x="4" y="5" width="16" height="13" rx="1.5"/><path d="M1 18h22"/>"#,
         "server" => {
             r#"<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h2M7 17.5h2"/>"#
         }

@@ -5,6 +5,24 @@ use serde_json::{Value, json};
 pub struct Demo;
 
 impl Query for Demo {
+    fn resources(&self) -> Option<Value> {
+        Some(json!({"machines":[
+            {"id":"Aurora","name":"Aurora","icon":"laptop","ageSeconds":6,"cpuPercent":29,
+             "usedMemoryBytes":20937965568_u64,"totalMemoryBytes":34359738368_u64,
+             "freeDiskBytes":260919263232_u64,"totalDiskBytes":512000000000_u64,
+             "usedSwapBytes":5000000000_u64,"totalSwapBytes":6400000000_u64,
+             "diskReadBytesPerSecond":401500,"diskWriteBytesPerSecond":515700,
+             "receivedBytesPerSecond":12000,"sentBytesPerSecond":10300,
+             "cpuPressureEstimate":"normal","memoryPressure":"normal","diskPressureEstimate":"normal"},
+            {"id":"Boreal","icon":"server","ageSeconds":8,"cpuPercent":91,
+             "usedMemoryBytes":58841051955_u64,"totalMemoryBytes":68719476736_u64,
+             "freeDiskBytes":77416785510_u64,"totalDiskBytes":1000000000000_u64,
+             "usedSwapBytes":0,"totalSwapBytes":0,"diskReadBytesPerSecond":0,
+             "diskWriteBytesPerSecond":36000000,"receivedBytesPerSecond":253300000,"sentBytesPerSecond":84100,
+             "cpuPressurePercent":14.2,"memoryPressurePercent":1.8,"diskPressurePercent":0.3}
+        ]}))
+    }
+
     fn running(&self, name: &str) -> Option<Value> {
         let tasks = match name {
             "Aurora" => vec![
