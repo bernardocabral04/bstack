@@ -66,7 +66,8 @@ class Base(unittest.TestCase):
         self.out = self.tmp / "out"
         self.out.mkdir()
         self.calls = self.tmp / "calls.jsonl"
-        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        # A runner may export an absolute XDG_CONFIG_HOME outside the test home.
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home), "XDG_CONFIG_HOME": ""})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.os, self.arch = fi.host_target()
