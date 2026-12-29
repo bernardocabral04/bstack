@@ -9,7 +9,9 @@ The program lives in this repository. Your instructions and plugin choices live 
 Use Linux or macOS with Git, Python 3.11 or later, T3 Code on your PATH and at least one installed agent. The default agent is Codex. The local example needs no model calls or downloads after cloning.
 
 ```sh
-git clone https://github.com/bernardocabral04/agent-home.git
+git clone --filter=blob:none --sparse https://github.com/bernardocabral04/bstack.git
+cd bstack
+git sparse-checkout set agent-home
 cd agent-home
 export PATH="$PWD/bin:$PATH"
 export AGENT_HOME_DIR="$HOME/.config/agent-home"

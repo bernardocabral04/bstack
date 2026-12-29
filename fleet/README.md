@@ -1,8 +1,8 @@
 # Fleet
 
-Manage machines, schedule work and monitor resources. The CLI, adapters, installer and monitoring service can be built from this directory. The Apple clients and historical lab reports are maintained separately.
+O Fleet gere máquinas, distribui tarefas e monitoriza recursos. Esta pasta inclui a CLI, os adaptadores, o instalador e o serviço de métricas. As apps Apple e os relatórios históricos de laboratório continuam na origem.
 
-A partir da raiz do projeto, com Go 1.23 ou posterior, compila e consulta a frota.
+A partir desta pasta, com Go 1.23 ou posterior, compila e consulta a frota.
 
 ```sh
 go build -o bin/fleet ./cmd/fleet
@@ -35,9 +35,9 @@ O plano mostra os bloqueios reais sem fazer alterações. Os outros quatro coman
 | T3 e Gateway | Projetos, conversas, execução delegada, emparelhamentos, permissões efetivas e MCPs. O Fleet verifica o resultado de cada integração. |
 | Adaptadores | Diferenças entre máquina local, SSH, Anthropic e OpenAI. Cada um declara as operações que consegue executar e comprovar. |
 
-## Verification
+## Verificação
 
-Run these checks from this directory. The Go tests use private temporary directories. The release checker also needs the pinned Go toolchain and modules in the local cache.
+Os testes Go usam pastas temporárias privadas. O verificador precisa do Go 1.26.6 e dos módulos na cache local.
 
 ```sh
 (umask 077 && go test ./...)

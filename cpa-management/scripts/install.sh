@@ -90,7 +90,7 @@ current_commit() {
 # «clean» sem nada por fazer commit, «dirty» com alterações, e «unknown» quando
 # o git não responde.
 tree_state() {
-    if ! changes=$(git -C "$root" status --porcelain 2>/dev/null); then
+    if ! changes=$(git -C "$root" status --porcelain -- . 2>/dev/null); then
         echo unknown
     elif [ -z "$changes" ]; then
         echo clean

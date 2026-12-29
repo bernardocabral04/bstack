@@ -18,7 +18,7 @@ def package(tag, destination):
 
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise SystemExit("Expected vMAJOR.MINOR.PATCH")
-    if git("status", "--porcelain"):
+    if git("status", "--porcelain", "--", "."):
         raise SystemExit("Use a clean checkout")
     version = tag[1:]
     for harness in ("claude", "codex"):
@@ -30,7 +30,8 @@ def package(tag, destination):
 
     prefix = f"cpa-management-{version}"
     revision = git("rev-parse", "HEAD").decode().strip()
-    payload = git("archive", "--format=tar", f"--prefix={prefix}/", revision)
+    # Keep commit timestamps and export paths relative to this component.
+    payload = git("archive", "--format=tar", f"--prefix={prefix}/", revision, "--", ".")
     destination.mkdir(parents=True, exist_ok=True)
     asset = destination / (prefix + ".tar.gz")
     with tempfile.TemporaryDirectory() as tmp:
