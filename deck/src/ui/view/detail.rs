@@ -340,11 +340,29 @@ impl Deck {
             if !item.fields.is_empty() {
                 body = body.child(fields(item));
             }
-            if machine_group || r.is_activity() {
-                body = body.child(self.machine_members(item, r.is_activity(), cx));
-            }
             if r.is_activity() {
-                body = body.child(txt("Fleet reports occupied slots by machine. Only managed jobs have individual IDs and details.", 12., SUB));
+                let content = if self.show_slots {
+                    self.machine_members(item, true, cx)
+                } else {
+                    self.running_jobs(item, cx)
+                };
+                return col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body.pb(px(10.)).gap(px(14.)).child(self.job_tabs(cx)))
+                    .child(
+                        col()
+                            .id("job-detail")
+                            .flex_1()
+                            .min_h_0()
+                            .px(px(PAD))
+                            .pb(px(24.))
+                            .track_scroll(&self.detail)
+                            .overflow_y_scroll()
+                            .child(content.flex_none()),
+                    );
+            } else if machine_group {
+                body = body.child(self.machine_members(item, false, cx));
             }
         }
         col().flex_1().min_h_0().child(

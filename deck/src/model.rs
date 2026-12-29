@@ -88,6 +88,14 @@ impl std::fmt::Debug for Account {
 }
 
 #[derive(Debug)]
+pub struct RunningJob {
+    pub pid: u32,
+    pub command: String,
+    pub directory: Option<String>,
+    pub elapsed: String,
+}
+
+#[derive(Debug)]
 pub struct Item {
     pub key: String,
     pub title: String,
@@ -101,6 +109,7 @@ pub struct Item {
     // Group membership and executor activity reference the Machines section.
     pub machine_keys: Vec<String>,
     pub occupied: Option<u64>,
+    pub running: Vec<RunningJob>,
     pub slots: Option<(u64, u64)>,
     pub meters: Vec<Gauge>,
     pub fields: Vec<(String, String)>,
@@ -136,6 +145,7 @@ impl Item {
             pools: vec![],
             machine_keys: vec![],
             occupied: None,
+            running: vec![],
             slots: None,
             meters: vec![],
             fields: vec![],

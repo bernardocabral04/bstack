@@ -5,6 +5,31 @@ use serde_json::{Value, json};
 pub struct Demo;
 
 impl Query for Demo {
+    fn running(&self, name: &str) -> Option<Value> {
+        let tasks = match name {
+            "Aurora" => vec![
+                ("cargo", "build", "desktop"),
+                ("xcodebuild", "test", "mobile"),
+            ],
+            "Boreal" => vec![
+                ("bun", "test", "web"),
+                ("go", "test", "gateway"),
+                ("npm", "build", "studio"),
+            ],
+            "Ember" => vec![
+                ("cargo", "clippy", "core"),
+                ("bun", "test", "client"),
+                ("go", "test", "worker"),
+                ("cargo", "build", "agent"),
+            ],
+            _ => return None,
+        };
+        let jobs = tasks.iter().enumerate().map(|(i, (program, action, directory))| {
+            json!({"pid":14201 + i*153, "program":program, "action":action, "directory":directory, "elapsed":format!("0{}:21", 8-i*2)})
+        }).collect::<Vec<_>>();
+        Some(json!({"version":1,"machine":name, "environment":name, "host":name, "jobs":jobs}))
+    }
+
     fn inventory(&self, pool: &str) -> Option<Value> {
         let providers = match pool {
             "Studio" => {
@@ -30,11 +55,11 @@ impl Query for Demo {
                 "routes":{"build":["Linux"],"tests":["Linux"],"desktop":["Apple"],"audit":["Linux"]}
             }}),
             ["list", "--json"] => json!({"version":1,"status":"ok","data":{"machines":{
-                "Aurora":{"system":"macOS 26 · Apple silicon","limits":{"jobs":4}},
-                "Boreal":{"system":"Linux · x86_64","limits":{"jobs":3}},
-                "Cirrus":{"system":"Linux · ARM64","limits":{"jobs":2}},
-                "Drift":{"system":"Windows 11 · x86_64","limits":{"jobs":1}},
-                "Ember":{"system":"Linux · x86_64","limits":{"jobs":6}}
+                "Aurora":{"environment":"Aurora","host":"Aurora","system":"macOS 26 · Apple silicon","limits":{"jobs":4}},
+                "Boreal":{"environment":"Boreal","host":"Boreal","system":"Linux · x86_64","limits":{"jobs":3}},
+                "Cirrus":{"environment":"Cirrus","host":"Cirrus","system":"Linux · ARM64","limits":{"jobs":2}},
+                "Drift":{"environment":"Drift","host":"Drift","system":"Windows 11 · x86_64","limits":{"jobs":1}},
+                "Ember":{"environment":"Ember","host":"Ember","system":"Linux · x86_64","limits":{"jobs":6}}
             }}}),
             ["inspect", name, "--json"] => {
                 let (cores, load, total, free, disk, jobs, limits) = match *name {

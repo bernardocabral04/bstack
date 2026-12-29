@@ -1,5 +1,6 @@
 mod collections;
 mod detail;
+mod jobs;
 mod navigation;
 
 use super::{

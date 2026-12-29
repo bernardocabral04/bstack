@@ -1,7 +1,7 @@
 use crate::{
     command::{Error, Query},
     model::{
-        Account, Group, Item, Provider, Report,
+        Account, Group, Item, Provider, Report, RunningJob,
         Tone::{self, *},
         Tool,
     },
@@ -235,6 +235,70 @@ fn machine(name: &str, spec: &Value, report: Option<&Value>) -> Item {
     row
 }
 
+fn running_job(job: &Value) -> Option<RunningJob> {
+    let token = |field: &str| {
+        job[field].as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && !s.starts_with("sk-")
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
+        })
+    };
+    let pid = u32::try_from(job["pid"].as_u64()?)
+        .ok()
+        .filter(|v| *v > 0)?;
+    let mut command = token("program")?.to_owned();
+    if let Some(step) = token("step") {
+        command.push_str(&format!(" → {step}"));
+    }
+    if let Some(action) = token("action") {
+        command.push_str(&format!(" {action}"));
+    }
+    let elapsed = job["elapsed"].as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 24
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || c == b':' || c == b'-')
+    })?;
+    Some(RunningJob {
+        pid,
+        command,
+        directory: token("directory").map(str::to_owned),
+        elapsed: elapsed.into(),
+    })
+}
+
+fn read_machine(q: &dyn Query, name: &str, spec: &Value) -> Item {
+    let allowed = !name.starts_with('-')
+        && !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if !allowed {
+        return machine(name, spec, None);
+    }
+    let reading = q.json(&["inspect", name, "--json"]).ok();
+    let mut row = machine(name, spec, reading.as_ref());
+    if row.occupied.is_some_and(|n| n > 0)
+        && let Some(data) = q.running(name)
+        && data["version"] == 1
+        && data["machine"] == name
+        && spec["environment"].as_str().is_some_and(|s| !s.is_empty())
+        && data["environment"] == spec["environment"]
+        && data["host"] == spec["host"]
+        && let Some(jobs) = data["jobs"].as_array()
+    {
+        for job in jobs.iter().take(64).filter_map(running_job) {
+            if !row.running.iter().any(|existing| existing.pid == job.pid) {
+                row.running.push(job);
+            }
+        }
+    }
+    row
+}
+
 fn machine_groups(q: &dyn Query) -> Group {
     let mut groups = Group::new("Machine Groups");
     let response = q.json(&["pool", "list", "--json"]).ok();
@@ -291,7 +355,7 @@ fn machine_groups(q: &dyn Query) -> Group {
     groups
 }
 
-// Inventory executors expose occupancy, not job IDs. Keep this snapshot
+// Executor processes and managed jobs have different identifiers. Keep this snapshot
 // separate from manager records, which may describe the same work.
 fn machine_activity(machines: &[Item]) -> Item {
     let mut ranked: Vec<_> = machines.iter().collect();
@@ -334,22 +398,7 @@ fn fleet(q: &dyn Query) -> Report {
             std::thread::scope(|scope| {
                 let work = batch
                     .iter()
-                    .map(|&name| {
-                        scope.spawn(move || {
-                            let allowed = !name.starts_with('-')
-                                && !name.is_empty()
-                                && name.len() <= 128
-                                && name
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-                            let reading = if allowed {
-                                q.json(&["inspect", name, "--json"]).ok()
-                            } else {
-                                None
-                            };
-                            machine(name, &map[name], reading.as_ref())
-                        })
-                    })
+                    .map(|&name| scope.spawn(move || read_machine(q, name, &map[name])))
                     .collect::<Vec<_>>();
                 machines
                     .items

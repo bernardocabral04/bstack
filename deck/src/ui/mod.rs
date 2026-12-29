@@ -56,6 +56,7 @@ pub struct Deck {
     cursor: Option<Row>,
     expanded: Option<String>,
     available_only: bool,
+    show_slots: bool,
     copied: bool,
     nav: ScrollHandle,
     focus: FocusHandle,
@@ -78,6 +79,7 @@ impl Deck {
             cursor: None,
             expanded: None,
             available_only: false,
+            show_slots: false,
             copied: false,
             nav: ScrollHandle::new(),
             focus,
@@ -190,12 +192,14 @@ impl Deck {
 
     fn read(&mut self, index: usize, cx: &mut Context<Self>) {
         let panel = &mut self.panels[index];
-        let Some(program) = panel.program.clone() else {
+        let Some(mut program) = panel.program.clone() else {
             return;
         };
         if panel.loading {
             return;
         }
+        let details = self.page == Page::Section(Tool::Fleet, 2);
+        program.job_details = details;
         panel.loading = true;
         cx.notify();
         let context = self.options.context.clone();
@@ -224,7 +228,13 @@ impl Deck {
                         p.updated = None;
                     }
                 }
+                let entered_jobs =
+                    p.tool == Tool::Fleet && !details && deck.page == Page::Section(Tool::Fleet, 2);
                 deck.reconcile();
+                // An inventory-only refresh may have started before navigating to Jobs.
+                if entered_jobs {
+                    deck.read(index, cx);
+                }
                 cx.notify();
             });
         })
@@ -247,8 +257,9 @@ impl Deck {
         for index in 0..self.panels.len() {
             let p = &self.panels[index];
             if page.includes(p.tool)
-                && p.updated
-                    .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(30))
+                && (page == Page::Section(Tool::Fleet, 2)
+                    || p.updated
+                        .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(30)))
             {
                 self.read(index, cx);
             }
@@ -397,6 +408,11 @@ impl Deck {
             cx.notify();
         }
     }
+    fn set_slots_tab(&mut self, slots: bool, cx: &mut Context<Self>) {
+        self.show_slots = slots;
+        self.detail = ScrollHandle::new();
+        cx.notify();
+    }
     fn toggle_available(&mut self, cx: &mut Context<Self>) {
         self.available_only = !self.available_only;
         self.cursor = None;
@@ -466,7 +482,12 @@ impl Deck {
                 self.go(Page::Section(Tool::Fleet, 2), cx);
                 assert!(self.selected().unwrap().is_activity());
             }
+            "slots" => {
+                self.set_slots_tab(true, cx);
+                assert!(self.show_slots);
+            }
             "managed-job" => {
+                self.set_slots_tab(false, cx);
                 self.focus_row(1, cx);
                 assert_eq!(
                     self.related(&self.selected().unwrap()).unwrap().key,
@@ -480,6 +501,14 @@ impl Deck {
                 assert!(selected.is_activity());
                 assert_eq!(self.item(&selected).unwrap().machine_keys.len(), 5);
                 assert!(self.related(&selected).is_none());
+                assert_eq!(
+                    self.panels[0].groups[0]
+                        .items
+                        .iter()
+                        .map(|m| m.running.len())
+                        .sum::<usize>(),
+                    9
+                );
             }
             "attention" => {
                 self.go(Page::Attention, cx);

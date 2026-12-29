@@ -364,14 +364,22 @@ fn live_installed_tools() {
     let workspace = std::env::current_dir().unwrap();
     let mut found = 0;
     for tool in Tool::ALL {
-        let Some(program) = crate::command::Program::discover(tool, workspace.clone()) else {
+        let Some(mut program) = crate::command::Program::discover(tool, workspace.clone()) else {
             continue;
         };
+        program.job_details = tool == Tool::Fleet;
         let report = collect(tool, &program, None)
             .unwrap_or_else(|message| panic!("{} failed. {message}", tool.label()));
         assert!(!report.is_empty());
         if tool == Tool::Fleet {
             println!("Machine groups reported: {}", report[1].items.len());
+            for machine in report[0].items.iter().filter(|m| m.occupied.is_some()) {
+                println!(
+                    "Executor: {} occupied, {} identified",
+                    machine.occupied.unwrap(),
+                    machine.running.len()
+                );
+            }
             if let Some(activity) = &report[2].overview {
                 println!(
                     "Jobs: {} · {} · {} managed",
@@ -468,4 +476,36 @@ fn ambiguous_inventory_never_guesses_an_address_by_number() {
             .iter()
             .all(|i| i.display_name().contains('…'))
     );
+}
+
+#[test]
+fn jobs_require_matching_identity_and_never_ingest_command_lines() {
+    struct Details(bool);
+    impl Query for Details {
+        fn json(&self, args: &[&str]) -> Result<Value, Error> {
+            Demo.json(args)
+        }
+        fn running(&self, name: &str) -> Option<Value> {
+            assert!(matches!(name, "Aurora" | "Boreal" | "Ember"));
+            let identity = if self.0 { name } else { "another-machine" };
+            Some(
+                json!({"version":1,"machine":name, "environment":identity, "host":name, "jobs":[
+                    {"pid":17,"program":"bun","action":"test","directory":"/private/path","argv":["private"],"elapsed":"02:01"},
+                    {"pid":17,"program":"bun","elapsed":"02:01"},
+                    {"pid":18,"program":"unsafe --private","elapsed":"02:00"},
+                    {"pid":0,"program":"node","elapsed":"00:01"}
+                ]}),
+            )
+        }
+    }
+    let report = collect(Tool::Fleet, &Details(true), None).unwrap();
+    let tasks = &report[0].items[0].running;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].command, "bun test");
+    assert_eq!(tasks[0].pid, 17);
+    assert_eq!(tasks[0].directory, None);
+    assert!(!format!("{tasks:?}").contains("private"));
+    let mismatch = collect(Tool::Fleet, &Details(false), None).unwrap();
+    assert!(mismatch[0].items.iter().all(|m| m.running.is_empty()));
+    assert_eq!(mismatch[0].items[0].occupied, Some(2));
 }

@@ -13,6 +13,10 @@ use std::{
 };
 
 pub trait Query: Sync {
+    fn running(&self, _machine: &str) -> Option<Value> {
+        None
+    }
+
     fn inventory(&self, _pool: &str) -> Option<Value> {
         None
     }
@@ -46,6 +50,7 @@ impl Error {
 #[derive(Clone)]
 pub struct Program {
     pub tool: Tool,
+    pub job_details: bool,
     path: PathBuf,
     search_path: std::ffi::OsString,
     workspace: PathBuf,
@@ -107,6 +112,7 @@ impl Program {
             .find(|p| executable(p))?;
         Some(Self {
             tool,
+            job_details: false,
             path,
             search_path,
             workspace,
@@ -117,6 +123,19 @@ impl Program {
 const CAP: u64 = 4 * 1024 * 1024;
 
 impl Query for Program {
+    fn running(&self, machine: &str) -> Option<Value> {
+        if self.tool != Tool::Fleet || !self.job_details {
+            return None;
+        }
+        let path = self
+            .path
+            .with_file_name(format!("fleet-jobs{}", env::consts::EXE_SUFFIX));
+        if !executable(&path) {
+            return None;
+        }
+        self.run(&path, &[machine, "--json"]).ok()
+    }
+
     fn inventory(&self, pool: &str) -> Option<Value> {
         if self.tool != Tool::Cpa
             || !pool.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
