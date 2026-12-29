@@ -173,6 +173,14 @@ fn main() {
                     "member",
                     "alerts",
                     "linked-pool",
+                    "contexts",
+                    "compare",
+                    "access",
+                    "instructions",
+                    "agents",
+                    "servers",
+                    "diagnostics",
+                    "comparison",
                 ] {
                     handle
                         .update(cx, |deck, window, cx| deck.demo_page(name, window, cx))
@@ -213,8 +221,8 @@ fn main() {
                         .expect("Demo view");
                     if Tool::ALL[index] == Tool::Home {
                         handle
-                            .update(cx, |deck, _, cx| deck.select_last_skill(cx))
-                            .expect("Select a skill beyond the first page");
+                            .update(cx, |deck, _, cx| deck.select_last_plugin(cx))
+                            .expect("Inspect the final plugin");
                         cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
                             .expect("Draw demo");
                         handle
@@ -227,7 +235,7 @@ fn main() {
                                         .save(folder.join("deck-skills.png"))
                                         .expect("Save skills");
                                 }
-                                assert!(deck.last_skill_visible());
+                                assert!(deck.last_plugin_visible());
                             })
                             .expect("Demo scrolling");
                     }

@@ -25,7 +25,13 @@ impl Page {
 pub(super) fn sections(tool: Tool) -> &'static [&'static str] {
     match tool {
         Tool::Fleet => &["Machines", "Machine Groups", "Jobs"],
-        Tool::Home => &["Plugins", "Skills", "Setup"],
+        Tool::Home => &[
+            "Contexts",
+            "Plugins",
+            "Agents",
+            "MCP Servers",
+            "Diagnostics",
+        ],
         Tool::Cpa => &["Pools", "Alerts"],
     }
 }
@@ -135,6 +141,7 @@ fn needs_attention(row: &Row, item: &Item) -> bool {
             item.status.as_str(),
             "failed" | "blocked" | "error" | "uncertain"
         ),
+        (Tool::Home, 4) => item.tone == Tone::Alert,
         (Tool::Cpa, 1) => true,
         (Tool::Cpa, 0) => item.tone == Tone::Alert,
         _ => false,
@@ -152,6 +159,9 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
         item.status,
         item.provider_name()
     );
+    if category.starts_with("Agent Home ") {
+        text.push_str(&format!(" {}", item.key));
+    }
     if item.archived {
         text.push_str(" archived");
         if item.release_unverified {
@@ -163,6 +173,13 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
         text.push_str(&format!(" {k} {v}"));
     }
     for member in &item.members {
+        if item.account.is_none() && member.account.is_none() {
+            text.push_str(&format!(
+                " skills {} {}",
+                member.key,
+                field(member, "Description")
+            ));
+        }
         text.push_str(&format!(
             " {} {} {}",
             member.provider_name(),
@@ -292,14 +309,15 @@ impl Deck {
         }
         let item = self.item(row)?;
         let (group, name) = match (row.tool, row.group) {
-            (Tool::Fleet, 2) | (Tool::Home, 1) => (0, &item.subtitle),
-            (Tool::Cpa, 1) if item.pools.len() == 1 => (0, &item.pools[0]),
+            (Tool::Fleet, 2) => (0, item.subtitle.as_str()),
+            (Tool::Home, 2) => (1, field(item, "Plugin")),
+            (Tool::Cpa, 1) if item.pools.len() == 1 => (0, item.pools[0].as_str()),
             _ => return None,
         };
         let row = Row {
             tool: row.tool,
             group,
-            key: name.clone(),
+            key: name.to_string(),
         };
         self.item(&row).map(|_| row)
     }
@@ -433,7 +451,7 @@ mod tests {
     fn search_and_quota_sort() {
         let p = panels();
         let list = rows(&p, Page::Search, "SKILLS engineering review", Sort::Default);
-        assert!(list.iter().any(|(r, _)| r.key == "engineering:review"));
+        assert!(list.iter().any(|(r, _)| r.key == "engineering"));
         assert!(rows(&p, Page::Search, "not-found", Sort::Name).is_empty());
         assert_eq!(
             rows(&p, Page::Section(Tool::Cpa, 0), "", Sort::Priority)[0]

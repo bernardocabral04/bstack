@@ -1,3 +1,4 @@
+pub(crate) mod home;
 use crate::{
     command::{Error, Query},
     model::{
@@ -11,7 +12,7 @@ use serde_json::Value;
 const INVALID: &str = "The CLI returned an unsupported data format.";
 
 // General labels never accept addresses. CPA display names use a separate validated field.
-fn label(value: &str) -> String {
+pub(crate) fn label(value: &str) -> String {
     if value.contains('@')
         || value.contains("://")
         || value.starts_with("sk-")
@@ -62,76 +63,10 @@ fn status(s: &str) -> Tone {
 
 pub fn collect(tool: Tool, q: &dyn Query, context: Option<&str>) -> Report {
     match tool {
-        Tool::Home => home(q, context),
+        Tool::Home => home::collect_home(q, context),
         Tool::Fleet => fleet(q),
         Tool::Cpa => cpa(&q.json(&["--alerts", "--json"]).map_err(Error::message)?, q),
     }
-}
-
-fn home(q: &dyn Query, context: Option<&str>) -> Report {
-    let mut args = vec!["capabilities"];
-    if let Some(name) = context {
-        args.extend(["--context", name]);
-    }
-    let report = match q.json(&args) {
-        Err(Error::Arguments) => {
-            args.insert(1, "resolve");
-            q.json(&args)
-        }
-        result => result,
-    }
-    .map_err(Error::message)?;
-    let active = &report["enabled"];
-    let catalog = active["plugins"].as_object().ok_or(INVALID)?;
-    let skills = active["skills"].as_object().ok_or(INVALID)?;
-    let scope = text(&report["context"]);
-    let mut plugins = Group::new("Plugins");
-    for (name, origin) in catalog {
-        let prefix = format!("{name}:");
-        let matches: Vec<_> = skills
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix))
-            .collect();
-        let mut item = Item::new(label(name), count(matches.len(), "skill"), "Enabled", Good);
-        item.field("Active context", &scope);
-        item.field("Enabled by", text(origin));
-        for (key, source) in matches {
-            item.field(label(&key[prefix.len()..]), text(source));
-        }
-        plugins.items.push(item);
-    }
-    let mut individual = Group::new("Skills");
-    for (name, origin) in skills {
-        let (plugin, skill) = name.split_once(':').unwrap_or(("Standalone", name));
-        let mut item = Item::new(label(skill), label(plugin), "Enabled", Good);
-        item.key = label(name);
-        item.field("Identifier", item.key.clone());
-        item.field("Enabled by", text(origin));
-        item.field("Active context", &scope);
-        individual.items.push(item);
-    }
-    let mut setup = Group::new("Setup");
-    for (key, title) in [
-        ("agents", "Agents"),
-        ("mcps", "MCP servers"),
-        ("plugins", "Plugins"),
-        ("skills", "Skills"),
-    ] {
-        let mut item = Item::new(title, scope.clone(), "Selection", Neutral);
-        item.field("Active context", &scope);
-        for (key_name, description) in [("enabled", "Enabled"), ("excluded", "Excluded")] {
-            if let Some(map) = report[key_name][key].as_object() {
-                item.field(description, map.len().to_string());
-                if key_name == "enabled" && matches!(key, "agents" | "mcps") {
-                    for (id, source) in map {
-                        item.field(label(id.split(':').next().unwrap_or(id)), text(source));
-                    }
-                }
-            }
-        }
-        setup.items.push(item);
-    }
-    Ok(vec![plugins, individual, setup])
 }
 
 // Older Fleet reports redact names from release cases. Only classify the

@@ -79,6 +79,53 @@ impl Query for Demo {
                 "smoke-tests":{"name":"Aurora","mode":"project","status":"succeeded","updatedAt":"2026-03-20T14:26:10Z"},
                 "integration":{"name":"Cirrus","mode":"project","status":"queued","updatedAt":"2026-03-20T14:32:08Z"}
             }}}),
+            ["doctor", "--fleet", "--json"] => {
+                json!({"machines":[{"machine":"Laptop","head":"1d23fed4","findings":[],"status":"ok","profiles":3,"mcps":7},{"machine":"Builder","head":"abc43215","status":"attention","findings":[{"check":"install.pending"}],"profiles":2,"mcps":5}]})
+            }
+            ["overview", "--agent", id, "--context", key] => {
+                json!({"version":1,"context":key,"blocks":[{"source":id,"text":"Review the selected changes and report actionable findings."}]})
+            }
+            ["overview", "--instructions", key] => json!({"version":1,"context":key,"blocks":[
+                {"source":"global","text":"Use the project’s language. Keep changes focused and verify them before handoff."},
+                {"source":"studio","text":"Use the shared design library. Include keyboard and screen reader checks in reviews."},
+                {"source":"studio/client","text":"Use the client’s staging workspace for previews. Ask before publishing."}]}),
+            ["overview", "--check"] => {
+                json!({"version":1,"integrations":{"claude":"current","codex":"current","opencode":"review","agy":"current"}})
+            }
+            ["overview", ..] => {
+                let mut client = self.json(&["capabilities"])?;
+                client["projects"] = json!(["Projects/studio/client", "Projects/studio/mobile"]);
+                client["enabled"]["mcps"]["analytics:client"] = json!("studio/client");
+                let mut contexts = vec![];
+                for name in [
+                    "global",
+                    "studio",
+                    "studio/client",
+                    "studio/internal",
+                    "studio/website",
+                ] {
+                    let mut row = client.clone();
+                    row["context"] = json!(name);
+                    if name != "studio/client" {
+                        row["projects"] = if name == "global" {
+                            json!([])
+                        } else {
+                            json!([format!("Projects/{name}")])
+                        };
+                        row["excluded"] = json!({});
+                        for map in row["enabled"].as_object_mut().unwrap().values_mut() {
+                            map.as_object_mut().unwrap().retain(|_, v| {
+                                v == "global" || (name != "global" && v == "studio")
+                            });
+                        }
+                    }
+                    contexts.push(row);
+                }
+                json!({"version":1,"context":"studio/client","contexts":contexts,
+                    "machineChecks":true,"harnesses":["claude","codex","opencode","agy"],
+                    "agents":{"engineering:reviewer":{"role":"review","summary":"Checks changes for regressions and missing tests."},"research:scout":{"role":"research","summary":"Finds primary sources and documents decisions."}},
+                    "plugins":{"engineering":{"source":"local","version":"1.0.0"},"fleet":{"source":"linked","version":"2.1.0"},"research":{"source":"github","repo":"studio/research","revisions":["ab1480cfd235881"]},"notes":{"source":"local","version":"1.2.0"}}})
+            }
             ["capabilities", ..] => json!({"context":"studio/client","enabled":{
                 "plugins":{"engineering":"studio","fleet":"global","notes":"studio/client","research":"global"},
                 "skills":{"engineering:review":"studio","engineering:build":"studio","engineering:test":"studio","fleet:manage":"global","research:search":"global",

@@ -228,21 +228,25 @@ fn home_uses_resolve_fallback_only_for_unsupported_syntax() {
     let calls = AtomicUsize::new(0);
     let query = Stub(|args: &[&str]| match calls.fetch_add(1, Ordering::SeqCst) {
         0 => {
-            assert_eq!(args, ["capabilities", "--context", "global"]);
+            assert_eq!(args, ["overview", "--context", "global"]);
             Err(Error::Arguments)
         }
         1 => {
+            assert_eq!(args, ["capabilities", "--context", "global"]);
+            Err(Error::Arguments)
+        }
+        2 => {
             assert_eq!(args, ["capabilities", "resolve", "--context", "global"]);
             Demo.json(args)
         }
         _ => panic!("Unexpected fallback"),
     });
     let result = collect(Tool::Home, &query, Some("global")).unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(result[0].items[1].subtitle, "1 skill");
-    assert_eq!(result[0].items[0].subtitle, "3 skills");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(result[1].items[1].subtitle, "1 skill");
+    assert_eq!(result[1].items[0].subtitle, "3 skills");
     let unavailable = Stub(|args: &[&str]| {
-        assert_eq!(args, ["capabilities"]);
+        assert_eq!(args, ["overview"]);
         Err(Error::Timeout)
     });
     assert_eq!(
@@ -608,4 +612,87 @@ fn live_fleet_archive_summary() {
         "Fleet: {} active, {archived} archived, {unverified} unverified",
         machines.len() - archived
     );
+}
+
+#[test]
+fn context_selection_and_comparison_keep_origins_and_exclusions() {
+    use crate::reports::home::Home;
+    let mut groups = collect(Tool::Home, &Demo, None).unwrap();
+    let home = groups[0].home.as_ref().unwrap();
+    let here = &home.scopes["studio/client"];
+    let base = &home.scopes["studio"];
+    assert_eq!(
+        here.changes(base, 0),
+        [("notes".into(), "Added · studio/client".into())]
+    );
+    assert!(
+        here.changes(base, 1)
+            .contains(&("notes:publish".into(), "Excluded · studio".into()))
+    );
+    assert_eq!(here.changes(base, 3).len(), 1);
+    assert_eq!(
+        groups[1]
+            .items
+            .iter()
+            .find(|i| i.key == "notes")
+            .unwrap()
+            .members
+            .len(),
+        2
+    );
+    Home::select(&mut groups, "global");
+    assert_eq!(
+        groups[2]
+            .items
+            .iter()
+            .filter(|i| i.status == "Selected")
+            .count(),
+        1
+    );
+    assert!(groups[2].items.iter().any(|i| i.status == "Inactive"));
+    assert_eq!(groups[3].items.len(), 1);
+    assert_eq!(
+        groups[1]
+            .items
+            .iter()
+            .find(|i| i.key == "notes")
+            .unwrap()
+            .status,
+        "Inactive"
+    );
+    Home::select(&mut groups, "unknown");
+    assert_eq!(groups[0].home.as_ref().unwrap().current, "global");
+}
+
+#[test]
+fn snapshot_does_not_expose_connector_settings_or_ignore_missing_profiles() {
+    let mut data = Demo.json(&["overview"]).unwrap();
+    data["plugins"]["notes"]["headers"] = json!({"Authorization":"forbidden"});
+    data["contexts"][2]["missingMcpProfiles"] = json!({"analytics":"studio/client"});
+    data["contexts"][2]["enabled"]["skills"]["standalone"] = json!("global");
+    let report = from_data(Tool::Home, data);
+    assert!(!format!("{report:?}").contains("forbidden"));
+    assert!(report[1].items.iter().any(|i| i.title == "Standalone"));
+    assert!(
+        report[4]
+            .items
+            .iter()
+            .any(|i| i.title == "analytics" && i.tone == Tone::Alert)
+    );
+}
+
+#[test]
+#[ignore = "queries local Agent Home configuration"]
+fn live_agent_home_overview() {
+    let program =
+        crate::command::Program::discover(Tool::Home, std::env::current_dir().unwrap()).unwrap();
+    let mut groups = collect(Tool::Home, &program, None).unwrap();
+    let home = groups[0].home.as_ref().unwrap();
+    let contexts = home.scopes.keys().cloned().collect::<Vec<_>>();
+    assert!(!contexts.is_empty() && groups[0].note.is_none());
+    for name in &contexts {
+        crate::reports::home::Home::select(&mut groups, name);
+        assert_eq!(&groups[0].home.as_ref().unwrap().current, name);
+    }
+    println!("Verified {} contexts", contexts.len());
 }

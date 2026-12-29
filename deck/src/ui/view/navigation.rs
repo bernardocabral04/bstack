@@ -145,7 +145,7 @@ impl Deck {
             .when(
                 selected
                     .as_ref()
-                    .filter(|r| !r.is_activity())
+                    .filter(|r| !r.is_activity() && !r.key.starts_with('\0'))
                     .is_some_and(|r| {
                         r.page() != Page::Section(Tool::Cpa, 1)
                             || self

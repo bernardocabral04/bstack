@@ -43,8 +43,7 @@ fn condensed(r: &Row, i: &Item) -> (String, String) {
             };
             (detail, state.to_owned())
         }
-        Page::Section(Tool::Home, 0) => (i.subtitle.clone(), field(i, "Enabled by").to_string()),
-        Page::Section(Tool::Home, 1) => (i.subtitle.clone(), String::new()),
+        Page::Section(Tool::Home, 0) => (i.subtitle.clone(), String::new()),
         _ => (i.subtitle.clone(), i.status.clone()),
     }
 }
@@ -65,6 +64,10 @@ impl Deck {
             "No machine groups configured"
         } else if self.page == Page::Section(Tool::Fleet, 2) {
             "No managed jobs or inventory machines reported"
+        } else if self.page == Page::Section(Tool::Home, 2) {
+            "No agent profiles selected for this context"
+        } else if self.page == Page::Section(Tool::Home, 3) {
+            "No MCP servers selected for this context"
         } else if self.page == Page::Attention {
             "Nothing needs attention"
         } else if self.page == Page::Search {
@@ -237,6 +240,31 @@ impl Deck {
                         .on_click(cx.listener(|d, _, _, cx| d.sort_next(cx))),
                     ),
             );
+        if matches!(page, Page::Section(Tool::Home, 1..=4))
+            && let Some(home) = self.home()
+        {
+            body = body.child(
+                row()
+                    .id("scope")
+                    .role(Role::Button)
+                    .aria_label("Choose context")
+                    .cursor_pointer()
+                    .mx(px(10.))
+                    .mb(px(10.))
+                    .px(px(9.))
+                    .h(px(29.))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .bg(rgb(0x323234))
+                    .hover(|d| d.bg(rgb(ACTIVE)))
+                    .gap(px(7.))
+                    .child(icon("Contexts", 14., BLUE))
+                    .child(short(&home.current, 12.5, TEXT))
+                    .child(spacer())
+                    .child(icon("down", 14., SUB))
+                    .on_click(cx.listener(|d, _, _, cx| d.go(Page::Section(Tool::Home, 0), cx))),
+            );
+        }
         if page == Page::Search {
             body = body.child(
                 row()

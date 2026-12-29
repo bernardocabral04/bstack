@@ -6,7 +6,7 @@ fn state(item: &Item) -> Div {
         .child(dot(tint(item)))
         .child(short(&item.status, 12.5, TEXT))
 }
-fn fields(i: &Item) -> Div {
+pub(super) fn fields(i: &Item) -> Div {
     col().children(i.fields.iter().map(|(k, v)| {
         row()
             .gap(px(12.))
@@ -236,6 +236,12 @@ impl Deck {
             .on_click(cx.listener(move |d, _, _, cx| d.follow(target.clone(), cx)))
     }
     pub(super) fn inspector(&self, r: &Row, item: &Item, cx: &mut Context<Self>) -> Div {
+        if r.tool == Tool::Home
+            && r.group == 0
+            && let Some(home) = self.home()
+        {
+            return self.context_view(item, home, cx);
+        }
         let machine_group = r.page() == Page::Section(Tool::Fleet, 1);
         let pool = r.page() == Page::Section(Tool::Cpa, 0);
         let alert = r.page() == Page::Section(Tool::Cpa, 1);
@@ -337,8 +343,35 @@ impl Deck {
             if !item.meters.is_empty() {
                 body = body.child(meters(item));
             }
-            if !item.fields.is_empty() {
+            if r.tool == Tool::Home && item.key == "\0installation" {
+                body = body.child(self.checks(item, cx));
+            } else if r.tool == Tool::Home && item.key == "\0machines" {
+                body = body.child(self.machine_comparison(cx));
+            } else if !item.fields.is_empty() {
                 body = body.child(fields(item));
+            }
+            if r.page() == Page::Section(Tool::Home, 2) && item.status == "Inactive" {
+                for (i, (_, key)) in item
+                    .fields
+                    .iter()
+                    .filter(|(k, _)| k == "Available in")
+                    .enumerate()
+                {
+                    let target = Row {
+                        tool: Tool::Home,
+                        group: 0,
+                        key: key.clone(),
+                    };
+                    if self.item(&target).is_some() {
+                        body = body.child(self.jump(target, format!("Inspect {key}"), i + 1, cx));
+                    }
+                }
+            }
+            if r.page() == Page::Section(Tool::Home, 2) && item.status == "Selected" {
+                body = body.child(self.profile(item, cx));
+            }
+            if r.page() == Page::Section(Tool::Home, 1) && !item.members.is_empty() {
+                body = body.child(self.skill_list(item, cx));
             }
             if r.is_activity() {
                 let content = if self.show_slots {

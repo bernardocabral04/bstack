@@ -186,8 +186,14 @@ impl Program {
             let result = stdout.take(CAP + 1).read_to_end(&mut data).map(|_| data);
             let _ = send.send(result);
         });
-        let deadline =
-            Instant::now() + Duration::from_secs(if self.tool == Tool::Cpa { 30 } else { 10 });
+        let machine_check = self.tool == Tool::Home && args == ["doctor", "--fleet", "--json"];
+        let timeout = match (self.tool, args) {
+            _ if machine_check => 120,
+            (Tool::Home, ["overview", "--check"]) => 60,
+            (Tool::Cpa, _) => 30,
+            _ => 10,
+        };
+        let deadline = Instant::now() + Duration::from_secs(timeout);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -207,10 +213,11 @@ impl Program {
                 }
             }
         };
-        let partial = matches!(
-            (self.tool, status.code()),
-            (Tool::Cpa, Some(2)) | (Tool::Fleet, Some(5))
-        );
+        let partial = machine_check && matches!(status.code(), Some(1 | 2))
+            || matches!(
+                (self.tool, status.code()),
+                (Tool::Cpa, Some(2)) | (Tool::Fleet, Some(5))
+            );
         if !status.success() && !partial {
             return Err(if status.code() == Some(2) {
                 Error::Arguments

@@ -1,5 +1,6 @@
 mod collections;
 mod detail;
+mod home;
 mod jobs;
 mod navigation;
 
@@ -100,6 +101,14 @@ fn icon(name: &str, size: f32, c: u32) -> impl IntoElement {
         "Plugins" => {
             r#"<path d="M9 4H4v6a3 3 0 1 1 0 5v5h5a3 3 0 1 1 6 0h5v-6a3 3 0 1 0 0-5V4h-5a3 3 0 0 0-6 0z"/>"#
         }
+        "Contexts" => {
+            r#"<path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/>"#
+        }
+        "Agents" => {
+            r#"<rect x="3" y="7" width="18" height="13" rx="4"/><path d="M12 3v4M8 12v3m8-3v3"/>"#
+        }
+        "MCP Servers" => r#"<path d="M9 3v5m6-5v5M5 8h14M7 8v4a5 5 0 1 0 10 0V8M12 17v4"/>"#,
+        "Diagnostics" => r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h5l2-5 4 10 2-5h5"/>"#,
         "Setup" => {
             r#"<path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2.4"/><circle cx="15" cy="17" r="2.4"/>"#
         }

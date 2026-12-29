@@ -176,6 +176,7 @@ impl Item {
 
 #[derive(Debug)]
 pub struct Group {
+    pub home: Option<crate::reports::home::Home>,
     pub label: &'static str,
     pub overview: Option<Box<Item>>,
     pub items: Vec<Item>,
@@ -190,6 +191,7 @@ impl Group {
         Self {
             label,
             overview: None,
+            home: None,
             items: vec![],
             note: None,
         }
