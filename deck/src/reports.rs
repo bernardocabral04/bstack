@@ -170,6 +170,7 @@ fn managed_machine(name: &str, spec: &Value, legacy: bool) -> Item {
     } else {
         Item::new(label(name), "Managed", &phase, status(&phase))
     };
+    row.cloud_server = matches!(spec["provider"].as_str(), Some("openai" | "anthropic"));
     row.archived = archived;
     row.release_unverified = unverified;
     if archived {

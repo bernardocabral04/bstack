@@ -14,7 +14,7 @@ impl Query for Demo {
              "diskReadBytesPerSecond":401500,"diskWriteBytesPerSecond":515700,
              "receivedBytesPerSecond":12000,"sentBytesPerSecond":10300,
              "cpuPressureEstimate":"normal","memoryPressure":"normal","diskPressureEstimate":"normal"},
-            {"id":"Boreal","icon":"server","ageSeconds":8,"cpuPercent":91,
+            {"id":"Boreal","icon":"desktop","ageSeconds":8,"cpuPercent":91,
              "usedMemoryBytes":58841051955_u64,"totalMemoryBytes":68719476736_u64,
              "freeDiskBytes":77416785510_u64,"totalDiskBytes":1000000000000_u64,
              "usedSwapBytes":0,"totalSwapBytes":0,"diskReadBytesPerSecond":0,

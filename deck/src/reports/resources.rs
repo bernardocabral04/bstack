@@ -116,7 +116,7 @@ pub(super) fn for_host(data: &Value, host: &str) -> Option<Resources> {
             .filter(|s| !s.is_empty() && s != "Private" && s.len() <= 64),
         icon: match v["icon"].as_str() {
             Some("laptop") => "laptop",
-            Some("server" | "linux") => "server",
+            Some("server" | "cloud") => "server",
             _ => "Machines",
         },
         seen: UtcDateTime::now() - time::Duration::seconds(age as i64),

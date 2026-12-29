@@ -108,6 +108,7 @@ pub struct Item {
     pub pools: Vec<String>,
     // Group membership and executor activity reference the Machines section.
     pub machine_keys: Vec<String>,
+    pub cloud_server: bool,
     pub archived: bool,
     pub release_unverified: bool,
     pub resources: Option<Box<crate::reports::resources::Resources>>,
@@ -128,6 +129,9 @@ impl Item {
         }
     }
     pub fn machine_icon(&self) -> &'static str {
+        if self.cloud_server {
+            return "server";
+        }
         if let Some(sample) = &self.resources {
             return sample.icon;
         }
@@ -138,8 +142,6 @@ impl Item {
             .any(|word| word.eq_ignore_ascii_case("macbook"))
         {
             "laptop"
-        } else if self.subtitle.contains("Linux") {
-            "server"
         } else {
             "Machines"
         }
@@ -165,6 +167,7 @@ impl Item {
             members: vec![],
             pools: vec![],
             machine_keys: vec![],
+            cloud_server: false,
             archived: false,
             release_unverified: false,
             resources: None,

@@ -31,11 +31,34 @@ fn fleet_machine_icons_use_the_report_and_recognize_offline_macbooks() {
     let groups = collect(Tool::Fleet, &Demo, None).unwrap();
     let machines = &groups[0].items;
     assert_eq!(machines[0].machine_icon(), "laptop");
-    assert_eq!(machines[1].machine_icon(), "server");
+    assert_eq!(machines[1].machine_icon(), "Machines");
+    assert_eq!(machines[2].machine_icon(), "Machines");
+    assert!(
+        machines
+            .iter()
+            .filter(|m| m.archived)
+            .all(|m| m.machine_icon() == "server")
+    );
     let offline = |name| crate::model::Item::new(name, "macOS · arm64", "Offline", Tone::Neutral);
     assert_eq!(offline("macbook").machine_icon(), "laptop");
     assert_eq!(offline("MacBook-Pro").machine_icon(), "laptop");
     assert_eq!(offline("mac-mini").machine_icon(), "Machines");
+}
+
+#[test]
+fn managed_cloud_icons_follow_the_provider_in_every_phase() {
+    for provider in ["openai", "anthropic"] {
+        for phase in ["running", "cleanup_pending", "archived"] {
+            let q = Stub(|args: &[&str]| match args {
+                ["status", "--json"] => Ok(json!({"version":1,"status":"ok","data":{
+                    "machines":{"worker":{"phase":phase,"provider":provider}},"jobs":{}
+                }})),
+                _ => Err(Error::Unavailable),
+            });
+            let groups = collect(Tool::Fleet, &q, None).unwrap();
+            assert_eq!(groups[0].items[0].machine_icon(), "server");
+        }
+    }
 }
 
 #[test]
@@ -612,6 +635,10 @@ fn live_fleet_archive_summary() {
         crate::command::Program::discover(Tool::Fleet, std::env::current_dir().unwrap()).unwrap();
     let groups = collect(Tool::Fleet, &program, None).unwrap();
     let machines = &groups[0].items;
+    for icon in ["laptop", "Machines", "server"] {
+        let count = machines.iter().filter(|m| m.machine_icon() == icon).count();
+        println!("{icon}: {count}");
+    }
     let unverified = machines.iter().filter(|m| m.release_unverified).count();
     let archived = machines.iter().filter(|m| m.archived).count();
     assert!(
