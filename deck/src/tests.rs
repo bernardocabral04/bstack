@@ -1,0 +1,200 @@
+use crate::{
+    command::{Error, Query},
+    demo::Demo,
+    model::{Group, Selection, Tone, Tool},
+    reports::collect,
+};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Stub<F>(F);
+impl<F: Fn(&[&str]) -> Result<Value, Error> + Sync> Query for Stub<F> {
+    fn json(&self, args: &[&str]) -> Result<Value, Error> {
+        (self.0)(args)
+    }
+}
+
+fn from_data(tool: Tool, data: Value) -> Vec<Group> {
+    collect(tool, &Stub(|_: &[&str]| Ok(data.clone())), None).unwrap()
+}
+
+#[test]
+fn sample_covers_every_section() {
+    for tool in Tool::ALL {
+        let groups = collect(tool, &Demo, None).unwrap();
+        assert!(groups.iter().all(|g| !g.items.is_empty()));
+    }
+}
+
+#[test]
+fn fleet_load_and_job_order() {
+    let groups = collect(Tool::Fleet, &Demo, None).unwrap();
+    let machines = &groups[0].items;
+    assert_eq!(machines[0].status, "Ready");
+    assert_eq!(machines[1].status, "Busy");
+    assert_eq!(machines[3].status, "Offline");
+    assert!(machines[3].meters.is_empty());
+    assert_eq!(machines[0].meters[1].fraction, 19.5 / 32.);
+    assert_eq!(groups[1].items[0].title, "integration");
+}
+
+#[test]
+fn fleet_requires_identity_and_complete_data() {
+    for (field, value, status) in [
+        ("environment_matches", json!(false), "Unverified"),
+        ("available_gib", json!(33), "Incomplete"),
+        ("disk_free_gib", Value::Null, "Incomplete"),
+        ("cores", json!(0), "Incomplete"),
+        ("machine", json!("Other"), "Offline"),
+    ] {
+        let query = Stub(|args: &[&str]| {
+            let mut answer = Demo.json(args)?;
+            if args[0] == "inspect" {
+                answer["data"][field] = value.clone();
+            }
+            Ok(answer)
+        });
+        let result = collect(Tool::Fleet, &query, None).unwrap();
+        let row = &result[0].items[0];
+        assert_eq!(row.status, status);
+        if matches!(status, "Unverified" | "Offline") {
+            assert!(row.meters.is_empty());
+        }
+    }
+}
+
+#[test]
+fn fleet_keeps_managed_phase_when_inventory_fails() {
+    let q = Stub(|args: &[&str]| match args {
+        ["list", "--json"] => Err(Error::Unavailable),
+        ["status", "--json"] => Ok(json!({"version":1,"status":"partial","data":{
+            "machines":{"worker":{"phase":"running","provider":"test"}},"jobs":{}
+        }})),
+        _ => panic!("Unexpected command"),
+    });
+    let groups = collect(Tool::Fleet, &q, None).unwrap();
+    assert_eq!(groups[0].items[0].status, "running");
+    assert!(groups.iter().all(|g| g.note.is_some()));
+}
+
+#[test]
+fn machine_names_cannot_inject_options_or_commands() {
+    let probes = AtomicUsize::new(0);
+    let query = Stub(|args: &[&str]| match args {
+        ["list", "--json"] => Ok(json!({"version":1,"data":{"machines":{
+            "--help":{}, "one; echo":{}, "machine /name":{}, "safe-1":{}
+        }}})),
+        ["inspect", name, "--json"] => {
+            probes.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(*name, "safe-1");
+            Err(Error::Unavailable)
+        }
+        _ => Err(Error::Timeout),
+    });
+    let result = collect(Tool::Fleet, &query, None).unwrap();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(result[0].items.len(), 4);
+    assert!(result[1].note.is_some());
+}
+
+#[test]
+fn home_uses_resolve_fallback_only_for_unsupported_syntax() {
+    let calls = AtomicUsize::new(0);
+    let query = Stub(|args: &[&str]| match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+            assert_eq!(args, ["capabilities", "--context", "global"]);
+            Err(Error::Arguments)
+        }
+        1 => {
+            assert_eq!(args, ["capabilities", "resolve", "--context", "global"]);
+            Demo.json(args)
+        }
+        _ => panic!("Unexpected fallback"),
+    });
+    let result = collect(Tool::Home, &query, Some("global")).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result[0].items[1].subtitle, "1 skill");
+    assert_eq!(result[0].items[0].subtitle, "3 skills");
+    let unavailable = Stub(|args: &[&str]| {
+        assert_eq!(args, ["capabilities"]);
+        Err(Error::Timeout)
+    });
+    assert_eq!(
+        collect(Tool::Home, &unavailable, None).unwrap_err(),
+        Error::Timeout.message()
+    );
+}
+
+#[test]
+fn selection_uses_full_skill_id_after_reorder_and_deletion() {
+    let make = |skills| {
+        from_data(
+            Tool::Home,
+            json!({"enabled":{"skills":skills, "plugins":{}}}),
+        )
+    };
+    let old = make(json!({"a:build":"global", "b:build":"global"}));
+    let new = make(json!({"a:build":"global", "a:review":"global", "b:build":"global"}));
+    let mut selection = Selection { group: 1, row: 1 };
+    selection.reconcile(&old, &new);
+    assert_eq!(selection.row, 2);
+    selection.reconcile(&new, &make(json!({})));
+    assert_eq!(selection.row, 0);
+}
+
+#[test]
+fn account_health_survives_expiry_without_leaking_targets() {
+    let mut data = Demo.json(&["--alerts", "--json"]).unwrap();
+    data["pools"]["Studio"]["accounts"]["codex-1"] = json!({
+        "status":"active","tokenExpired":true,"email":"private@example.org","target":"secret-id"
+    });
+    data["incomplete"] = json!(["Studio"]);
+    data["quotas"]["codex-2"]["windows"]["Session"]["state"] = json!("stale");
+    data["alerts"][0]["account"] = json!("private@example.org");
+    let report = from_data(Tool::Cpa, data);
+    assert_eq!(report[0].items.len(), 3);
+    assert_eq!(report[0].items[1].status, "active · expired");
+    assert_eq!(report[0].items[1].tone, Tone::Alert);
+    assert!(report[0].items[2].meters.is_empty());
+    assert!(report.iter().all(|g| g.note.is_some()));
+    assert_eq!(report[2].items[0].title, "Private");
+    let printable = format!("{report:?}");
+    assert!(!printable.contains("private@example.org"));
+    assert!(!printable.contains("secret-id"));
+}
+
+#[test]
+fn cpa_lowest_observed_quota_sets_severity() {
+    let mut data = Demo.json(&["--alerts", "--json"]).unwrap();
+    data["pools"]["Sandbox"]["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("codex-1");
+    let report = from_data(Tool::Cpa, data);
+    assert_eq!(report[0].items[0].status, "42.1% left");
+    assert_eq!(report[0].items[2].tone, Tone::Bad);
+    assert_eq!(report[1].items[0].subtitle, "1 account");
+}
+
+#[test]
+fn display_normalizes_fractional_timestamps_to_utc() {
+    let query = Stub(|args: &[&str]| {
+        let mut data = Demo.json(args)?;
+        if args[0] == "inspect" {
+            data["data"]["observedAt"] = json!("2026-03-20T00:32:08.123456+01:00");
+        }
+        Ok(data)
+    });
+    let report = collect(Tool::Fleet, &query, None).unwrap();
+    assert_eq!(
+        report[0].items[0].fields.last().unwrap().1,
+        "19 Mar 2026 · 23:32 UTC"
+    );
+}
+
+#[test]
+fn unexpected_cli_formats_fail_closed() {
+    for tool in Tool::ALL {
+        assert!(collect(tool, &Stub(|_: &[&str]| Ok(json!({}))), None).is_err());
+    }
+}

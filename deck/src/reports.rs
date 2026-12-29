@@ -1,0 +1,450 @@
+use crate::{
+    command::{Error, Query},
+    model::{
+        Group, Item, Report,
+        Tone::{self, *},
+        Tool,
+    },
+};
+use serde_json::Value;
+use time::{UtcDateTime, format_description::well_known::Rfc3339};
+
+const INVALID: &str = "The CLI returned an unsupported data format.";
+
+// Only short CLI identifiers and explicitly public measurements enter the model.
+// In particular an account's address, target ID and raw CLI diagnostics stay out.
+fn label(value: &str) -> String {
+    if value.contains('@')
+        || value.contains("://")
+        || value.starts_with("sk-")
+        || value.chars().any(char::is_control)
+    {
+        return "Private".into();
+    }
+    value.chars().take(256).collect()
+}
+
+fn text(v: &Value) -> String {
+    v.as_str()
+        .map(label)
+        .unwrap_or_else(|| "Unavailable".into())
+}
+
+fn timestamp(v: &Value) -> String {
+    let Some(at) = v
+        .as_str()
+        .and_then(|s| UtcDateTime::parse(s, &Rfc3339).ok())
+    else {
+        return "Unavailable".into();
+    };
+    format!(
+        "{} {} {} · {:02}:{:02} UTC",
+        at.day(),
+        &at.month().to_string()[..3],
+        at.year(),
+        at.hour(),
+        at.minute()
+    )
+}
+
+fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite() && *n >= 0.)
+}
+
+fn values(v: &Value) -> String {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn status(s: &str) -> Tone {
+    match s {
+        "succeeded" | "running" | "active" | "ready" | "completed" => Good,
+        "error" | "failed" | "critical" | "expired" => Bad,
+        "warning" | "queued" | "blocked" | "pending" | "health" => Alert,
+        _ => Neutral,
+    }
+}
+
+pub fn collect(tool: Tool, q: &dyn Query, context: Option<&str>) -> Report {
+    match tool {
+        Tool::Home => home(q, context),
+        Tool::Fleet => fleet(q),
+        Tool::Cpa => cpa(&q.json(&["--alerts", "--json"]).map_err(Error::message)?),
+    }
+}
+
+fn home(q: &dyn Query, context: Option<&str>) -> Report {
+    let mut args = vec!["capabilities"];
+    if let Some(name) = context {
+        args.extend(["--context", name]);
+    }
+    let report = match q.json(&args) {
+        Err(Error::Arguments) => {
+            args.insert(1, "resolve");
+            q.json(&args)
+        }
+        result => result,
+    }
+    .map_err(Error::message)?;
+    let active = &report["enabled"];
+    let catalog = active["plugins"].as_object().ok_or(INVALID)?;
+    let skills = active["skills"].as_object().ok_or(INVALID)?;
+    let scope = text(&report["context"]);
+    let mut plugins = Group::new("Plugins");
+    for (name, origin) in catalog {
+        let prefix = format!("{name}:");
+        let matches: Vec<_> = skills
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .collect();
+        let mut item = Item::new(label(name), count(matches.len(), "skill"), "Enabled", Good);
+        item.field("Active context", &scope);
+        item.field("Enabled by", text(origin));
+        for (key, source) in matches {
+            item.field(label(&key[prefix.len()..]), text(source));
+        }
+        plugins.items.push(item);
+    }
+    let mut individual = Group::new("Skills");
+    for (name, origin) in skills {
+        let (plugin, skill) = name.split_once(':').unwrap_or(("Standalone", name));
+        let mut item = Item::new(label(skill), label(plugin), "Enabled", Good);
+        item.key = label(name);
+        item.field("Identifier", item.key.clone());
+        item.field("Enabled by", text(origin));
+        item.field("Active context", &scope);
+        individual.items.push(item);
+    }
+    let mut setup = Group::new("Setup");
+    for (key, title) in [
+        ("agents", "Agents"),
+        ("mcps", "MCP servers"),
+        ("plugins", "Plugins"),
+        ("skills", "Skills"),
+    ] {
+        let mut item = Item::new(title, scope.clone(), "Selection", Neutral);
+        item.field("Active context", &scope);
+        for (key_name, description) in [("enabled", "Enabled"), ("excluded", "Excluded")] {
+            if let Some(map) = report[key_name][key].as_object() {
+                item.field(description, map.len().to_string());
+                if key_name == "enabled" && matches!(key, "agents" | "mcps") {
+                    for (id, source) in map {
+                        item.field(label(id.split(':').next().unwrap_or(id)), text(source));
+                    }
+                }
+            }
+        }
+        setup.items.push(item);
+    }
+    Ok(vec![plugins, individual, setup])
+}
+
+fn machine(name: &str, spec: &Value, report: Option<&Value>) -> Item {
+    let mut row = Item::new(label(name), text(&spec["system"]), "Offline", Neutral);
+    let Some(reading) = report.filter(|v| v["version"] == 1 && v["data"]["machine"] == name) else {
+        row.field("Reading", "Unavailable");
+        return row;
+    };
+    let v = &reading["data"];
+    let blockers = values(&v["blockers"]);
+    if v["environment_matches"] != true {
+        row.status = "Unverified".into();
+        row.tone = Bad;
+        return row;
+    }
+    let complete = reading["status"] == "ok"
+        && (v["blockers"].is_array() || v.get("blockers").is_some_and(Value::is_null))
+        && ["load", "available_gib", "disk_free_gib", "heavy_jobs"]
+            .iter()
+            .all(|k| number(&v[*k]).is_some())
+        && number(&v["cores"]).is_some_and(|x| x > 0.)
+        && number(&v["ram_gib"])
+            .is_some_and(|x| x > 0. && number(&v["available_gib"]).is_some_and(|n| n <= x));
+    (row.status, row.tone) = if !complete {
+        ("Incomplete".into(), Alert)
+    } else if blockers.is_empty() {
+        ("Ready".into(), Good)
+    } else {
+        ("Busy".into(), Alert)
+    };
+    if let (Some(load), Some(cores)) = (number(&v["load"]), number(&v["cores"]))
+        && cores > 0.
+    {
+        row.gauge(
+            "CPU load",
+            format!("{load:.2} / {cores:.0} cores"),
+            load / cores,
+            if load > cores { Alert } else { Neutral },
+        );
+    }
+    if let (Some(total), Some(free)) = (number(&v["ram_gib"]), number(&v["available_gib"]))
+        && total > 0.
+        && free <= total
+    {
+        let used = total - free;
+        row.gauge(
+            "Memory used",
+            format!("{used:.1} / {total:.1} GiB"),
+            used / total,
+            if blockers.contains("RAM") {
+                Alert
+            } else {
+                Good
+            },
+        );
+        row.field("Available memory", format!("{free:.1} GiB"));
+    }
+    if let Some(jobs) = v["heavy_jobs"].as_u64() {
+        if let Some(slots) = spec["limits"]["jobs"].as_u64().filter(|s| *s > 0) {
+            row.gauge(
+                "Active slots",
+                format!("{jobs} / {slots}"),
+                jobs as f64 / slots as f64,
+                if jobs >= slots { Alert } else { Good },
+            );
+        } else {
+            row.field("Active jobs", jobs.to_string());
+        }
+    }
+    if let Some(free) = number(&v["disk_free_gib"]) {
+        row.field("Free disk space", format!("{free:.1} GiB"));
+    }
+    if !blockers.is_empty() {
+        row.field("Capacity limits", blockers);
+    }
+    if v["observedAt"].is_string() {
+        row.field("Observed", timestamp(&v["observedAt"]));
+    }
+    row
+}
+
+fn fleet(q: &dyn Query) -> Report {
+    let mut machines = Group::new("Machines");
+    let mut jobs = Group::new("Jobs");
+    let inventory = q.json(&["list", "--json"]);
+    let status_report = q.json(&["status", "--json"]);
+    if let Ok(ref response) = inventory
+        && response["version"] == 1
+        && let Some(map) = response["data"]["machines"].as_object()
+    {
+        // Keep probes bounded even for a very large fleet. No shell is involved.
+        let names = map.keys().take(12).collect::<Vec<_>>();
+        for batch in names.chunks(4) {
+            std::thread::scope(|scope| {
+                let work = batch
+                    .iter()
+                    .map(|&name| {
+                        scope.spawn(move || {
+                            let allowed = !name.starts_with('-')
+                                && !name.is_empty()
+                                && name.len() <= 128
+                                && name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+                            let reading = if allowed {
+                                q.json(&["inspect", name, "--json"]).ok()
+                            } else {
+                                None
+                            };
+                            machine(name, &map[name], reading.as_ref())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                machines
+                    .items
+                    .extend(work.into_iter().filter_map(|task| task.join().ok()));
+            });
+        }
+        if map.len() > 12 {
+            machines.note = Some("Showing the first 12 machines to limit network probes.");
+        }
+    } else {
+        machines.note = Some("The local inventory is unavailable.");
+    }
+    if let Ok(ref response) = status_report
+        && response["version"] == 1
+        && let Some(map) = response["data"]["jobs"].as_object()
+    {
+        if response["status"] != "ok" {
+            jobs.note = Some("The Fleet manager returned a partial report.");
+        }
+        let mut records: Vec<_> = map.iter().collect();
+        records.sort_by(|a, b| b.1["updatedAt"].as_str().cmp(&a.1["updatedAt"].as_str()));
+        for (id, task) in records {
+            let state = text(&task["status"]);
+            let mut item = Item::new(
+                label(id),
+                text(&task["name"]),
+                state.clone(),
+                status(&state),
+            );
+            item.field("Machine", text(&task["name"]));
+            item.field("Mode", text(&task["mode"]));
+            item.field("Updated", timestamp(&task["updatedAt"]));
+            jobs.items.push(item);
+        }
+        if let Some(managed) = response["data"]["machines"].as_object() {
+            for (name, spec) in managed {
+                if machines.items.iter().any(|m| m.title == *name) {
+                    continue;
+                }
+                let state = text(&spec["phase"]);
+                let mut row = Item::new(label(name), "Managed", state.clone(), status(&state));
+                row.field("Provider", text(&spec["provider"]));
+                machines.items.push(row);
+            }
+        }
+    } else {
+        jobs.note = Some("The Fleet manager is unavailable.");
+        if machines.note.is_some() && machines.items.is_empty() {
+            return Err(inventory
+                .err()
+                .or(status_report.err())
+                .map(Error::message)
+                .unwrap_or(INVALID));
+        }
+    }
+    Ok(vec![machines, jobs])
+}
+
+fn health(info: &Value) -> String {
+    let state = text(&info["status"]);
+    if info["tokenExpired"] == true {
+        format!("{state} · expired")
+    } else {
+        state
+    }
+}
+
+fn cpa(report: &Value) -> Report {
+    let mut accounts = Group::new("Accounts");
+    let mut pools = Group::new("Pools");
+    let mut alerts = Group::new("Alerts");
+    let pool_map = report["pools"].as_object().ok_or(INVALID)?;
+    if report["incomplete"]
+        .as_array()
+        .is_some_and(|p| !p.is_empty())
+    {
+        for group in [&mut accounts, &mut pools, &mut alerts] {
+            group.note = Some("Partial report. Some pools did not return every reading.");
+        }
+    }
+    // CPA already merges shared identities by observation time. Do not sum pools.
+    for (id, account) in report["quotas"].as_object().ok_or(INVALID)? {
+        let mut item = Item::new(label(id), values(&account["pools"]), "No reading", Neutral);
+        let mut lowest = None::<f64>;
+        for (window, measurement) in account["windows"].as_object().ok_or(INVALID)? {
+            if measurement["state"] != "observed" {
+                item.field(label(window), text(&measurement["state"]));
+                continue;
+            }
+            if let Some(left) = number(&measurement["remainingPercent"]).filter(|n| *n <= 100.) {
+                item.gauge(
+                    format!("{} remaining", label(window)),
+                    format!("{left:.1}%"),
+                    left / 100.,
+                    quota_tone(left),
+                );
+                lowest = Some(lowest.map_or(left, |old| old.min(left)));
+                item.field(
+                    format!("{} reset", label(window)),
+                    timestamp(&measurement["resetAt"]),
+                );
+            }
+        }
+        if let Some(lowest) = lowest {
+            item.tone = quota_tone(lowest);
+            item.status = format!("{lowest:.1}% left");
+        }
+        for (name, pool) in pool_map {
+            if let Some(info) = pool["accounts"].get(id) {
+                let health = health(info);
+                if health != "active" {
+                    item.status = health.clone();
+                    item.tone = Alert;
+                }
+                item.field(label(name), health);
+            }
+        }
+        accounts.items.push(item);
+    }
+    for (name, pool) in pool_map {
+        let members = pool["accounts"].as_object().ok_or(INVALID)?;
+        let partial = pool["issues"].as_array().is_some_and(|a| !a.is_empty());
+        let mut item = Item::new(
+            label(name),
+            count(members.len(), "account"),
+            if partial { "Partial" } else { "Reported" },
+            if partial { Alert } else { Neutral },
+        );
+        for (id, info) in members {
+            item.field(label(id), health(info));
+        }
+        pools.items.push(item);
+    }
+    for alert in report["alerts"].as_array().ok_or(INVALID)? {
+        let level = alert["level"].as_str().unwrap_or("health");
+        let mut item = Item::new(
+            text(&alert["account"]),
+            text(&alert["kind"]),
+            label(level),
+            status(level),
+        );
+        if alert["pool"].is_string() {
+            item.field("Pool", text(&alert["pool"]));
+        }
+        if alert["pools"].is_array() {
+            item.field("Pools", values(&alert["pools"]));
+        }
+        for (id, key) in [
+            ("window", "Window"),
+            ("resetAt", "Reset"),
+            ("status", "State"),
+        ] {
+            if alert[id].is_string() {
+                item.field(
+                    key,
+                    if id == "resetAt" {
+                        timestamp(&alert[id])
+                    } else {
+                        text(&alert[id])
+                    },
+                );
+            }
+        }
+        if let Some(value) = number(&alert["remainingPercent"]) {
+            item.field("Remaining", format!("{value:.1}%"));
+        }
+        if alert["tokenExpired"] == true {
+            item.field("Access", "Expired");
+        }
+        item.key = format!(
+            "{}:{}:{}:{}:{}",
+            item.title,
+            item.subtitle,
+            text(&alert["window"]),
+            text(&alert["pool"]),
+            values(&alert["pools"])
+        );
+        alerts.items.push(item);
+    }
+    Ok(vec![accounts, pools, alerts])
+}
+
+fn quota_tone(left: f64) -> Tone {
+    if left <= 5. {
+        Bad
+    } else if left <= 20. {
+        Alert
+    } else {
+        Good
+    }
+}

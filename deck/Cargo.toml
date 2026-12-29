@@ -1,0 +1,23 @@
+[package]
+name = "deck"
+version = "0.1.0"
+description = "BStack Deck desktop workspace"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+serde_json = "1"
+tray-icon = { version = "0.29", default-features = false }
+async-channel = "2"
+time = { version = "0.3.55", features = ["parsing"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
+
+[features]
+visual-check = ["gpui_platform/test-support"]
