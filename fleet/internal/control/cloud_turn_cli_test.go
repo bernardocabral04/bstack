@@ -25,6 +25,8 @@ func turnCLI(t *testing.T, supports ...string) (*Engine, string, map[string]any)
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("FLEET_OPENAI_CONFIG", "")
 	t.Setenv("XDG_STATE_HOME", "")
 	poll := turnPoll
 	turnPoll = 50 * time.Millisecond
