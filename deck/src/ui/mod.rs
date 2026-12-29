@@ -1,10 +1,12 @@
 mod view;
+mod workspace;
+use workspace::{Page, Row, Sort};
 
 use crate::{
     Options,
     command::Program,
     demo::Demo,
-    model::{Group, Selection, Tool},
+    model::{Group, Tool},
     reports,
     tray::{self, Action},
 };
@@ -16,7 +18,6 @@ struct Panel {
     tool: Tool,
     program: Option<Program>,
     groups: Vec<Group>,
-    selection: Selection,
     loading: bool,
     updated: Option<(Instant, UtcDateTime)>,
     error: Option<&'static str>,
@@ -38,24 +39,25 @@ impl Panel {
             tool,
             program,
             groups,
-            selection: Selection::default(),
             loading: false,
             updated: None,
             error: None,
         })
-    }
-    fn group(&self) -> Option<&Group> {
-        self.groups.get(self.selection.group)
-    }
-    fn count(&self) -> usize {
-        self.group().map_or(0, |group| group.items.len())
     }
 }
 
 pub struct Deck {
     options: Options,
     panels: Vec<Panel>,
-    active: usize,
+    page: Page,
+    previous: Page,
+    query: String,
+    sort: Sort,
+    cursor: Option<Row>,
+    opened: Option<Row>,
+    available_only: bool,
+    copied: bool,
+    nav: ScrollHandle,
     focus: FocusHandle,
     list: ScrollHandle,
     detail: ScrollHandle,
@@ -69,7 +71,15 @@ impl Deck {
         let mut deck = Self {
             options,
             panels: vec![],
-            active: 0,
+            page: Page::Overview,
+            previous: Page::Overview,
+            query: String::new(),
+            sort: Sort::Default,
+            cursor: None,
+            opened: None,
+            available_only: false,
+            copied: false,
+            nav: ScrollHandle::new(),
             focus,
             list: ScrollHandle::new(),
             detail: ScrollHandle::new(),
@@ -132,7 +142,7 @@ impl Deck {
             self.refresh(cx);
             return;
         }
-        let active = self.panels.get(self.active).map(|p| p.tool);
+
         let mut previous = std::mem::take(&mut self.panels);
         self.panels = Tool::ALL
             .into_iter()
@@ -146,52 +156,31 @@ impl Deck {
                 Some(panel)
             })
             .collect();
-        self.active = self
-            .panels
-            .iter()
-            .position(|p| Some(p.tool) == active)
-            .unwrap_or(0);
+
+        if let Page::Section(tool, _) = self.page
+            && !self.panels.iter().any(|p| p.tool == tool)
+        {
+            self.go(Page::Overview, cx);
+        }
+        if let Page::Section(tool, _) = self.previous
+            && !self.panels.iter().any(|p| p.tool == tool)
+        {
+            self.previous = Page::Overview;
+        }
+        self.reconcile();
         self.refresh(cx);
     }
 
-    pub fn has_readings(&self) -> bool {
-        self.panels.get(self.active).is_some_and(|p| p.count() > 0)
-    }
-
-    pub fn select_last_skill(&mut self, cx: &mut Context<Self>) {
-        self.switch_group(1, cx);
-        self.select_row(self.panels[self.active].count() - 1, cx);
-    }
-
-    pub fn last_skill_visible(&self) -> bool {
-        let p = &self.panels[self.active];
-        p.group().is_some_and(|group| group.label == "Skills")
-            && p.selection.row + 1 == p.count()
-            && self.list.bottom_item() == p.selection.row
-    }
-
-    pub fn select_tool(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.panels.len() {
-            return;
-        }
-        self.active = index;
-        self.list.scroll_to_item(self.panels[index].selection.row);
-        self.detail.set_offset(Default::default());
-        if self.panels[index]
-            .updated
-            .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(30))
-        {
-            self.refresh(cx);
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.panels.len() {
+            if self.page.includes(self.panels[index].tool) {
+                self.read(index, cx);
+            }
         }
         cx.notify();
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.panels.is_empty() {
-            cx.notify();
-            return;
-        }
-        let index = self.active;
+    fn read(&mut self, index: usize, cx: &mut Context<Self>) {
         let panel = &mut self.panels[index];
         let Some(program) = panel.program.clone() else {
             return;
@@ -217,7 +206,6 @@ impl Deck {
                 p.loading = false;
                 match result {
                     Ok(groups) => {
-                        p.selection.reconcile(&p.groups, &groups);
                         p.groups = groups;
                         p.updated = Some((Instant::now(), UtcDateTime::now()));
                         p.error = None;
@@ -225,74 +213,291 @@ impl Deck {
                     Err(error) => {
                         p.error = Some(error);
                         p.groups.clear();
-                        p.selection = Selection::default();
                         p.updated = None;
                     }
                 }
+                deck.reconcile();
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn switch_group(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(p) = self.panels.get_mut(self.active) else {
-            return;
-        };
-        if index >= p.groups.len() {
-            return;
+    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Search && self.page != Page::Search {
+            self.previous = self.page;
         }
-        p.selection = Selection {
-            group: index,
-            row: 0,
-        };
-        self.list.set_offset(Default::default());
-        self.detail.set_offset(Default::default());
+        self.page = page;
+        self.query.clear();
+        self.sort = Sort::Default;
+        self.opened = None;
+        self.cursor = None;
+        self.copied = false;
+        self.list = ScrollHandle::new();
+        self.detail = ScrollHandle::new();
+        for index in 0..self.panels.len() {
+            let p = &self.panels[index];
+            if page.includes(p.tool)
+                && p.updated
+                    .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(30))
+            {
+                self.read(index, cx);
+            }
+        }
         cx.notify();
     }
 
-    fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(p) = self.panels.get_mut(self.active) else {
+    fn reconcile(&mut self) {
+        if self.opened.as_ref().is_some_and(|r| self.item(r).is_none()) {
+            self.opened = None;
+        }
+        if self.cursor.as_ref().is_some_and(|r| self.item(r).is_none()) {
+            self.cursor = None;
+        }
+        self.copied = false;
+    }
+
+    pub fn select_tool(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(p) = self.panels.get(index) {
+            self.go(Page::Section(p.tool, 0), cx);
+        }
+    }
+
+    pub fn has_readings(&self) -> bool {
+        !self.entries(self.page).is_empty()
+    }
+
+    fn focus_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((r, _)) = self.entries(self.page).into_iter().nth(index) else {
             return;
         };
-        if index >= p.count() {
+        self.cursor = Some(r);
+        self.list.scroll_to_item(index);
+        cx.notify();
+    }
+
+    fn open(&mut self, row: Row, cx: &mut Context<Self>) {
+        if self.item(&row).is_none() {
             return;
         }
-        p.selection.row = index;
-        self.list.scroll_to_item(index);
-        self.detail.set_offset(Default::default());
+        self.opened = Some(row.clone());
+        self.cursor = Some(row);
+        self.copied = false;
+        self.detail = ScrollHandle::new();
         cx.notify();
+    }
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if self.opened.take().is_none() {
+            if self.page == Page::Search {
+                self.go(self.previous, cx)
+            } else {
+                self.go(Page::Overview, cx)
+            }
+        }
+        cx.notify();
+    }
+    fn change_query(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.query.extend(
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(120usize.saturating_sub(self.query.chars().count())),
+        );
+        self.cursor = None;
+        self.list.set_offset(Default::default());
+        self.focus_row(0, cx);
+        cx.notify();
+    }
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = &self.opened
+            && let Some(item) = self.item(r)
+        {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                if r.page() == Page::Section(Tool::Cpa, 2) {
+                    item.title.clone()
+                } else {
+                    item.key.clone()
+                },
+            ));
+            self.copied = true;
+            cx.notify();
+        }
+    }
+    fn toggle_available(&mut self, cx: &mut Context<Self>) {
+        self.available_only = !self.available_only;
+        self.cursor = None;
+        self.list.set_offset(Default::default());
+        cx.notify();
+    }
+    fn sort_next(&mut self, cx: &mut Context<Self>) {
+        self.sort = self.sort.next();
+        self.cursor = None;
+        self.list.set_offset(Default::default());
+        cx.notify();
+    }
+    pub fn select_last_skill(&mut self, cx: &mut Context<Self>) {
+        self.go(Page::Section(Tool::Home, 1), cx);
+        self.focus_row(self.entries(self.page).len() - 1, cx);
+    }
+    pub fn last_skill_visible(&self) -> bool {
+        let rows = self.entries(self.page);
+        self.page == Page::Section(Tool::Home, 1)
+            && self.cursor.as_ref() == rows.last().map(|(r, _)| r)
+            && self.list.bottom_item() + 1 == rows.len()
+    }
+    pub fn demo_page(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match name {
+            "overview" => self.go(Page::Overview, cx),
+            "available" => {
+                self.toggle_available(cx);
+                let machines = self.entries(Page::Section(Tool::Fleet, 0));
+                assert_eq!(machines.len(), 3);
+                assert!(
+                    machines
+                        .iter()
+                        .all(|(_, i)| workspace::free(i).unwrap() > 0)
+                );
+            }
+            "attention" => {
+                self.toggle_available(cx);
+                self.go(Page::Attention, cx);
+                assert_eq!(self.entries(self.page).len(), 3);
+            }
+            "search" => {
+                self.go(Page::Search, cx);
+                for letter in ["r", "e", "v", "i", "e", "w"] {
+                    self.key(
+                        &KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(letter).unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                assert!(self.cursor.is_some());
+            }
+            "detail" => {
+                self.key(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    self.related(self.opened.as_ref().unwrap()).unwrap().key,
+                    "engineering"
+                );
+                assert!(self.opened.is_some());
+            }
+            "return" => {
+                self.back(cx);
+                assert_eq!(self.query, "review");
+                self.back(cx);
+                assert_eq!(self.page, Page::Attention);
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        if key == "r" {
-            self.reload(cx);
-            cx.stop_propagation();
-            return;
-        }
-        let Some(p) = self.panels.get(self.active) else {
-            return;
-        };
-        match key {
-            "1" | "2" | "3" => self.select_tool(key.parse::<usize>().unwrap() - 1, cx),
-            "up" | "k" => self.select_row(p.selection.row.saturating_sub(1), cx),
-            "down" | "j" => self.select_row(p.selection.row + 1, cx),
-            "home" => self.select_row(0, cx),
-            "end" => self.select_row(p.count().saturating_sub(1), cx),
-            "right" => self.switch_group(p.selection.group + 1, cx),
-            "left" => self.switch_group(p.selection.group.saturating_sub(1), cx),
-            "tab" => {
-                let len = self.panels.len();
-                let step = if event.keystroke.modifiers.shift {
-                    len - 1
-                } else {
-                    1
-                };
-                self.select_tool((self.active + step) % len, cx)
+        let stroke = &event.keystroke;
+        let key = stroke.key.as_str();
+        let cmd = stroke.modifiers.platform || stroke.modifiers.control;
+        if key == "escape" {
+            self.back(cx);
+        } else if cmd && key == "k" || key == "/" && self.page != Page::Search {
+            self.go(Page::Search, cx);
+        } else if self.opened.is_some() {
+            if cmd && key == "c" {
+                self.copy(cx)
+            } else {
+                return;
             }
-
-            _ => return,
+        } else if self.page == Page::Search
+            && !matches!(key, "up" | "down" | "enter" | "home" | "end")
+        {
+            if cmd && key == "v" {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.change_query(&text, cx)
+                }
+            } else if key == "backspace" {
+                self.query.pop();
+                self.change_query("", cx)
+            } else if !cmd && key == "space" {
+                self.change_query(" ", cx)
+            } else if !cmd && let Some(ch) = &stroke.key_char {
+                self.change_query(ch, cx)
+            } else if !cmd && key.chars().count() == 1 {
+                self.change_query(key, cx)
+            } else {
+                return;
+            }
+        } else if !cmd {
+            match key {
+                "0" => self.go(Page::Overview, cx),
+                "r" => self.reload(cx),
+                "1" | "2" | "3" => self.select_tool(key.parse::<usize>().unwrap() - 1, cx),
+                "tab" if !self.panels.is_empty() => {
+                    let n = self.panels.len();
+                    let current = self
+                        .panels
+                        .iter()
+                        .position(|p| matches!(self.page,Page::Section(t,_) if t==p.tool));
+                    self.select_tool(
+                        if stroke.modifiers.shift {
+                            (current.unwrap_or(0) + n - 1) % n
+                        } else {
+                            current.map_or(0, |v| (v + 1) % n)
+                        },
+                        cx,
+                    );
+                }
+                "left" | "right" => {
+                    if let Page::Section(tool, i) = self.page {
+                        let n = workspace::sections(tool).len();
+                        self.go(
+                            Page::Section(
+                                tool,
+                                if key == "left" {
+                                    (i + n - 1) % n
+                                } else {
+                                    (i + 1) % n
+                                },
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                "up" | "k" | "down" | "j" | "home" | "end" | "enter"
+                    if self.page != Page::Overview =>
+                {
+                    let rows = self.entries(self.page);
+                    let Some(last) = rows.len().checked_sub(1) else {
+                        return;
+                    };
+                    let pos = rows
+                        .iter()
+                        .position(|(r, _)| Some(r) == self.cursor.as_ref());
+                    if key == "enter" {
+                        self.open(rows[pos.unwrap_or(0)].0.clone(), cx)
+                    } else {
+                        let index = match key {
+                            "home" => 0,
+                            "end" => last,
+                            "up" | "k" => pos.unwrap_or(0).saturating_sub(1),
+                            _ => pos.map_or(0, |i| (i + 1).min(last)),
+                        };
+                        self.focus_row(index, cx);
+                    }
+                }
+                _ => return,
+            }
+        } else {
+            return;
         }
         cx.stop_propagation();
     }

@@ -20,19 +20,8 @@ pub fn setup(send: async_channel::Sender<Action>) -> Result<TrayIcon, Box<dyn st
     ] {
         menu.append(&MenuItem::with_id(id, name, true, None))?;
     }
-    let mut pixels = vec![0; 32 * 32 * 4];
-    for x in 0..32 {
-        for y in 0..32 {
-            if (3..9).contains(&x) && (12..28).contains(&y)
-                || (13..19).contains(&x) && (4..28).contains(&y)
-                || (23..29).contains(&x) && (8..28).contains(&y)
-            {
-                let p = (y * 32 + x) * 4;
-                pixels[p..p + 4].copy_from_slice(&[97, 218, 189, 255]);
-            }
-        }
-    }
-    let icon = Icon::from_rgba(pixels, 32, 32)?;
+    let pixels = image::load_from_memory(include_bytes!("../assets/tray.png"))?.into_rgba8();
+    let icon = Icon::from_rgba(pixels.into_raw(), 32, 32)?;
     let builder = TrayIconBuilder::new()
         .with_tooltip("BStack Deck")
         .with_menu(Box::new(menu));

@@ -1044,6 +1044,7 @@ dependencies = [
  "async-channel",
  "gpui",
  "gpui_platform",
+ "image",
  "serde_json",
  "time",
  "tray-icon",

@@ -1,7 +1,7 @@
 use crate::{
     command::{Error, Query},
     demo::Demo,
-    model::{Group, Selection, Tone, Tool},
+    model::{Group, Tone, Tool},
     reports::collect,
 };
 use serde_json::{Value, json};
@@ -123,23 +123,6 @@ fn home_uses_resolve_fallback_only_for_unsupported_syntax() {
         collect(Tool::Home, &unavailable, None).unwrap_err(),
         Error::Timeout.message()
     );
-}
-
-#[test]
-fn selection_uses_full_skill_id_after_reorder_and_deletion() {
-    let make = |skills| {
-        from_data(
-            Tool::Home,
-            json!({"enabled":{"skills":skills, "plugins":{}}}),
-        )
-    };
-    let old = make(json!({"a:build":"global", "b:build":"global"}));
-    let new = make(json!({"a:build":"global", "a:review":"global", "b:build":"global"}));
-    let mut selection = Selection { group: 1, row: 1 };
-    selection.reconcile(&old, &new);
-    assert_eq!(selection.row, 2);
-    selection.reconcile(&new, &make(json!({})));
-    assert_eq!(selection.row, 0);
 }
 
 #[test]

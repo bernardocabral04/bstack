@@ -49,6 +49,7 @@ pub struct Item {
     pub subtitle: String,
     pub status: String,
     pub tone: Tone,
+    pub slots: Option<(u64, u64)>,
     pub meters: Vec<Gauge>,
     pub fields: Vec<(String, String)>,
 }
@@ -67,6 +68,7 @@ impl Item {
             subtitle: subtitle.into(),
             status: status.into(),
             tone,
+            slots: None,
             meters: vec![],
             fields: vec![],
         }
@@ -108,25 +110,3 @@ impl Group {
 }
 
 pub type Report = Result<Vec<Group>, &'static str>;
-
-/// Preserve a selection across refreshes even if an earlier row disappears.
-#[derive(Default)]
-pub struct Selection {
-    pub group: usize,
-    pub row: usize,
-}
-impl Selection {
-    pub fn reconcile(&mut self, old: &[Group], new: &[Group]) {
-        let key = old
-            .get(self.group)
-            .and_then(|g| g.items.get(self.row))
-            .map(|r| &r.key);
-        if self.group >= new.len() {
-            self.group = 0;
-        }
-        self.row = new
-            .get(self.group)
-            .and_then(|g| g.items.iter().position(|row| Some(&row.key) == key))
-            .unwrap_or(0);
-    }
-}

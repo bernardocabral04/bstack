@@ -1,0 +1,323 @@
+use super::{Deck, Panel};
+use crate::model::{Item, Tone, Tool};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Page {
+    Overview,
+    Attention,
+    Search,
+    Section(Tool, usize),
+}
+impl Page {
+    pub fn includes(self, tool: Tool) -> bool {
+        match self {
+            Self::Section(t, _) => t == tool,
+            _ => true,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Search => "Search",
+            Self::Attention => "Needs attention",
+            Self::Section(t, g) => sections(t).get(g).copied().unwrap_or(t.label()),
+        }
+    }
+}
+pub(super) fn sections(tool: Tool) -> &'static [&'static str] {
+    match tool {
+        Tool::Fleet => &["Machines", "Jobs"],
+        Tool::Home => &["Plugins", "Skills", "Setup"],
+        Tool::Cpa => &["Accounts", "Pools", "Alerts"],
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sort {
+    Default,
+    Name,
+    Priority,
+}
+impl Sort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Priority,
+            Self::Priority => Self::Name,
+            Self::Name => Self::Default,
+        }
+    }
+    pub fn label(self, page: Page) -> &'static str {
+        match self {
+            Self::Default => "Sort",
+            Self::Name => "Name",
+            Self::Priority => match page {
+                Page::Section(Tool::Fleet, 0) => "Free slots",
+                Page::Section(Tool::Cpa, 0) => "Lowest quota",
+                _ => "Priority",
+            },
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub tool: Tool,
+    pub group: usize,
+    pub key: String,
+}
+impl Row {
+    fn lookup<'a>(&self, panels: &'a [Panel]) -> Option<&'a Item> {
+        panels
+            .iter()
+            .find(|p| p.tool == self.tool)?
+            .groups
+            .get(self.group)?
+            .items
+            .iter()
+            .find(|item| item.key == self.key)
+    }
+    pub fn page(&self) -> Page {
+        Page::Section(self.tool, self.group)
+    }
+}
+pub(super) fn field<'a>(item: &'a Item, k: &str) -> &'a str {
+    item.fields
+        .iter()
+        .find(|f| f.0 == k)
+        .map(|f| f.1.as_str())
+        .unwrap_or("—")
+}
+pub(super) fn free(item: &Item) -> Option<u64> {
+    let (active, total) = item.slots?;
+    Some(if item.status == "Ready" {
+        total.saturating_sub(active)
+    } else {
+        0
+    })
+}
+fn severity(item: &Item) -> u8 {
+    match item.tone {
+        Tone::Bad => 0,
+        _ if item.status == "Offline" => 1,
+        Tone::Alert => 2,
+        _ => 3,
+    }
+}
+fn needs_attention(row: &Row, item: &Item) -> bool {
+    match (row.tool, row.group) {
+        (Tool::Fleet, 0) => matches!(
+            item.status.as_str(),
+            "Offline" | "Incomplete" | "Unverified" | "failed" | "error" | "blocked"
+        ),
+        (Tool::Fleet, 1) => matches!(
+            item.status.as_str(),
+            "failed" | "blocked" | "error" | "uncertain"
+        ),
+        (Tool::Cpa, 2) => true,
+        (Tool::Cpa, 1) => item.tone == Tone::Alert,
+        _ => false,
+    }
+}
+fn matches(item: &Item, query: &str, category: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let mut text = format!(
+        "{} {} {} {} {}",
+        category, item.title, item.subtitle, item.status, item.key
+    );
+    for (k, v) in &item.fields {
+        text.push_str(&format!(" {k} {v}"));
+    }
+    let text = text.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|w| text.contains(w))
+}
+
+pub(super) fn rows<'a>(
+    panels: &'a [Panel],
+    page: Page,
+    query: &str,
+    sort: Sort,
+) -> Vec<(Row, &'a Item)> {
+    let mut result = vec![];
+    for p in panels.iter().filter(|p| page.includes(p.tool)) {
+        for (group, g) in p.groups.iter().enumerate() {
+            if let Page::Section(_, n) = page
+                && n != group
+            {
+                continue;
+            }
+            for item in &g.items {
+                let row = Row {
+                    tool: p.tool,
+                    group,
+                    key: item.key.clone(),
+                };
+                if page == Page::Attention && !needs_attention(&row, item) {
+                    continue;
+                }
+                if page == Page::Search
+                    && !matches(item, query, &format!("{} {}", p.tool.label(), g.label))
+                {
+                    continue;
+                }
+                result.push((row, item));
+            }
+        }
+    }
+    if page == Page::Attention {
+        // The account and its corresponding quota alert describe one problem.
+        for p in panels.iter().filter(|p| p.tool == Tool::Cpa) {
+            if let Some(accounts) = p.groups.first() {
+                for a in &accounts.items {
+                    if severity(a) < 3
+                        && !result
+                            .iter()
+                            .any(|(r, i)| r.tool == Tool::Cpa && r.group == 2 && i.title == a.title)
+                    {
+                        result.push((
+                            Row {
+                                tool: p.tool,
+                                group: 0,
+                                key: a.key.clone(),
+                            },
+                            a,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    match sort {
+        Sort::Name => result.sort_by_cached_key(|(_, i)| i.title.to_lowercase()),
+        Sort::Priority if page == Page::Section(Tool::Fleet, 0) => {
+            result.sort_by_key(|(_, i)| std::cmp::Reverse(free(i)))
+        }
+        Sort::Priority if page == Page::Section(Tool::Cpa, 0) => {
+            result.sort_by(|(_, a), (_, b)| {
+                let remaining = |i: &Item| {
+                    i.meters
+                        .iter()
+                        .map(|m| m.fraction)
+                        .fold(f64::INFINITY, f64::min)
+                };
+                remaining(a).total_cmp(&remaining(b))
+            })
+        }
+        Sort::Priority => result.sort_by_key(|(_, i)| severity(i)),
+        Sort::Default if page == Page::Attention => result.sort_by_key(|(_, i)| severity(i)),
+        Sort::Default if page == Page::Search && !query.is_empty() => {
+            result.sort_by_key(|(_, i)| !i.title.to_lowercase().contains(&query.to_lowercase()))
+        }
+        _ => {}
+    }
+    result
+}
+
+impl Deck {
+    pub(super) fn entries(&self, page: Page) -> Vec<(Row, &Item)> {
+        let mut entries = rows(
+            &self.panels,
+            page,
+            &self.query,
+            if self.page == page {
+                self.sort
+            } else {
+                Sort::Default
+            },
+        );
+        if self.available_only && page == Page::Section(Tool::Fleet, 0) {
+            entries.retain(|(_, i)| free(i).is_some_and(|n| n > 0));
+        }
+        entries
+    }
+    pub(super) fn item(&self, r: &Row) -> Option<&Item> {
+        r.lookup(&self.panels)
+    }
+    pub(super) fn related(&self, row: &Row) -> Option<Row> {
+        let item = self.item(row)?;
+        let (group, name) = match (row.tool, row.group) {
+            (Tool::Fleet, 1) | (Tool::Home, 1) => (0, &item.subtitle),
+            (Tool::Cpa, 2) => (0, &item.title),
+            _ => return None,
+        };
+        let row = Row {
+            tool: row.tool,
+            group,
+            key: name.clone(),
+        };
+        self.item(&row).map(|_| row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Options, demo::Demo, reports};
+    fn panels() -> Vec<Panel> {
+        Tool::ALL
+            .into_iter()
+            .map(|t| {
+                Panel::new(
+                    t,
+                    &Options {
+                        demo: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+    #[test]
+    fn selection_uses_full_skill_id_after_reorder_and_deletion() {
+        let mut panels = panels();
+        let row = |key: &str| {
+            let mut item = Item::new("build", "Plugin", "Enabled", Tone::Good);
+            item.key = key.to_string();
+            item
+        };
+        let r = Row {
+            tool: Tool::Home,
+            group: 1,
+            key: "engineering:build".into(),
+        };
+        panels[1].groups[1].items = vec![row("other:build"), row(&r.key)];
+        assert_eq!(r.lookup(&panels).unwrap().key, r.key);
+        panels[1].groups[1].items.reverse();
+        assert_eq!(r.lookup(&panels).unwrap().key, "engineering:build");
+        panels[1].groups[1].items.retain(|i| i.key != r.key);
+        assert!(r.lookup(&panels).is_none());
+    }
+    #[test]
+    fn overview_excludes_unavailable_capacity() {
+        let machines = reports::collect(Tool::Fleet, &Demo, None).unwrap();
+        let data = &machines[0].items;
+        assert_eq!(data.iter().filter_map(free).sum::<u64>(), 6);
+        assert_eq!(free(&data[3]), None);
+        assert_eq!(free(&data[1]), Some(0));
+    }
+    #[test]
+    fn triage_deduplicates_quota_alerts() {
+        let p = panels();
+        let list = rows(&p, Page::Attention, "", Sort::Default);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].1.status, "critical");
+        assert!(list.iter().any(|(_, i)| i.status == "Offline"));
+        assert!(rows(&p[1..2], Page::Attention, "", Sort::Default).is_empty());
+    }
+    #[test]
+    fn search_and_quota_sort() {
+        let p = panels();
+        let list = rows(&p, Page::Search, "SKILLS engineering review", Sort::Default);
+        assert!(list.iter().any(|(r, _)| r.key == "engineering:review"));
+        assert!(rows(&p, Page::Search, "not-found", Sort::Name).is_empty());
+        assert_eq!(
+            rows(&p, Page::Section(Tool::Cpa, 0), "", Sort::Priority)[0]
+                .1
+                .title,
+            "codex-2"
+        );
+    }
+}

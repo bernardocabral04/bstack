@@ -101,11 +101,19 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Quit Deck", Quit),
             ])]);
-            let bounds = Bounds::centered(None, size(px(1010.), px(670.)), cx);
+            let minimum = size(px(880.), px(560.));
+            let initial = size(px(1140.), px(780.));
+            #[cfg(feature = "visual-check")]
+            let initial = if capture.is_some() && env::var_os("DECK_CAPTURE_MINIMUM").is_some() {
+                minimum
+            } else {
+                initial
+            };
+            let bounds = Bounds::centered(None, initial, cx);
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(820.), px(500.))),
+                    window_min_size: Some(minimum),
                     titlebar: Some(TitlebarOptions {
                         title: Some("BStack Deck".into()),
                         ..Default::default()
@@ -122,6 +130,32 @@ fn main() {
                 }
                 // An occluded macOS window can skip frames indefinitely. Draw each
                 // test state explicitly before checking layout or capturing pixels.
+                for name in [
+                    "overview",
+                    "available",
+                    "attention",
+                    "search",
+                    "detail",
+                    "return",
+                ] {
+                    handle
+                        .update(cx, |deck, window, cx| deck.demo_page(name, window, cx))
+                        .expect("Workspace navigation");
+                    cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+                        .expect("Draw workspace");
+                    #[cfg(feature = "visual-check")]
+                    if let Some(ref folder) = capture {
+                        handle
+                            .update(cx, |_, window, _| {
+                                window
+                                    .render_to_image()
+                                    .expect("Render workspace")
+                                    .save(folder.join(format!("deck-{name}.png")))
+                                    .expect("Save workspace");
+                            })
+                            .expect("Capture workspace");
+                    }
+                }
                 for index in 0..Tool::ALL.len() {
                     handle
                         .update(cx, |deck, _, cx| deck.select_tool(index, cx))

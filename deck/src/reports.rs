@@ -204,6 +204,13 @@ fn machine(name: &str, spec: &Value, report: Option<&Value>) -> Item {
     }
     if let Some(jobs) = v["heavy_jobs"].as_u64() {
         if let Some(slots) = spec["limits"]["jobs"].as_u64().filter(|s| *s > 0) {
+            if complete {
+                row.slots = Some((jobs, slots));
+                if jobs >= slots && row.status == "Ready" {
+                    row.status = "Busy".into();
+                    row.tone = Alert;
+                }
+            }
             row.gauge(
                 "Active slots",
                 format!("{jobs} / {slots}"),
