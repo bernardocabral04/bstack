@@ -55,11 +55,7 @@ impl Deck {
                 key: key.clone(),
             };
             let machine = self.item(&target);
-            let symbol = if machine.is_some_and(|m| m.subtitle.contains("Linux")) {
-                "server"
-            } else {
-                "Machines"
-            };
+            let symbol = machine.map_or("Machines", Item::machine_icon);
             let mut section = col().flex_none();
             let header = row()
                 .gap(px(8.))

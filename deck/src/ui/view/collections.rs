@@ -86,12 +86,6 @@ impl Deck {
         let (sub, status) = condensed(r, item);
         let color = if selected { 0xe0edff } else { SUB };
         let alarm = matches!(item.tone, Tone::Bad | Tone::Alert);
-        let label = if r.page() == Page::Section(Tool::Fleet, 0) && item.subtitle.contains("Linux")
-        {
-            "server"
-        } else {
-            r.page().name()
-        };
         row()
             .id(("item", index))
             .role(Role::Button)
@@ -109,10 +103,10 @@ impl Deck {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(0x0866d4)))
             .when(!selected, |d| d.hover(|h| h.bg(rgb(0x303033))))
-            .child(account_icon(
+            .child(record_icon(
                 item,
                 18.,
-                label,
+                r.page().name(),
                 if selected {
                     FG
                 } else if alarm {

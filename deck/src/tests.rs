@@ -27,6 +27,18 @@ fn sample_covers_every_section() {
 }
 
 #[test]
+fn fleet_machine_icons_use_the_report_and_recognize_offline_macbooks() {
+    let groups = collect(Tool::Fleet, &Demo, None).unwrap();
+    let machines = &groups[0].items;
+    assert_eq!(machines[0].machine_icon(), "laptop");
+    assert_eq!(machines[1].machine_icon(), "server");
+    let offline = |name| crate::model::Item::new(name, "macOS · arm64", "Offline", Tone::Neutral);
+    assert_eq!(offline("macbook").machine_icon(), "laptop");
+    assert_eq!(offline("MacBook-Pro").machine_icon(), "laptop");
+    assert_eq!(offline("mac-mini").machine_icon(), "Machines");
+}
+
+#[test]
 fn fleet_load_and_job_order() {
     let groups = collect(Tool::Fleet, &Demo, None).unwrap();
     let machines = &groups[0].items;

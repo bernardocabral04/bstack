@@ -127,6 +127,24 @@ impl Item {
             None => &self.title,
         }
     }
+    pub fn machine_icon(&self) -> &'static str {
+        if let Some(sample) = &self.resources {
+            return sample.icon;
+        }
+        // Keep a MacBook recognizable when the collector is unavailable.
+        if self
+            .key
+            .split(['-', '_', ' '])
+            .any(|word| word.eq_ignore_ascii_case("macbook"))
+        {
+            "laptop"
+        } else if self.subtitle.contains("Linux") {
+            "server"
+        } else {
+            "Machines"
+        }
+    }
+
     pub fn provider_name(&self) -> &str {
         self.account.as_ref().map_or("", |a| a.provider.label())
     }

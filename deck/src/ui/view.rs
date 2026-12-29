@@ -63,10 +63,15 @@ fn tint(i: &Item) -> u32 {
         Tone::Neutral => SUB,
     }
 }
-fn account_icon(item: &Item, size: f32, fallback: &str, color: u32) -> impl IntoElement {
+fn record_icon(item: &Item, size: f32, fallback: &str, color: u32) -> impl IntoElement {
     use crate::model::Provider;
     let Some(account) = &item.account else {
-        return icon(fallback, size, color).into_any_element();
+        let symbol = if fallback == "Machines" {
+            item.machine_icon()
+        } else {
+            fallback
+        };
+        return icon(symbol, size, color).into_any_element();
     };
     let (data, tint): (&'static [u8], u32) = match account.provider {
         Provider::ChatGpt => (include_bytes!("../../assets/providers/openai.svg"), FG),

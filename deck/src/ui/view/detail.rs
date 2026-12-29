@@ -78,7 +78,7 @@ impl Deck {
                     .rounded(px(6.))
                     .py(px(4.))
                     .hover(|d| d.bg(rgb(ACTIVE)))
-                    .child(account_icon(member, 21., "Accounts", SUB))
+                    .child(record_icon(member, 21., "Accounts", SUB))
                     .child(
                         txt(member.display_name(), 14., FG)
                             .min_w_0()
@@ -166,11 +166,7 @@ impl Deck {
                 key: key.clone(),
             };
             let machine = self.item(&target);
-            let symbol = if machine.is_some_and(|m| m.subtitle.contains("Linux")) {
-                "server"
-            } else {
-                "Machines"
-            };
+            let symbol = machine.map_or("Machines", Item::machine_icon);
             let mut line = row()
                 .gap(px(10.))
                 .py(px(12.))
@@ -255,7 +251,7 @@ impl Deck {
         let mut heading = col().gap(px(7.)).child(
             row()
                 .gap(px(12.))
-                .child(account_icon(
+                .child(record_icon(
                     item,
                     26.,
                     r.page().name(),

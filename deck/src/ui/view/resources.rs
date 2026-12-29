@@ -92,7 +92,7 @@ impl Deck {
             .cursor_pointer()
             .rounded(px(6.))
             .hover(|d| d.bg(rgb(RAIL)))
-            .child(icon(s.icon, 24., TEXT))
+            .child(icon(item.machine_icon(), 24., TEXT))
             .child(title(name, 19.))
             .child(spacer())
             .child(icon(if expanded { "down" } else { "next" }, 17., SUB))
