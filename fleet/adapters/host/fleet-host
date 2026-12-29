@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Executável do adaptador Fleet para máquinas locais e SSH. Ver README.md."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_host  # noqa: E402
+
+sys.exit(fleet_host.main())

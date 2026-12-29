@@ -1,0 +1,18 @@
+#!/usr/bin/env -S python3 -IB
+"""Strict Codex CLI route. No browser dependency or package resolution."""
+import os
+from pathlib import Path
+import sys
+
+os.environ["FLEET_CLI_ONLY"] = "1"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fleet_openai import enroll  # noqa: E402
+from fleet_openai.adapter import main  # noqa: E402
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        code, text = enroll.main(sys.argv[1:])
+        print(text)
+        sys.exit(code)
+    sys.stdout.write(main(sys.stdin.buffer.read(65 * 1024)) + "\n")

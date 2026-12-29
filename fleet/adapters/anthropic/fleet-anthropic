@@ -1,0 +1,16 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["mcp==1.30.0"]
+# ///
+"""Fleet adapter for Anthropic cloud sessions. See README.md in this folder."""
+
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fleet_anthropic.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

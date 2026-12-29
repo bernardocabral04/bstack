@@ -1,0 +1,259 @@
+#!/usr/bin/env -S python3 -I -B
+"""fleet-cpa-backend: backend do fleet-issuer para a gestão de um pool CLIProxyAPI real.
+
+uso: fleet-cpa-backend CONFIG add POOL GRANT EXPIRA   (chave no stdin)
+     fleet-cpa-backend CONFIG remove POOL GRANT       (chave no stdin)
+     fleet-cpa-backend CONFIG check                   (só leitura, para o operador)
+
+Usa só `/v8/management/config/access/api-keys` e `/v1/models`, que não gasta quota. A gestão do CPA
+substitui a lista inteira. Cada escrita leva por isso `If-Match` com a versão lida: se alguém mudou a
+configuração entretanto, o CPA recusa-a e a leitura repete-se. Saída 0 só depois de o próprio pool
+aceitar ou recusar a chave. O CPA não expira chaves: a validade é imposta pelo emissor. Contrato e
+limites em README.md.
+"""
+
+import contextlib
+import datetime as dt
+import fcntl
+import http.client
+import ipaddress
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+DEADLINE = 16          # menos do que o prazo que o emissor dá ao backend
+STEP = 5
+MAX_BODY = 1 << 20
+MAX_TTL = 24 * 3600
+LIST = "/v8/management/config/access/api-keys"
+KEY = re.compile(r"fg1-[A-Za-z0-9_-]{43}")
+REF = re.compile(r"[a-z][a-z0-9-]{0,62}")
+GRANT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}")
+UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+PRIVATE = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "100.64.0.0/10", "::1/128",
+    "fd7a:115c:a1e0::/48")]
+
+
+class Stop(Exception):
+    def __init__(self, reason, code=3):
+        super().__init__(reason)
+        self.reason, self.code = reason, code
+
+
+def check(cond, reason, code=3):
+    if not cond:
+        raise Stop(reason, code)
+
+
+def private_file(path, limit):
+    check(isinstance(path, str) and os.path.isabs(path), "config_invalid", 2)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Stop("not_configured", 2) from None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        check(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+              and st.st_nlink == 1, "insecure", 2)
+        data = fh.read(limit + 1)
+    check(len(data) <= limit, "config_invalid", 2)
+    return data, [st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+class Pool:
+    def __init__(self, path):
+        self.path = path
+        self.until = time.monotonic() + DEADLINE
+        try:
+            cfg = json.loads(private_file(path, 16 << 10)[0])
+            check(isinstance(cfg, dict) and {"version", "pool", "url", "managementKey"} <= set(cfg)
+                  <= {"version", "pool", "url", "managementKey", "serverId"} and cfg["version"] == 1
+                  and isinstance(cfg["pool"], str) and REF.fullmatch(cfg["pool"])
+                  and isinstance(cfg["url"], str), "config_invalid", 2)
+            u = urlsplit(cfg["url"])
+            port = u.port
+        except ValueError:
+            raise Stop("config_invalid", 2) from None
+        check(u.scheme in ("http", "https") and u.hostname and port and u.path in ("", "/")
+              and not (u.username or u.password or u.query or u.fragment), "config_invalid", 2)
+        host = u.hostname.lower()
+        try:
+            ip = ipaddress.ip_address(host)
+            ok = any(ip in net for net in PRIVATE if net.version == ip.version)
+        except ValueError:
+            ok = host == "localhost" or host.endswith(".ts.net")
+        check(ok, "pool_public", 2)
+        self.server = cfg.get("serverId")
+        check(self.server is None or isinstance(self.server, str) and UUID.fullmatch(self.server), "config_invalid", 2)
+        self.name, self.host, self.port, self.tls = cfg["pool"], host, port, u.scheme == "https"
+        raw, self.stamp = private_file(cfg["managementKey"], 1024)
+        self.admin = raw.decode("ascii", "replace").strip()
+        check(self.admin and self.admin.isprintable(), "config_invalid", 2)
+        self.seen = {}
+
+    # -- transporte. Sem proxies do ambiente nem redirecionamentos.
+
+    def http(self, method, path, headers, body=None):
+        left = self.until - time.monotonic()
+        check(left > 0, "deadline", 4)
+        kind = http.client.HTTPSConnection if self.tls else http.client.HTTPConnection
+        conn = kind(self.host, self.port, timeout=min(STEP, left))
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            conn.request(method, path, body=data, headers=dict(headers, **({"Content-Type": "application/json"} if data else {})))
+            with conn.getresponse() as r:
+                out = r.read(MAX_BODY + 1)
+                check(len(out) <= MAX_BODY, "pool_invalid")
+                return r.status, r.headers, out
+        except (OSError, http.client.HTTPException):
+            raise Stop("pool_unreachable", 4) from None
+        finally:
+            conn.close()
+
+    # -- gestão
+
+    def manage(self, method, body=None, version=None):
+        """Uma chamada à gestão. O CPA bloqueia o endereço após cinco recusas, incluindo os outros
+        clientes de gestão desse anfitrião. Por isso uma credencial recusada não volta a ser enviada
+        até o ficheiro mudar."""
+        denied = Path(self.path + ".denied")
+        with contextlib.suppress(OSError, ValueError):
+            check(json.loads(denied.read_text()) != self.stamp, "management_denied", 5)
+        headers = dict({"X-Management-Key": self.admin}, **({"If-Match": version} if version else {}))
+        status, headers, out = self.http(method, LIST, headers, body)
+        if status == 401:
+            denied.write_text(json.dumps(self.stamp))
+            raise Stop("management_denied", 5)
+        check(status != 403, "management_forbidden", 5)
+        try:
+            out = json.loads(out)
+        except ValueError:
+            raise Stop("management_disabled" if status == 404 else "pool_invalid", 5) from None
+        self.seen = {"serverId": headers.get("X-CPA-SERVER-ID", ""), "version": headers.get("X-CPA-VERSION", "")}
+        # Três pools partilham o anfitrião. A identidade confirma-se numa leitura, antes de qualquer escrita.
+        check(self.server is None or self.seen["serverId"] == self.server, "pool_identity_mismatch")
+        return status, headers.get("ETag", ""), out
+
+    def keys(self):
+        """A lista tal como está no ficheiro do pool e a versão que a identifica."""
+        status, version, out = self.manage("GET")
+        if status == 404 and isinstance(out, dict) and out.get("error") == "not_found":
+            return [], ""
+        check(status == 200, "management_failed")
+        check(version, "management_unsupported", 5)
+        # Uma entrada sem aspas que o YAML leia como número podia mudar ao ser reescrita.
+        check(out is None or isinstance(out, list) and all(isinstance(k, str) for k in out), "list_unsupported")
+        return out or [], version
+
+    def edit(self, change):
+        """Lê, altera e escreve sobre a mesma versão. Repete se outro cliente de gestão escreveu entretanto."""
+        while True:
+            keys, version = self.keys()
+            new = change(keys)
+            if new == keys:
+                return
+            check(new and version, "pool_open")   # uma lista vazia deixaria o pool aceitar qualquer pedido
+            status, _, _ = self.manage("PUT", new, version)
+            if status == 200:
+                return
+            check(status == 412, "management_failed")
+
+    # -- plano de dados
+
+    def probe(self, key=None):
+        return self.http("GET", "/v1/models", {"Authorization": "Bearer " + key} if key else {})[0]
+
+    def settle(self, key, want):
+        """O CPA responde antes de aplicar a alteração. Só a resposta do plano de dados conta."""
+        while True:
+            got = self.probe(key)
+            if got == want:
+                return True
+            if time.monotonic() + 0.1 >= self.until:
+                return False
+            time.sleep(0.05)
+
+    # -- operações
+
+    def add(self, key):
+        # Sem nenhuma chave, o CPA aceita pedidos anónimos. Acrescentar uma fecharia o pool a outros.
+        check(any(k.strip() for k in self.keys()[0]) and self.probe() == 401, "pool_open")
+        # Se o emissor morreu, a retirada desta autorização já foi ou vai ser pedida. Nada entra depois dela.
+        parent = os.environ.get("FLEET_ISSUER_PID")
+        check(parent is None or parent == str(os.getppid()), "issuer_gone")
+        self.edit(lambda keys: keys if key in keys else keys + [key])
+        check(self.settle(key, 200), "key_not_accepted")
+
+    def remove(self, key):
+        # Retirar a última chave abriria o pool. Fica uma chave aleatória que ninguém conhece.
+        guard = ["fgx-" + secrets.token_urlsafe(32)]
+
+        def without(keys):
+            rest = [k for k in keys if k.strip() != key]
+            return keys if len(rest) == len(keys) else rest if any(k.strip() for k in rest) else guard
+        self.edit(without)
+        # Um pool aberto pelo operador aceita qualquer chave, incluindo esta. Fica por confirmar.
+        check(self.probe() == 401 or self.keys()[0], "pool_open")
+        check(self.settle(key, 401), "key_still_accepted")
+
+    def report(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path + ".denied")
+        keys = self.keys()[0]
+        return dict(self.seen, pool=self.name, pinned=self.server is not None, clientKeys=len(keys),
+                    fleetKeys=sum(1 for k in keys if KEY.fullmatch(k)), anonymous=self.probe())
+
+
+def fresh(value):
+    try:
+        t = dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return False
+    left = (t - dt.datetime.now(dt.timezone.utc)).total_seconds()
+    return 0 < left <= MAX_TTL + 60
+
+
+def main(argv):
+    os.umask(0o077)
+    try:
+        op = argv[1] if len(argv) > 1 else ""
+        check((op, len(argv)) in (("add", 5), ("remove", 4), ("check", 2)), "usage", 2)
+        pool = Pool(argv[0])
+        if op == "check":
+            out = pool.report()
+            print(json.dumps(out, sort_keys=True))
+            return 0 if out["anonymous"] == 401 and out["pinned"] else 3
+        check(pool.server is not None, "pool_not_pinned", 2)
+        check(argv[2] == pool.name, "pool_mismatch", 2)
+        check(GRANT.fullmatch(argv[3]), "usage", 2)
+        key = sys.stdin.read(600).strip()
+        check(KEY.fullmatch(key), "key_invalid", 2)
+        # Uma escrita de cada vez: a retirada espera por um `add` que tenha sobrevivido ao emissor.
+        fd = os.open(argv[0] + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                check(time.monotonic() < pool.until, "busy", 4)
+                time.sleep(0.05)
+        if op == "add":
+            check(fresh(argv[4]), "expiry_invalid", 2)
+            pool.add(key)
+        else:
+            pool.remove(key)
+        return 0
+    except Stop as s:
+        sys.stderr.write("fleet-cpa-backend: %s\n" % s.reason)
+        return s.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

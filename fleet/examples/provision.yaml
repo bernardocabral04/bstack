@@ -1,0 +1,53 @@
+# Perfis de exemplo para o provisionamento RC27. Só a política privada autoriza efeitos reais.
+version: 1
+defaultProfile: wired
+profiles:
+  # Servidor permanente com Agent Home, transporte, CPA e Desktop. Só Anthropic.
+  wired:
+    tools:
+      git: required
+    agents:
+      claude: required
+    agentHome:
+      sync: true
+      revision: approved
+    network:
+      transport: tailscale
+    t3:
+      server: required
+      desktop: required
+    integrations:
+      cpa: work
+
+  # Laboratório isolado em loopback. Não atesta o transporte privado de wired.
+  isolated:
+    tools:
+      git: required
+    agents:
+      claude: required
+    agentHome:
+      sync: true
+      revision: approved
+    t3:
+      server: required
+      desktop: required
+    integrations:
+      cpa: work
+
+  # Precisa de integrações sem servidor obrigatório. A OpenAI recusa-o antes de criar.
+  task-cpa:
+    tools:
+      git: required
+    agents:
+      claude: required
+    t3:
+      server: optional
+    integrations:
+      cpa: work
+
+  # Tarefa Codex verificada só durante o turno.
+  task:
+    tools:
+      git: required
+    t3:
+      server: optional

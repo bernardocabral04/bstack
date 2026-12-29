@@ -1,0 +1,13 @@
+#!/usr/bin/env -S python3 -IB
+"""Strict official-client route. No browser dependency or package resolution."""
+import os
+from pathlib import Path
+import sys
+
+os.environ["FLEET_CLI_ONLY"] = "1"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fleet_anthropic.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

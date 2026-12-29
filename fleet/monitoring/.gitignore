@@ -1,0 +1,4 @@
+# Configurações privadas do serviço de métricas e dos emissores
+collector.json
+sender-*.json
+__pycache__/

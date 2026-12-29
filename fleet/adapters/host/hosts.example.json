@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "hosts": {
+    "workstation": {
+      "provider": "local",
+      "target": "local",
+      "hostname": "workstation",
+      "service": {"manager": "launchd", "label": "com.example.t3-server"}
+    },
+    "worker-03": {
+      "provider": "ssh",
+      "target": "operator@worker-03.example.net",
+      "sshPort": 22,
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyNotARealHostKey000000000000000",
+      "identityFile": "~/.ssh/fleet_ed25519",
+      "hostname": "worker-03",
+      "externalId": "h1-00000000000000000000000000000000",
+      "environmentId": "00000000-0000-4000-8000-000000000000",
+      "service": {"manager": "systemd", "unit": "t3-server.service"}
+    }
+  }
+}

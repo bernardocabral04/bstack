@@ -1,0 +1,2244 @@
+#!/usr/bin/env -S python3 -I -B
+"""fleet-integrations: prova as integrações de um ambiente Fleet.
+
+Verifica, e configura quando a política privada o permite, o Agent Home, o
+transporte privado, o CPA e o Desktop exigidos pelo perfil resolvido. Ficheiro
+único: o digest fixado pelo Go cobre todo o código, incluindo a sonda remota.
+Contrato, configuração e limites em README.md.
+"""
+
+import base64
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+VERSION = 1
+MAX_INPUT = 64 << 10
+MAX_CONFIG = 256 << 10
+MAX_REMOTE = 2 << 20
+MAX_REPLY = 16 << 10
+PROBE_TIMEOUT = 120
+APPLY_TIMEOUT = 1900
+TOOL_TIMEOUT = 30
+LOCK_WAIT = 30
+GRANT_MAX_TTL = 24 * 3600   # uma autorização CPA de trabalho dura no máximo um dia
+GRANT_MIN_LEFT = 600        # abaixo de dez minutos conta como expirada
+RENEW_BEFORE = 7200         # renova quando faltam duas horas, por omissão
+RENEW_BEFORE_RANGE = (1800, 43200)
+GRANT_STATES = ("local", "issuer")
+MCP_PROTOCOL = "2025-06-18"
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+SSH = "/usr/bin/ssh"
+
+ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+REF = re.compile(r"[a-z][a-z0-9-]{0,62}")
+TOOL = re.compile(r"[a-z][a-z0-9.+-]{0,62}")
+REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+DIGEST = re.compile(r"(sha256:)?[0-9a-f]{64}|")  # o Go envia "sha256:<hex>"
+REASON = re.compile(r"[a-z][a-z0-9_]{0,62}")
+SAFE_ARG = re.compile(r"[A-Za-z0-9._:/@%+=-]{1,256}")
+KEY_PATH = re.compile(r"~?/[A-Za-z0-9._/@+-]{1,255}")
+RAW_ID = re.compile(r"[0-9a-f-]{16,64}")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+FINGERPRINT = re.compile(r"m1-[0-9a-f]{32}")
+HOSTKEY = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa) [A-Za-z0-9+/=]{40,1024}")
+SSH_TARGET = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,31}@[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}")
+GRANT_KEY = re.compile(r"[A-Za-z0-9._~+/=-]{24,512}")
+RENEWAL_ID = re.compile(r"rn-[0-9a-f]{32}")
+DNS = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+SECRET_WORDS = ("secret", "token", "password", "passwd", "passphrase", "credential",
+                "apikey", "privatekey", "accesskey", "authkey", "cookie", "bearer")
+SECRET_VALUE = re.compile(r"(tskey-|sk-|ghp_|gho_|github_pat_|xox[abp]-|bearer\s|eyj[a-z0-9_-]{10,})", re.I)
+
+PROVIDERS = ("local", "ssh", "anthropic", "openai")
+LEVELS = ("required", "optional")
+CPA_CLIENTS = ("claude", "codex", "opencode")
+TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128")] + [TAILNET_V4, TAILNET_V6]
+
+# Ordem fixa: o Agent Home pode alterar os perfis CPA. O Desktop só depende do T3.
+ORDER = ("agentHome", "transport", "cpa", "desktop")
+EXIT = {"ok": 0, "blocked": 3, "failed": 4, "uncertain": 5}
+SEVERITY = {"ok": 0, "blocked": 1, "failed": 2, "uncertain": 3}
+
+REQUEST_KEYS = {"version", "action", "requestId", "name", "generation", "provider", "externalId",
+                "environmentId", "port", "target", "profile", "bootId"}
+REQUIRED_KEYS = REQUEST_KEYS - {"target"}
+# A verificação prévia corre antes de existir a máquina: sem arranque nem identidades.
+PREFLIGHT_KEYS = REQUEST_KEYS - {"target", "bootId"}
+ACTIONS = ("integrations", "preflight", "audit", "cpa-renew")
+PROVISION_PROVIDERS = ("local", "ssh", "anthropic")
+# A auditoria só serve máquinas próprias antes da adoção. Na cloud a admissão já prova a identidade.
+AUDIT_PROVIDERS = ("local", "ssh")
+AUDIT_CHECKS = ("identity", "marker") + ORDER
+DIST_SCHEMES = ("https", "http", "file")
+CPA_AUTH = ("harness", "grant")
+PROFILE_KEYS = {"name", "digest", "os", "tools", "agents", "agentHomeSync", "revision", "transport",
+                "server", "desktop", "peers", "scope", "cpa", "autoRecover", "replace"}
+
+
+class Stop(Exception):
+    def __init__(self, status, reason, evidence=None):
+        super().__init__(reason)
+        self.status, self.reason, self.evidence = status, reason, evidence or {}
+
+
+class Unreachable(Exception):
+    pass
+
+
+class McpError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def check(cond, status, reason):
+    if not cond:
+        raise Stop(status, reason)
+
+
+def match(rx, value):
+    return isinstance(value, str) and rx.fullmatch(value) is not None
+
+
+def integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def digest(prefix, *parts):
+    return prefix + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:32]
+
+
+def short_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def secretish(value):
+    low = value.lower().replace("-", "").replace("_", "")
+    return any(w in low for w in SECRET_WORDS) or SECRET_VALUE.search(value) is not None
+
+
+def unique_json(raw):
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate")
+            out[k] = v
+        return out
+    return json.loads(raw, object_pairs_hook=pairs)
+
+
+# ------------------------------------------------------------------- pedido
+
+
+def parse_request(raw):
+    check(len(raw) <= MAX_INPUT, "failed", "invalid_request")
+    try:
+        req = unique_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Stop("failed", "invalid_request") from None
+    check(isinstance(req, dict) and req.get("action") in ACTIONS, "failed", "invalid_request")
+    preflight = req["action"] == "preflight"
+    check(set(req) <= REQUEST_KEYS and (PREFLIGHT_KEYS if preflight else REQUIRED_KEYS) <= set(req),
+          "failed", "invalid_request")
+    check(integer(req["version"]) and req["version"] == VERSION, "failed", "invalid_request")
+    check(match(ID, req["requestId"]) and match(NAME, req["name"]), "failed", "invalid_request")
+    check(integer(req["generation"]) and req["generation"] >= 1, "failed", "invalid_request")
+    check(req["provider"] in PROVIDERS, "failed", "invalid_request")
+    if preflight:
+        # Nada existe ainda. Um ID presente indicaria que a criação já aconteceu.
+        for key in ("externalId", "environmentId", "bootId"):
+            check(req.get(key, "") == "", "failed", "invalid_request")
+        req["bootId"] = ""
+    else:
+        for key in ("externalId", "environmentId", "bootId"):
+            check(match(ID, req[key]), "failed", "invalid_request")
+    check(integer(req["port"]) and 0 <= req["port"] <= 65535, "failed", "invalid_request")
+    target = req.get("target", "")
+    check(isinstance(target, str) and len(target) <= 300, "failed", "invalid_request")
+    req["target"] = target
+    req["profile"] = parse_profile(req["profile"])
+    return req
+
+
+def parse_profile(p):
+    check(isinstance(p, dict) and set(p) == PROFILE_KEYS, "failed", "invalid_profile")
+    for key in ("name", "digest", "os", "revision", "transport", "server", "desktop", "peers", "scope", "cpa"):
+        check(isinstance(p[key], str), "failed", "invalid_profile")
+    for key in ("agentHomeSync", "autoRecover", "replace"):
+        check(isinstance(p[key], bool), "failed", "invalid_profile")
+    for key in ("tools", "agents"):
+        value = {} if p[key] is None else p[key]
+        check(isinstance(value, dict) and len(value) <= 128, "failed", "invalid_profile")
+        for name, level in value.items():
+            check(match(TOOL, name) and level in LEVELS, "failed", "invalid_profile")
+        p[key] = value
+    check(p["name"] == "" or match(REF, p["name"]), "failed", "invalid_profile")
+    check(match(DIGEST, p["digest"]), "failed", "invalid_profile")
+    check(p["os"] in ("", "linux", "darwin"), "failed", "invalid_profile")
+    check(p["revision"] == "" or match(REVISION, p["revision"]), "failed", "invalid_profile")
+    check(not p["agentHomeSync"] or p["revision"], "failed", "invalid_profile")
+    check(p["transport"] in ("", "tailscale"), "failed", "invalid_profile")
+    check(p["server"] in ("",) + LEVELS and p["desktop"] in ("",) + LEVELS, "failed", "invalid_profile")
+    check(p["peers"] == "" or match(REF, p["peers"]), "failed", "invalid_profile")
+    check(p["scope"] in ("", "full-access", "auto"), "failed", "invalid_profile")
+    check(p["cpa"] == "" or match(REF, p["cpa"]) and not secretish(p["cpa"]), "failed", "invalid_profile")
+    return p
+
+
+def requirements(profile):
+    wanted = {
+        "agentHome": profile["agentHomeSync"],
+        "transport": profile["transport"] != "",
+        "cpa": profile["cpa"] != "",
+        "desktop": profile["desktop"] == "required",
+    }
+    return [r for r in ORDER if wanted[r]]
+
+
+# -------------------------------------------------------- política privada
+
+
+def inside_worktree(path):
+    return any((parent / ".git").exists() for parent in (path, *path.parents))
+
+
+def private_dir(path, create=False):
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.makedirs(path, mode=0o700)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Stop("blocked", "not_configured") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise Stop("blocked", "config_insecure")
+    parent = os.lstat(path.parent)
+    if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
+        raise Stop("blocked", "config_insecure")
+    if inside_worktree(path.resolve()):
+        raise Stop("blocked", "config_insecure")
+    return path
+
+
+def read_private(path, limit):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise Stop("blocked", "not_configured") from None
+    except OSError:
+        raise Stop("blocked", "config_insecure") from None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise Stop("blocked", "config_insecure")
+        data = fh.read(limit + 1)
+    check(len(data) <= limit, "blocked", "config_invalid")
+    return data
+
+
+def strict_keys(obj, required, optional=()):
+    if not isinstance(obj, dict) or not set(required) <= set(obj) or not set(obj) <= set(required) | set(optional):
+        raise Stop("blocked", "config_invalid")
+    return obj
+
+
+def private_url_host(host):
+    if host is None:
+        return False
+    host = host.lower()
+    if host == "localhost" or host.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in PRIVATE_NETS if net.version == ip.version)
+
+
+def norm_url(url):
+    return url.rstrip("/") if isinstance(url, str) else url
+
+
+def pinned_spec(spec, args=False):
+    """Uma ferramenta externa só corre com caminho absoluto e SHA-256 aprovados."""
+    keys = ("argv", "sha256") if args else ("path", "sha256")
+    strict_keys(spec, keys)
+    check(match(SHA256, spec["sha256"]), "blocked", "config_invalid")
+    argv = spec["argv"] if args else [spec["path"]]
+    check(isinstance(argv, list) and 1 <= len(argv) <= 16, "blocked", "config_invalid")
+    for item in argv:
+        check(isinstance(item, str) and 0 < len(item) <= 512 and "\0" not in item, "blocked", "config_invalid")
+        check(not SECRET_VALUE.search(item), "blocked", "config_secret")
+    check(os.path.isabs(argv[0]), "blocked", "config_invalid")
+    return {"argv": list(argv), "sha256": spec["sha256"]}
+
+
+def load_config(home):
+    home = private_dir(home)
+    try:
+        cfg = unique_json(read_private(home / "config.json", MAX_CONFIG).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Stop("blocked", "config_invalid") from None
+    strict_keys(cfg, ("version", "machines"), ("apply", "controller", "desktop", "pools", "provision", "distribution"))
+    check(cfg["version"] == 1 and integer(cfg["version"]), "blocked", "config_invalid")
+    out = {"apply": {"agentHome": False, "cpa": False, "agentHomeInstall": False, "cpaGrant": False, "cpaRenew": False},
+           "tailscale": None, "desktop": None, "pools": {}, "grants": {}, "renewBefore": {}, "grantState": {}, "machines": {},
+           "provision": {}, "distribution": None}
+    if "apply" in cfg:
+        strict_keys(cfg["apply"], (), tuple(out["apply"]))
+        for k, v in cfg["apply"].items():
+            check(isinstance(v, bool), "blocked", "config_invalid")
+            out["apply"][k] = v
+    if "controller" in cfg:
+        strict_keys(cfg["controller"], (), ("tailscale",))
+        if "tailscale" in cfg["controller"]:
+            out["tailscale"] = pinned_spec(cfg["controller"]["tailscale"])
+    if "desktop" in cfg:
+        d = strict_keys(cfg["desktop"], ("environmentId", "mcpUrl", "tokenCommand"))
+        check(match(ID, d["environmentId"]), "blocked", "config_invalid")
+        u = urlsplit(d["mcpUrl"]) if isinstance(d["mcpUrl"], str) else None
+        check(u is not None and u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost")
+              and not u.username and not u.password and not u.query, "blocked", "config_invalid")
+        out["desktop"] = {"environmentId": d["environmentId"], "mcpUrl": d["mcpUrl"],
+                          "token": pinned_spec(d["tokenCommand"], args=True)}
+    check(isinstance(cfg.get("pools", {}), dict), "blocked", "config_invalid")
+    for pool, p in cfg.get("pools", {}).items():
+        check(match(REF, pool), "blocked", "config_invalid")
+        strict_keys(p, ("url",), ("grant", "renewBeforeSeconds", "grantState"))
+        if "grant" in p:
+            out["grants"][pool] = pinned_spec(p["grant"], args=True)
+        # `issuer`: o emissor partilhado guarda o estado das autorizações e qualquer coordenador retoma.
+        mode = p.get("grantState", "local")
+        check(mode in GRANT_STATES and ("grant" in p or "grantState" not in p), "blocked", "config_invalid")
+        out["grantState"][pool] = mode
+        before = p.get("renewBeforeSeconds", RENEW_BEFORE)
+        check(integer(before) and RENEW_BEFORE_RANGE[0] <= before <= RENEW_BEFORE_RANGE[1]
+              and ("grant" in p or "renewBeforeSeconds" not in p), "blocked", "config_invalid")
+        out["renewBefore"][pool] = before
+        u = urlsplit(p["url"]) if isinstance(p["url"], str) else None
+        check(u is not None and u.scheme in ("http", "https") and not u.username and not u.password
+              and not u.query and not u.fragment and u.path in ("", "/") and u.port
+              and match(SAFE_ARG, p["url"]), "blocked", "config_invalid")
+        check(private_url_host(u.hostname), "blocked", "cpa_route_public")
+        out["pools"][pool] = norm_url(p["url"])
+    if "distribution" in cfg:
+        out["distribution"] = distribution_entry(cfg["distribution"])
+    check(isinstance(cfg["machines"], dict), "blocked", "config_invalid")
+    for name, m in cfg["machines"].items():
+        check(match(NAME, name), "blocked", "config_invalid")
+        out["machines"][name] = machine_entry(m)
+    check(isinstance(cfg.get("provision", {}), dict), "blocked", "config_invalid")
+    for name, t in cfg.get("provision", {}).items():
+        check(match(NAME, name), "blocked", "config_invalid")
+        out["provision"][name] = provision_entry(t)
+    return out
+
+
+def distribution_entry(d):
+    """Distribuição Git do Agent Home aprovada pelo operador: URL sem credenciais e revisão fixa.
+
+    O destino clona sem configuração global nem credenciais. A revisão é o endereço do conteúdo.
+    """
+    strict_keys(d, ("url", "revision"))
+    check(match(REVISION, d["revision"]), "blocked", "config_invalid")
+    url = d["url"]
+    check(match(SAFE_ARG, url) and not SECRET_VALUE.search(url), "blocked", "config_invalid")
+    u = urlsplit(url)
+    check(u.scheme in DIST_SCHEMES and not u.username and not u.password and not u.query and not u.fragment
+          and "%" not in url and ".." not in u.path, "blocked", "config_invalid")
+    if u.scheme == "file":
+        check(not u.netloc and u.path.startswith("/") and len(u.path) > 1, "blocked", "config_invalid")
+    else:
+        check(u.hostname and u.path not in ("", "/"), "blocked", "config_invalid")
+        check(u.scheme == "https" or private_url_host(u.hostname), "blocked", "distribution_route_public")
+    return {"url": url, "revision": d["revision"], "scheme": u.scheme}
+
+
+def cpa_auth(m):
+    check(m.get("cpaAuth", "harness") in CPA_AUTH, "blocked", "config_invalid")
+    return m.get("cpaAuth", "harness")
+
+
+def cpa_renew(m):
+    """A renovação automática é uma escolha explícita por máquina e só existe no modo `grant`."""
+    value = m.get("cpaRenew", False)
+    check(isinstance(value, bool) and (not value or cpa_auth(m) == "grant"), "blocked", "config_invalid")
+    return value
+
+
+def provision_entry(t):
+    """Modelo do operador para admitir novas gerações criadas pelo Fleet com este nome.
+
+    Não fixa IDs: a admissão exige que a sonda derive o ID externo de forma independente
+    (sessão Anthropic ou impressão da máquina própria) e fixa depois a impressão observada.
+    """
+    strict_keys(t, ("provider", "route"), ("transport", "desktopPairing", "cpaAuth", "cpaRenew"))
+    check(t["provider"] in PROVIDERS, "blocked", "config_invalid")
+    check(t.get("desktopPairing", "operator") == "operator", "blocked", "config_invalid")
+    transport = None
+    if "transport" in t:
+        tt = strict_keys(t["transport"], ("tailnet", "dnsName"), ("address",))
+        if "address" in tt:
+            transport = machine_entry({"provider": "local", "generation": 1, "externalId": "x", "environmentId": "x",
+                                       "route": {"kind": "local"}, "transport": tt})["transport"]
+        else:
+            check(match(DNS, tt["tailnet"]) and match(DNS, tt["dnsName"]), "blocked", "config_invalid")
+            check(tt["dnsName"].endswith("." + tt["tailnet"]), "blocked", "config_invalid")
+            transport = {"tailnet": tt["tailnet"], "dnsName": tt["dnsName"], "address": ""}
+    # Reutiliza a validação da rota de uma entrada fixa.
+    route = machine_entry({"provider": t["provider"], "generation": 1, "externalId": "x", "environmentId": "x",
+                           "route": t["route"]})["route"]
+    return {"provider": t["provider"], "route": route, "transport": transport,
+            "desktopPairing": t.get("desktopPairing", ""), "cpaAuth": cpa_auth(t), "cpaRenew": cpa_renew(t)}
+
+
+def machine_entry(m):
+    strict_keys(m, ("provider", "generation", "externalId", "environmentId", "route"), ("machine", "transport", "cpaAuth", "cpaRenew"))
+    check(m["provider"] in PROVIDERS and integer(m["generation"]) and m["generation"] >= 1, "blocked", "config_invalid")
+    check(match(ID, m["externalId"]) and match(ID, m["environmentId"]), "blocked", "config_invalid")
+    check("machine" not in m or match(FINGERPRINT, m["machine"]), "blocked", "config_invalid")
+    r = m["route"]
+    check(isinstance(r, dict), "blocked", "config_invalid")
+    kind = r.get("kind")
+    if kind == "local":
+        strict_keys(r, ("kind",))
+        check(m["provider"] == "local", "blocked", "config_invalid")
+        route = {"kind": "local"}
+    elif kind == "ssh":
+        strict_keys(r, ("kind", "target", "hostKey"), ("port", "identityFile"))
+        check(match(SSH_TARGET, r["target"]) and ".." not in r["target"], "blocked", "config_invalid")
+        check(match(HOSTKEY, r["hostKey"]), "blocked", "config_invalid")
+        port = r.get("port", 22)
+        check(integer(port) and 0 < port < 65536, "blocked", "config_invalid")
+        ident = r.get("identityFile", "")
+        check(ident == "" or match(KEY_PATH, ident) and ".." not in ident, "blocked", "config_invalid")
+        route = {"kind": "ssh", "target": r["target"], "hostKey": r["hostKey"], "port": port, "identityFile": ident}
+    elif kind == "exec":
+        strict_keys(r, ("kind", "argv", "sha256"))
+        route = dict(pinned_spec({"argv": r["argv"], "sha256": r["sha256"]}, args=True), kind="exec")
+    else:
+        raise Stop("blocked", "config_invalid")
+    transport = None
+    if "transport" in m:
+        t = strict_keys(m["transport"], ("tailnet", "dnsName", "address"))
+        check(match(DNS, t["tailnet"]) and match(DNS, t["dnsName"]), "blocked", "config_invalid")
+        check(t["dnsName"].endswith("." + t["tailnet"]), "blocked", "config_invalid")
+        try:
+            addr = ipaddress.ip_address(t["address"])
+        except (TypeError, ValueError):
+            raise Stop("blocked", "config_invalid") from None
+        check(addr in (TAILNET_V4 if addr.version == 4 else TAILNET_V6), "blocked", "transport_not_private")
+        transport = {"tailnet": t["tailnet"], "dnsName": t["dnsName"], "address": str(addr)}
+    return {"provider": m["provider"], "generation": m["generation"], "externalId": m["externalId"],
+            "environmentId": m["environmentId"], "machine": m.get("machine", ""), "route": route,
+            "transport": transport, "cpaAuth": cpa_auth(m), "cpaRenew": cpa_renew(m)}
+
+
+# ------------------------------------------------------------------ mundo
+
+
+def clean_env(home):
+    return {"HOME": home, "PATH": PATH, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+
+
+def verify_pinned(spec):
+    """Devolve o argv com o caminho real se o SHA-256 coincidir. Nunca segue um ficheiro alterado."""
+    path = os.path.realpath(spec["argv"][0])
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise Stop("blocked", "tool_unavailable") from None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_uid not in (0, os.getuid()):
+            raise Stop("blocked", "tool_insecure")
+        h = hashlib.sha256()
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    check(h.hexdigest() == spec["sha256"], "blocked", "tool_digest_mismatch")
+    return [path] + spec["argv"][1:]
+
+
+class Remote:
+    """Corre a sonda fixa no destino: `sh -s -- AÇÃO ARGS`, com o script no stdin."""
+
+    def __init__(self, route, world):
+        self.route, self.world = route, world
+
+    def argv(self, args, known_hosts=None):
+        kind = self.route["kind"]
+        if kind == "local":
+            return ["/bin/sh", "-s", "--"] + args
+        if kind == "exec":
+            return verify_pinned(self.route) + ["sh", "-s", "--"] + args
+        r = self.route
+        algo = r["hostKey"].split()[0]
+        algo = "rsa-sha2-512,rsa-sha2-256" if algo == "ssh-rsa" else algo
+        argv = [SSH, "-F", "/dev/null", "-T", "-p", str(r["port"]),
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", "UserKnownHostsFile=" + known_hosts, "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "HostKeyAlgorithms=" + algo, "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
+                "-o", "ControlPath=none", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+                "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=15", "-o", "ProxyCommand=none",
+                "-o", "ProxyJump=none", "-o", "PermitLocalCommand=no", "-o", "LogLevel=ERROR"]
+        if r["identityFile"]:
+            argv += ["-o", "IdentitiesOnly=yes", "-i", os.path.expanduser(r["identityFile"])]
+        return argv + [r["target"], "--", "sh -s -- " + " ".join(shlex.quote(a) for a in args)]
+
+    def run(self, args, timeout, secret=None):
+        """`secret` segue só no stdin, antes da sonda, como variável não exportada. Nunca em argv."""
+        stdin = SCRIPT.encode()
+        if secret is not None:
+            check(match(GRANT_KEY, secret), "failed", "unsafe_argument")
+            stdin = ("FLEET_SECRET='%s'\n" % secret).encode() + stdin
+        if "anthropicDir" in self.route:
+            directory = self.route["anthropicDir"]
+            check(match(re.compile(r"[a-z0-9][a-z0-9-]{0,62}-g[1-9][0-9]*"), directory),
+                  "failed", "unsafe_argument")
+            args = ["anthropic-base", directory] + args
+        for a in args:
+            check(match(SAFE_ARG, a), "failed", "unsafe_argument")
+        if self.route["kind"] != "ssh":
+            return self.world.run(self.argv(args), timeout, stdin)
+        with tempfile.TemporaryDirectory(prefix="fleet-int-") as folder:
+            known = Path(folder) / "known_hosts"
+            r = self.route
+            host = r["target"].split("@", 1)[1]
+            label = host if r["port"] == 22 else "[%s]:%d" % (host, r["port"])
+            known.write_text("%s %s\n" % (label, r["hostKey"]))
+            return self.world.run(self.argv(args, str(known)), timeout, stdin)
+
+
+class McpClient:
+    """Cliente MCP mínimo por HTTP, igual ao da malha, para o T3 do Desktop em loopback."""
+
+    def __init__(self, url, token, timeout=30):
+        self.parts = urlsplit(url)
+        self.path = self.parts.path or "/"
+        self.token, self.timeout, self.session, self.next_id = token, timeout, None, 1
+
+    def _send(self, method, payload):
+        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json, text/event-stream"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        if self.session:
+            headers.update({"mcp-session-id": self.session, "mcp-protocol-version": MCP_PROTOCOL})
+        conn = http.client.HTTPConnection(self.parts.hostname, self.parts.port, timeout=self.timeout)
+        try:
+            conn.request(method, self.path, json.dumps(payload) if payload is not None else None, headers)
+            res = conn.getresponse()
+            return res.status, res.getheader("mcp-session-id"), res.read(MAX_REMOTE)
+        finally:
+            conn.close()
+
+    def _id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def __enter__(self):
+        init = {"protocolVersion": MCP_PROTOCOL, "capabilities": {},
+                "clientInfo": {"name": "fleet-integrations", "version": str(VERSION)}}
+        try:
+            status, session, _ = self._send("POST", {"jsonrpc": "2.0", "method": "initialize",
+                                                     "params": init, "id": self._id()})
+            if status in (401, 403):
+                raise McpError("client_rejected")
+            if status != 200 or not session:
+                raise Unreachable
+            self.session = session
+            status, _, _ = self._send("POST", {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except (OSError, http.client.HTTPException):
+            raise Unreachable from None
+        if status not in (200, 202):
+            raise Unreachable
+        return self
+
+    def __exit__(self, *exc):
+        if self.session:
+            with contextlib.suppress(Exception):
+                self._send("DELETE", None)
+
+    def call(self, name, args):
+        req = {"jsonrpc": "2.0", "id": self._id(), "method": "tools/call", "params": {"name": name, "arguments": args}}
+        try:
+            status, _, body = self._send("POST", req)
+        except (OSError, http.client.HTTPException):
+            raise Unreachable from None
+        if status in (401, 403):
+            raise McpError("client_rejected")
+        if status != 200:
+            raise McpError("remote_error")
+        if b"data:" in body and not body.lstrip().startswith(b"{"):
+            body = next((x[5:] for x in body.splitlines() if x.startswith(b"data:")), b"")
+        try:
+            response = json.loads(body)
+        except ValueError:
+            raise McpError("remote_error") from None
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict):
+            raise McpError("remote_error")
+        if result.get("isError"):
+            text = json.dumps(result).lower()
+            for needle in ("not linked", "revoked", "no longer accepts", "expired", "not available", "unknown environment"):
+                if needle in text:
+                    raise McpError("link_missing")
+            raise McpError("remote_error")
+        data = result.get("structuredContent")
+        if not isinstance(data, dict):
+            raise McpError("remote_error")
+        return data
+
+
+class World:
+    """Efeitos externos. Os testes substituem esta classe e nunca tocam na rede."""
+
+    def __init__(self, environ=None):
+        self.environ = os.environ if environ is None else environ
+        self.home = self.environ.get("HOME", "")
+        check(os.path.isabs(self.home), "blocked", "not_configured")
+        self.config_home = Path(self.environ.get("FLEET_INTEGRATIONS_HOME")
+                                or Path(self.home) / ".config" / "fleet" / "integrations")
+        self.state_home = Path(self.environ.get("FLEET_INTEGRATIONS_STATE")
+                               or Path(self.home) / ".local" / "state" / "fleet" / "integrations")
+
+    def remote(self, route):
+        return Remote(route, self)
+
+    def run(self, argv, timeout, stdin=b""):
+        try:
+            done = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env=clean_env(self.home), cwd=self.home, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return None, b""
+        except OSError:
+            return 127, b""
+        return done.returncode, done.stdout[:MAX_REMOTE]
+
+    def tool(self, spec, args, timeout=TOOL_TIMEOUT):
+        return self.run(verify_pinned(spec) + list(args), timeout)
+
+    def pinned(self, spec):
+        """Só lê e calcula o SHA-256. Não executa nada."""
+        return verify_pinned(spec)
+
+    def mcp(self, url, token):
+        return McpClient(url, token)
+
+    def now(self):
+        return dt.datetime.now(dt.timezone.utc)
+
+
+# ----------------------------------------------------------- sonda remota
+
+SCRIPT = r"""# Sonda fixa do fleet-integrations. Só recebe argumentos validados pelo controlador.
+set -u
+umask 077
+PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.t3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+LC_ALL=C
+export PATH LC_ALL
+AH="$HOME/.agents/bin/agent-home"
+T3CODE_HOME="$HOME/.t3"
+CPA_DIR="$HOME/.local/state/fleet/cpa"
+if [ "${1:-}" = anthropic-base ]; then
+    [ "$#" -ge 3 ] || exit 2
+    case "$2" in ""|*[!a-z0-9-]*) exit 2 ;; esac
+    T3CODE_HOME="$HOME/.local/share/fleet/$2/t3"
+    for d in "$HOME/.local" "$HOME/.local/share" "$HOME/.local/share/fleet" \
+        "$HOME/.local/share/fleet/$2" "$T3CODE_HOME" "$T3CODE_HOME/userdata" \
+        "$T3CODE_HOME/userdata/environment-id"; do
+        [ ! -L "$d" ] || exit 2
+    done
+    export T3CODE_HOME
+    CPA_DIR="$HOME/.local/share/fleet/$2/cpa"
+    shift 2
+fi
+emit() { printf '%s=%s\n' "$1" "$2"; }
+one() { tr -d '\r\n' | head -c "$1"; }
+b64() { head -c "$1" | base64 | tr -d '\r\n'; }
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+bootid() {
+	if [ "$(uname -s)" = Darwin ]; then sysctl -n kern.bootsessionuuid 2>/dev/null | one 64
+	else head -c 64 /proc/sys/kernel/random/boot_id 2>/dev/null | one 64; fi
+}
+identity() {
+	system=$(uname -s 2>/dev/null)
+	emit os "$(printf '%s' "$system" | one 32)"
+	if [ "$system" = Darwin ]; then
+		emit machine "$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null |
+			sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p' | one 64)"
+	else
+		emit machine "$({ cat /etc/machine-id || cat /var/lib/dbus/machine-id; } 2>/dev/null | one 64)"
+	fi
+	emit environment "$(head -c 128 "$T3CODE_HOME/userdata/environment-id" 2>/dev/null | one 128)"
+	emit marker "$(head -c 256 "$HOME/.local/state/fleet/host-marker" 2>/dev/null | one 256)"
+	if [ -n "${CLAUDE_CODE_REMOTE_SESSION_ID:-}" ]; then
+		emit session "$(printf '%s' "$CLAUDE_CODE_REMOTE_SESSION_ID" | sha | one 64)"
+	fi
+}
+agenthome() {
+	if [ -d "$HOME/.agents/.git" ] && [ ! -L "$HOME/.agents" ]; then
+		emit ah_head "$(git -C "$HOME/.agents" rev-parse --verify HEAD 2>/dev/null | one 64)"
+		emit ah_branch "$(git -C "$HOME/.agents" symbolic-ref --quiet --short HEAD 2>/dev/null | one 128)"
+		if st=$(GIT_OPTIONAL_LOCKS=0 git -C "$HOME/.agents" status --porcelain 2>/dev/null); then
+			if [ -z "$st" ]; then emit ah_clean yes; else emit ah_clean no; fi
+		else
+			emit ah_clean unknown
+		fi
+		emit ah_origin "$(git -C "$HOME/.agents" config --get remote.origin.url 2>/dev/null | one 512 | sha | one 64)"
+	else
+		emit ah_head -
+	fi
+}
+probe() {
+	emit boot "$(bootid)"
+	identity
+	for f in "$@"; do
+		case $f in
+		agenthome) agenthome ;;
+		tailscale)
+			out=$(tailscale status --json --peers=false 2>/dev/null)
+			emit ts_rc $?
+			emit ts "$(printf '%s' "$out" | b64 65536)"
+			;;
+		cpa)
+			if [ -x "$AH" ]; then
+				out=$("$AH" harness 2>/dev/null)
+				emit plan_rc $?
+				emit plan "$(printf '%s' "$out" | b64 262144)"
+				out=$("$AH" harness --check 2>/dev/null)
+				emit check_rc $?
+				emit check "$(printf '%s' "$out" | b64 65536)"
+			else
+				emit plan_rc 127
+			fi
+			;;
+		esac
+	done
+	emit boot_end "$(bootid)"
+}
+reach() {
+	emit boot "$(bootid)"
+	emit environment "$(head -c 128 "$T3CODE_HOME/userdata/environment-id" 2>/dev/null | one 128)"
+	code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' --proto '=http,https' "$1/v1/models" 2>/dev/null)
+	emit http "$(printf '%s' "$code" | one 8)"
+	emit boot_end "$(bootid)"
+}
+agenthome_apply() {
+	payload=$(printf '{"machine":"%s","op":"apply","data":{"environment":"%s","revision":"%s","mode":"apply"}}' "$1" "$2" "$3")
+	out=$(printf '%s' "$payload" | python3 -B "$HOME/.agents/fleet/tool.py" worker 2>/dev/null)
+	emit rc $?
+	emit result "$(printf '%s' "$out" | b64 65536)"
+}
+# Instala o Agent Home só numa pasta ausente, a partir da distribuição fixada pelo operador.
+# Sem configuração global, sem credenciais e só com o protocolo aprovado. Nunca altera um clone existente.
+agenthome_install() {
+	url=$1 rev=$2 scheme=$3
+	if [ -e "$HOME/.agents" ] || [ -L "$HOME/.agents" ]; then emit install present; return; fi
+	if ! command -v git >/dev/null 2>&1; then emit install git_missing; return; fi
+	stage=$(mktemp -d "$HOME/.fleet-agent-home.XXXXXX" 2>/dev/null) || { emit install stage_failed; return; }
+	state=$(
+		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false
+		export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT GIT_ASKPASS SSH_ASKPASS
+		unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+		g() {
+			git -c protocol.allow=never -c "protocol.$scheme.allow=always" -c transfer.fsckObjects=true \
+				-c http.followRedirects=false -c credential.helper= -c core.hooksPath=/dev/null "$@"
+		}
+		g clone --quiet --no-tags --single-branch --branch main --no-recurse-submodules -- "$url" "$stage/a" \
+			>/dev/null 2>&1 </dev/null || { echo fetch_failed; exit 0; }
+		if ! g -C "$stage/a" cat-file -e "$rev^{commit}" 2>/dev/null ||
+			! g -C "$stage/a" merge-base --is-ancestor "$rev" HEAD 2>/dev/null; then echo revision_missing; exit 0; fi
+		g -C "$stage/a" checkout --quiet -B main "$rev" >/dev/null 2>&1 || { echo checkout_failed; exit 0; }
+		[ "$(g -C "$stage/a" rev-parse --verify HEAD 2>/dev/null)" = "$rev" ] || { echo revision_missing; exit 0; }
+		[ -z "$(GIT_OPTIONAL_LOCKS=0 g -C "$stage/a" status --porcelain 2>/dev/null)" ] || { echo dirty; exit 0; }
+		if [ -e "$HOME/.agents" ] || [ -L "$HOME/.agents" ]; then echo present; exit 0; fi
+		mv "$stage/a" "$HOME/.agents" 2>/dev/null || { echo move_failed; exit 0; }
+		echo ok
+	)
+	rm -rf "$stage"
+	emit install "$(printf '%s' "$state" | one 32)"
+}
+safe_cpa_dir() {
+	for d in "$HOME/.local" "$HOME/.local/state" "$HOME/.local/state/fleet" "$HOME/.local/share" \
+		"$HOME/.local/share/fleet" "${CPA_DIR%/cpa}" "$CPA_DIR" "$CPA_DIR/$1.key"; do
+		[ ! -L "$d" ] || return 1
+	done
+    if [ -e "$CPA_DIR/$1.key" ]; then
+        [ -f "$CPA_DIR/$1.key" ] || return 1
+        case "$(uname -s)" in
+            Darwin) meta=$(stat -f '%u:%Lp:%l' "$CPA_DIR/$1.key") || return 1 ;;
+            Linux) meta=$(stat -c '%u:%a:%h' "$CPA_DIR/$1.key") || return 1 ;;
+            *) return 1 ;;
+        esac
+        [ "$meta" = "$(id -u):600:1" ] || return 1
+    fi
+}
+# A chave chega só em FLEET_SECRET, uma variável do shell não exportada, e só printf, um builtin, a escreve.
+cpa_grant_install() {
+	pool=$1
+	case "${FLEET_SECRET:-}" in ""|*[!A-Za-z0-9._~+/=-]*) emit grant invalid; return ;; esac
+	safe_cpa_dir "$pool" || { emit grant insecure; return; }
+	mkdir -p "$CPA_DIR" 2>/dev/null && chmod 700 "$CPA_DIR" || { emit grant failed; return; }
+    path="$CPA_DIR/$pool.key"
+    prev=$2
+    if [ -e "$path" ]; then
+        [ -f "$path" ] && [ "$(sha < "$path" | one 64)" = "$prev" ] || { emit grant conflict; return; }
+    elif [ "$prev" != - ]; then emit grant conflict; return
+    fi
+    tmp=$(mktemp "$CPA_DIR/.new.XXXXXXXX" 2>/dev/null) || { emit grant failed; return; }
+    if printf '%s' "$FLEET_SECRET" > "$tmp" && {
+        if [ "$prev" = - ]; then ln "$tmp" "$path" 2>/dev/null
+        else mv -f "$tmp" "$path" 2>/dev/null; fi
+    }; then
+        emit grant ok
+        emit grant_fp "$(sha < "$path" | one 64)"
+    else
+        emit grant failed
+    fi
+    rm -f "$tmp"
+}
+# Only the issued, unexpired key may reach the network. Read it once and hash
+# the exact bytes that curl will use, with the user's curlrc disabled.
+cpa_grant() {
+    url=$1 f="$CPA_DIR/$2.key" expected=$3
+    emit boot "$(bootid)"
+    emit environment "$(head -c 128 "$T3CODE_HOME/userdata/environment-id" 2>/dev/null | one 128)"
+    if ! safe_cpa_dir "$2"; then
+        emit grant_fp insecure
+    elif [ -f "$f" ]; then
+        value=$(head -c 513 "$f" 2>/dev/null)
+        fp=$(printf '%s' "$value" | sha | one 64)
+        emit grant_fp "$fp"
+        if [ "$fp" = "$expected" ] && [ "${#value}" -le 512 ]; then
+            code=$(curl -q -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' --proto '=http,https' "$url/v1/models" 2>/dev/null)
+            emit anon_http "$(printf '%s' "$code" | one 8)"
+            out=$(printf 'header = "Authorization: Bearer %s"\n' "$value" |
+                curl -q -s --max-time 10 --noproxy '*' --proto '=http,https' --config - -w '\n%{http_code}' "$url/v1/models" 2>/dev/null)
+            emit auth_http "$(printf '%s\n' "$out" | tail -n 1 | one 8)"
+            emit models "$(printf '%s\n' "$out" | sed '$d' | b64 262144)"
+        fi
+    else
+        emit grant_fp -
+    fi
+	emit boot_end "$(bootid)"
+}
+harness_add() {
+	"$AH" harness add "$1" >/dev/null 2>&1 </dev/null
+	emit rc $?
+}
+emit fleet-integrations 1
+action=${1:-}
+[ $# -gt 0 ] && shift
+case $action in
+probe) probe "$@" ;;
+reach) reach "$1" ;;
+agenthome-apply) agenthome_apply "$1" "$2" "$3" ;;
+harness-add) harness_add "$1" ;;
+agenthome-install) agenthome_install "$1" "$2" "$3" ;;
+cpa-grant-install) cpa_grant_install "$1" "${2:--}" ;;
+cpa-grant) cpa_grant "$1" "$2" "${3:--}" ;;
+*) emit result invalid ;;
+esac
+emit end 1
+"""
+
+
+def parse_facts(out):
+    facts = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key not in facts:
+            facts[key] = value
+    if facts.get("fleet-integrations") != "1" or facts.get("end") != "1":
+        raise Stop("blocked", "probe_incomplete")
+    return facts
+
+
+def decode_json(value, limit=MAX_REMOTE):
+    try:
+        raw = base64.b64decode(value or "", validate=True)
+        return json.loads(raw[:limit]) if raw else None
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------- verificação
+
+
+class Verifier:
+    def __init__(self, req, cfg, entry, world, receipt, save, audit=False, grants=None, save_grants=None):
+        self.req, self.cfg, self.entry, self.world = req, cfg, entry, world
+        # Autorizações CPA emitidas por geração. Só o caminho normal as escreve.
+        self.grants = {} if grants is None else grants
+        self.save_grants = save_grants
+        # Só a auditoria aceita uma máquina própria sem marcador. O caminho normal não muda.
+        self.audit_mode, self.marker_missing = audit, False
+        self.profile = req["profile"]
+        route = entry["route"]
+        if req["provider"] == "anthropic":
+            route = dict(route, anthropicDir=f'{req["name"]}-g{req["generation"]}')
+        self.remote = world.remote(route)
+        self.receipt, self.save = receipt, save
+        self.needed = requirements(self.profile)
+        self.boot = None
+        # Modo partilhado: sem resposta do emissor, nada é emitido nem renovado.
+        self.issuer_down = False
+
+    # -- sonda e identidade
+
+    def flags(self):
+        f = []
+        if "agentHome" in self.needed:
+            f.append("agenthome")
+        if "transport" in self.needed:
+            f.append("tailscale")
+        # Com autorização limitada a prova é o pedido autenticado, não os perfis do Agent Home.
+        if "cpa" in self.needed and self.entry.get("cpaAuth") != "grant":
+            f.append("cpa")
+        return f
+
+    def probe(self, flags):
+        code, out = self.remote.run(["probe"] + flags, PROBE_TIMEOUT)
+        if code is None:
+            raise Stop("blocked", "timeout")
+        if code == 255 and self.entry["route"]["kind"] == "ssh":
+            raise Stop("blocked", "unreachable")
+        facts = parse_facts(out)
+        self.identity(facts)
+        return facts
+
+    def identity(self, facts):
+        """Liga a máquina observada ao pedido: ID T3, impressão da máquina, ID externo, geração e arranque."""
+        req, entry = self.req, self.entry
+        check(req["provider"] == entry["provider"], "blocked", "provider_mismatch")
+        check(req["generation"] == entry["generation"], "blocked", "generation_mismatch")
+        check(req["externalId"] == entry["externalId"], "blocked", "identity_mismatch")
+        check(req["environmentId"] == entry["environmentId"], "blocked", "environment_mismatch")
+        admitting = entry.get("admitting", False)
+        check(entry["machine"] or admitting, "blocked", "identity_unpinned")
+        env = facts.get("environment", "").strip()
+        check(env, "blocked", "t3_identity_missing")
+        check(env == req["environmentId"], "blocked", "environment_mismatch")
+        machine = facts.get("machine", "").strip().lower()
+        check(match(RAW_ID, machine), "blocked", "identity_unavailable")
+        fingerprint = digest("m1-", "fleet-integrations-v1", machine)
+        check(not entry["machine"] or fingerprint == entry["machine"], "blocked", "identity_mismatch")
+        provider = req["provider"]
+        external = "pinned"
+        if provider in ("local", "ssh"):
+            check(digest("h1-", "fleet-host-v1", machine) == req["externalId"], "blocked", "identity_mismatch")
+            external = "derived"
+        session = facts.get("session", "")
+        if provider == "anthropic" and session:
+            check(match(SHA256, session) and "ant-" + session[:32] == req["externalId"], "blocked", "identity_mismatch")
+            external = "derived"
+        marker = facts.get("marker", "")
+        if marker in ("", "-"):
+            if self.audit_mode:
+                self.marker_missing = True
+            else:
+                check(provider not in ("local", "ssh"), "blocked", "not_adopted")
+        else:
+            parts = marker.split(":")
+            check(len(parts) == 4 and parts[0] == "v1" and parts[2].isdigit(), "blocked", "marker_invalid")
+            check(parts[1] == req["name"] and parts[3] == req["externalId"], "blocked", "marker_mismatch")
+            check(int(parts[2]) <= req["generation"], "blocked", "stale_generation")
+            check(int(parts[2]) == req["generation"], "blocked", "generation_mismatch")
+        if admitting:
+            # Um modelo de provisionamento não fixa IDs. Só uma derivação independente na sonda
+            # liga a nova geração ao pedido. A impressão observada fica fixada a partir daqui.
+            check(external == "derived", "blocked", "admission_unproven")
+            entry["machine"] = fingerprint
+        boot = facts.get("boot", "").strip().lower()
+        check(match(RAW_ID, boot), "blocked", "boot_unavailable")
+        check(facts.get("boot_end", "").strip().lower() == boot, "blocked", "boot_changed")
+        check(self.boot is None or self.boot == boot, "blocked", "boot_changed")
+        if provider in ("local", "ssh"):
+            observed = digest("b1-", "fleet-boot-v1", machine, boot)
+        elif provider == "anthropic":
+            observed = boot
+        else:
+            observed = hashlib.sha256((boot + "\n").encode()).hexdigest()
+        check(observed == req["bootId"], "blocked", "boot_mismatch")
+        self.boot = boot
+        self.receipt["requirements"]["identity"] = result(
+            "ok", "identity_verified", environment="observed", machine="admitted" if admitting else "pinned",
+            externalId=external,
+            generation="marker" if marker not in ("", "-") else "pinned", boot="observed")
+
+    # -- requisitos
+
+    def agent_home(self, facts):
+        head = facts.get("ah_head")
+        if head in (None, "", "-"):
+            return result("blocked", "agent_home_missing")
+        if facts.get("ah_clean") != "yes":
+            return result("blocked", "agent_home_dirty")
+        if facts.get("ah_branch") != "main":
+            return result("blocked", "agent_home_branch")
+        dist = self.cfg["distribution"]
+        if dist is not None and facts.get("ah_origin") != hashlib.sha256(dist["url"].encode()).hexdigest():
+            # Com uma distribuição aprovada, o clone tem de vir dela.
+            return result("blocked", "agent_home_origin")
+        if head != self.profile["revision"]:
+            return result("blocked", "revision_mismatch", observed=head[:12])
+        return result("ok", "revision_applied", revision=head, branch="main", clean=True,
+                      origin="distribution" if dist is not None else "unchecked")
+
+    def install_agent_home(self):
+        """Clona a distribuição fixada numa `~/.agents` ausente. A sonda seguinte decide."""
+        dist = self.cfg["distribution"]
+        if dist is None:
+            return result("blocked", "distribution_unapproved")
+        if dist["revision"] != self.profile["revision"]:
+            return result("blocked", "distribution_revision_mismatch")
+        self.intent("agentHomeInstall")
+        code, out = self.remote.run(["agenthome-install", dist["url"], dist["revision"], dist["scheme"]], APPLY_TIMEOUT)
+        if code is None:
+            return result("uncertain", "agent_home_install_unconfirmed")
+        try:
+            facts = parse_facts(out)
+        except Stop:
+            return result("uncertain", "agent_home_install_unconfirmed")
+        state = facts.get("install")
+        self.receipt["installed"] = state if match(REASON, state or "") else "unknown"
+        if state in ("ok", "present"):
+            return None
+        return result("blocked", {"fetch_failed": "distribution_unreachable",
+                                  "revision_missing": "distribution_revision_missing",
+                                  "git_missing": "agent_home_git_missing",
+                                  "dirty": "agent_home_dirty"}.get(state, "agent_home_install_failed"))
+
+    def apply_agent_home(self):
+        self.intent("agentHome")
+        code, out = self.remote.run(["agenthome-apply", self.req["name"], self.req["environmentId"],
+                                     self.profile["revision"]], APPLY_TIMEOUT)
+        if code is None:
+            return result("uncertain", "agent_home_unconfirmed")
+        try:
+            facts = parse_facts(out)
+        except Stop:
+            return result("uncertain", "agent_home_unconfirmed")
+        data = decode_json(facts.get("result"))
+        if facts.get("rc") != "0" or not isinstance(data, dict) or data.get("environment") != self.req["environmentId"]:
+            return result("uncertain", "agent_home_unconfirmed")
+        if data.get("status") == "blocked":
+            return result("blocked", "agent_home_blocked")
+        if data.get("status") != "ok" or data.get("head") != self.profile["revision"]:
+            return result("blocked", "agent_home_attention")
+        return None
+
+    def transport(self, facts):
+        t = self.entry["transport"]
+        if t is None:
+            return result("blocked", "transport_unapproved")
+        if self.cfg["tailscale"] is None:
+            return result("blocked", "transport_tool_unapproved")
+        data = decode_json(facts.get("ts")) if facts.get("ts_rc") == "0" else None
+        if not isinstance(data, dict) or not isinstance(data.get("Self"), dict):
+            return result("blocked", "transport_unavailable")
+        state = data.get("BackendState")
+        if state == "NeedsLogin":
+            return result("blocked", "transport_login_required")
+        if state != "Running":
+            return result("blocked", "transport_stopped")
+        me = data["Self"]
+        suffix = tailnet(data)
+        if suffix != t["tailnet"]:
+            return result("blocked", "tailnet_mismatch")
+        if not t["address"]:
+            # Modelo sem endereço: aceita um único endereço do tailnet visto no destino. O controlador
+            # tem de ver o mesmo nó com esse endereço. Só fica fixado depois da prova completa.
+            seen = []
+            for ip in lst(me.get("TailscaleIPs")):
+                try:
+                    addr = ipaddress.ip_address(ip)
+                except (TypeError, ValueError):
+                    continue
+                if addr in (TAILNET_V4 if addr.version == 4 else TAILNET_V6):
+                    seen.append(addr)
+            v4 = [a for a in seen if a.version == 4]
+            if len(v4) != 1 and not (not v4 and len(seen) == 1):
+                return result("blocked", "transport_identity_mismatch")
+            t["address"] = str(v4[0] if v4 else seen[0])
+        if str(me.get("DNSName", "")).rstrip(".").lower() != t["dnsName"] or t["address"] not in lst(me.get("TailscaleIPs")):
+            return result("blocked", "transport_identity_mismatch")
+        if me.get("Online") is not True:
+            return result("blocked", "transport_offline")
+        key = me.get("PublicKey")
+        if not isinstance(key, str) or not key.startswith("nodekey:"):
+            return result("blocked", "transport_identity_mismatch")
+        # Do lado do controlador: o mesmo tailnet vê o mesmo nó, e o caminho responde agora.
+        try:
+            return self.controller_path(t, key)
+        except Stop as stop:
+            return result(stop.status, stop.reason)
+
+    def controller_path(self, t, key):
+        code, out = self.world.tool(self.cfg["tailscale"], ["status", "--json"])
+        try:
+            local = json.loads(out) if code == 0 else None
+        except ValueError:
+            local = None
+        if not isinstance(local, dict) or local.get("BackendState") != "Running" or tailnet(local) != t["tailnet"]:
+            return result("blocked", "controller_transport_unavailable")
+        peer_map = local.get("Peer") if isinstance(local.get("Peer"), dict) else {}
+        peers = [p for p in peer_map.values() if isinstance(p, dict) and p.get("PublicKey") == key]
+        if len(peers) != 1:
+            return result("blocked", "transport_peer_missing")
+        if t["address"] not in lst(peers[0].get("TailscaleIPs")):
+            return result("blocked", "transport_identity_mismatch")
+        code, out = self.world.tool(self.cfg["tailscale"], ["ping", "--until-direct=false", "--c=1", "--timeout=5s", t["address"]])
+        if code != 0 or b"pong" not in out:
+            return result("blocked", "transport_unreachable")
+        return result("ok", "transport_verified", tailnet=t["tailnet"], address=t["address"],
+                      nodeKey=short_hash(key), path="ping")
+
+    def cpa_status(self, facts):
+        """Devolve (resultado, harnesses a instalar)."""
+        pool = self.profile["cpa"]
+        url = self.cfg["pools"].get(pool)
+        if url is None:
+            return result("blocked", "cpa_pool_unapproved"), []
+        clients = {a: lvl for a, lvl in self.profile["agents"].items() if a in CPA_CLIENTS}
+        if not clients:
+            return result("blocked", "cpa_no_clients"), []
+        if facts.get("plan_rc") != "0":
+            return result("blocked", "cpa_tool_unavailable"), []
+        plan = decode_json(facts.get("plan"))
+        report = decode_json(facts.get("check")) if facts.get("check_rc") in ("0", "1") else None
+        if not isinstance(plan, dict) or not isinstance(report, dict):
+            return result("blocked", "cpa_check_unavailable"), []
+        if report.get("environmentId") != self.req["environmentId"]:
+            return result("blocked", "environment_mismatch"), []
+        issues = {i.get("id") for i in lst(report.get("issues")) if isinstance(i, dict)}
+        ok, unknown = set(map(str, lst(report.get("ok")))), set(map(str, lst(report.get("authUnknown"))))
+        evidence, missing, worst = {}, [], None
+        for agent in sorted(clients):
+            hid = "%s-%s" % (agent, pool)
+            want = plan.get(hid)
+            if not isinstance(want, dict):
+                state = "cpa_profile_missing"
+            elif want.get("pool") != pool or norm_url(want.get("url")) != url:
+                state = "cpa_route_mismatch"
+            elif hid in issues:
+                state = "cpa_profile_mismatch"
+            elif hid in unknown:
+                state = "cpa_auth_unconfirmed"
+            elif hid not in ok:
+                state = "cpa_profile_unverified"
+            else:
+                state = "ok"
+            evidence[hid] = state if state == "ok" else state[4:]
+            if state != "ok" and clients[agent] == "required":
+                worst = worst or state
+                if state in ("cpa_profile_missing", "cpa_profile_mismatch"):
+                    missing.append(agent)
+        if worst:
+            return result("blocked", worst, pool=pool, clients=evidence), missing
+        return result("ok", "cpa_profiles_verified", pool=pool, clients=evidence, url=url), []
+
+    def cpa_reach(self, res):
+        code, out = self.remote.run(["reach", res["evidence"].pop("url")], PROBE_TIMEOUT)
+        if code is None:
+            return result("blocked", "cpa_unreachable", **res["evidence"])
+        facts = parse_facts(out)
+        boot = facts.get("boot", "").lower()
+        if facts.get("environment") != self.req["environmentId"] or boot != self.boot or facts.get("boot_end", "").lower() != boot:
+            raise Stop("blocked", "boot_changed")
+        if facts.get("http") not in ("200", "401", "403"):
+            return result("blocked", "cpa_unreachable", **res["evidence"])
+        res["evidence"]["http"] = facts["http"]
+        return res
+
+    def apply_cpa(self, agents):
+        self.intent("cpa")
+        for agent in agents:
+            code, out = self.remote.run(["harness-add", agent], APPLY_TIMEOUT)
+            if code is None:
+                return result("uncertain", "cpa_apply_unconfirmed")
+            try:
+                facts = parse_facts(out)
+            except Stop:
+                return result("uncertain", "cpa_apply_unconfirmed")
+            if facts.get("rc") != "0":
+                return result("blocked", "cpa_apply_failed")
+        return None
+
+    # -- CPA por autorização de trabalho limitada
+
+    def grant_record(self, pool):
+        """A autorização registada para esta geração e este pool, e se ainda serve."""
+        rec = self.grants.get(self.req["name"])
+        if not isinstance(rec, dict):
+            return None, False
+        same = (rec.get("generation") == self.req["generation"] and rec.get("environmentId") == self.req["environmentId"]
+                and rec.get("externalId") == self.req["externalId"] and rec.get("pool") == pool
+                and rec.get("endpoint") == hashlib.sha256(self.cfg["pools"][pool].encode()).hexdigest()
+                and match(SHA256, rec.get("fingerprint")))
+        if not same:
+            return None, False
+        expires = parse_stamp(rec.get("expiresAt"))
+        return rec, expires is not None and expires > self.world.now() + dt.timedelta(seconds=GRANT_MIN_LEFT)
+
+    def grant_facts(self, url, pool, expected):
+        code, out = self.remote.run(["cpa-grant", url, pool, expected], PROBE_TIMEOUT)
+        if code is None:
+            return None
+        facts = parse_facts(out)
+        boot = facts.get("boot", "").lower()
+        if facts.get("environment") != self.req["environmentId"] or boot != self.boot or facts.get("boot_end", "").lower() != boot:
+            raise Stop("blocked", "boot_changed")
+        return facts
+
+    def issue_grant(self, issuer, pool):
+        """Pede à ferramenta fixada do operador a autorização desta geração. Devolve (chave, registo)."""
+        args = ["issue", self.req["name"], str(self.req["generation"]), self.req["environmentId"], pool]
+        if self.shared(pool):
+            # O emissor liga a autorização à identidade provada: ID externo e impressão da máquina.
+            args = ["issue"] + self.identity_args(pool)
+        try:
+            code, out = self.world.tool(issuer, args)
+        except Stop as stop:
+            return result(stop.status, stop.reason)
+        if code is None:
+            return result("uncertain", "cpa_grant_unconfirmed")
+        if code != 0:
+            return result("blocked", "cpa_grant_unavailable")
+        try:
+            data = unique_json(out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return result("blocked", "cpa_grant_invalid")
+        now = self.world.now()
+        expires = parse_stamp(data.get("expiresAt")) if isinstance(data, dict) else None
+        if (not isinstance(data, dict) or set(data) != {"version", "pool", "grant", "key", "expiresAt"}
+                or not integer(data["version"]) or data["version"] != 1 or data["pool"] != pool or not match(ID, data["grant"])
+                or not match(GRANT_KEY, data["key"]) or data["key"] in data["grant"] or expires is None
+                or not now + dt.timedelta(seconds=GRANT_MIN_LEFT) < expires <= now + dt.timedelta(seconds=GRANT_MAX_TTL)):
+            return result("blocked", "cpa_grant_invalid")
+        rec = {"generation": self.req["generation"], "environmentId": self.req["environmentId"],
+               "externalId": self.req["externalId"], "pool": pool, "grant": data["grant"],
+               "fingerprint": hashlib.sha256(data["key"].encode()).hexdigest(),
+               "endpoint": hashlib.sha256(self.cfg["pools"][pool].encode()).hexdigest(),
+               "expiresAt": stamp(expires), "issuedBy": self.req["requestId"], "at": stamp(now)}
+        return data["key"], rec
+
+    def grant_result(self, facts, rec):
+        anon, auth = facts.get("anon_http"), facts.get("auth_http")
+        evidence = {"pool": rec["pool"], "mode": "grant", "grant": rec["grant"], "expiresAt": rec["expiresAt"],
+                    "fingerprint": rec["fingerprint"][:16]}
+        if anon not in ("200", "401", "403"):
+            return result("blocked", "cpa_unreachable", **evidence)
+        if anon == "200":
+            # Um pool que responde sem chave não prova que a autorização foi usada.
+            return result("blocked", "cpa_auth_not_enforced", **evidence)
+        if auth in ("401", "403"):
+            return result("blocked", "cpa_grant_rejected", **evidence)
+        if auth != "200":
+            return result("blocked", "cpa_unreachable", **evidence)
+        models = decode_json(facts.get("models"))
+        data = models.get("data") if isinstance(models, dict) else None
+        count = len([m for m in lst(data) if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]])
+        if not count:
+            return result("blocked", "cpa_models_missing", **evidence)
+        return result("ok", "cpa_grant_verified", anon=anon, http=auth, models=count, **evidence)
+
+    def cpa_grant(self, effects=True):
+        """Prova o CPA com uma autorização emitida para esta geração, nunca com a chave do pool.
+
+        Só uma chave cuja impressão foi emitida e registada aqui conta. Sem `apply.cpaGrant` não emite.
+        """
+        pool = self.profile["cpa"]
+        url = self.cfg["pools"].get(pool)
+        if url is None:
+            return result("blocked", "cpa_pool_unapproved")
+        issuer = self.cfg["grants"].get(pool)
+        if issuer is None:
+            return result("blocked", "cpa_grant_unapproved")
+        if not any(a in CPA_CLIENTS for a in self.profile["agents"]):
+            return result("blocked", "cpa_no_clients")
+        if self.shared(pool):
+            stop = self.sync_grant(issuer, pool)
+            if stop is not None:
+                return stop
+        rec, fresh = self.grant_record(pool)
+        if rec is not None and rec.get("revoked"):
+            # Uma autorização revogada desta geração nunca volta a ser emitida. Só uma geração nova.
+            return result("blocked", "cpa_grant_revoked")
+        facts = self.grant_facts(url, pool, rec["fingerprint"] if fresh else "-")
+        if facts is None:
+            return result("blocked", "cpa_unreachable")
+        seen = facts.get("grant_fp", "-")
+        if seen == "insecure":
+            return result("blocked", "state_insecure")
+        nxt = ((rec or {}).get("pending") or {}).get("next") or {}
+        if seen not in ("", "-") and rec is not None and seen == nxt.get("fingerprint"):
+            # A renovação já chegou ao destino. Só `cpa-renew` a promove, depois de a provar.
+            return result("blocked", "cpa_renewal_pending")
+        if seen not in ("", "-") and (rec is None or seen != rec["fingerprint"]):
+            return result("blocked", "cpa_grant_unrecognized")
+        if rec is not None and fresh and seen == rec["fingerprint"]:
+            proof = self.grant_result(facts, rec)
+            if effects and proof["reason"] == "cpa_grant_rejected":
+                self.revoke(rec, "pool")
+            return proof
+        if not effects or not self.cfg["apply"]["cpaGrant"]:
+            if seen in ("", "-"):
+                return result("blocked", "cpa_grant_missing")
+            if rec is not None and seen == rec["fingerprint"]:
+                return result("blocked", "cpa_grant_expired")
+            return result("blocked", "cpa_grant_unrecognized")
+        if self.issuer_down:
+            # Sem o estado do emissor não se sabe se outro coordenador já emitiu.
+            return result("blocked", "cpa_grant_state_unavailable")
+        if rec is not None and (rec.get("pending") or self.live_orphan(rec)):
+            # Uma renovação por confirmar ou uma chave perdida exige reconciliação, não outra emissão.
+            return result("blocked", "cpa_renewal_pending" if rec.get("pending") else "cpa_renewal_orphaned")
+        self.intent("cpaGrant")
+        issued = self.issue_grant(issuer, pool)
+        if isinstance(issued, dict):
+            return issued
+        key, rec = issued
+        # Registar antes de entregar: uma resposta perdida deixa a autorização identificável.
+        self.grants[self.req["name"]] = rec
+        self.save_grants()
+        code, out = self.remote.run(["cpa-grant-install", pool, seen or "-"], APPLY_TIMEOUT, secret=key)
+        key = issued = None
+        if code is None:
+            return result("uncertain", "cpa_grant_unconfirmed")
+        try:
+            done = parse_facts(out)
+        except Stop:
+            return result("uncertain", "cpa_grant_unconfirmed")
+        if done.get("grant") != "ok":
+            return result("blocked", "state_insecure" if done.get("grant") == "insecure" else "cpa_grant_install_failed")
+        if done.get("grant_fp") != rec["fingerprint"]:
+            return result("uncertain", "cpa_grant_unconfirmed")
+        facts = self.grant_facts(url, pool, rec["fingerprint"])
+        if facts is None:
+            return result("blocked", "cpa_unreachable")
+        if facts.get("grant_fp") != rec["fingerprint"]:
+            return result("blocked", "cpa_grant_unrecognized")
+        proof = self.grant_result(facts, rec)
+        if proof["reason"] == "cpa_grant_rejected":
+            self.revoke(rec, "pool")
+        return proof
+
+    # -- estado partilhado no emissor (`grantState: "issuer"`)
+
+    def shared(self, pool):
+        return self.cfg["grantState"].get(pool) == "issuer"
+
+    def identity_args(self, pool):
+        return [self.req["name"], str(self.req["generation"]), self.req["environmentId"], pool,
+                self.req["externalId"], self.entry["machine"]]
+
+    def renewal_args(self, pool, grant, renewal):
+        return [self.req["name"], str(self.req["generation"]), self.req["environmentId"], pool, grant, renewal]
+
+    def issuer_call(self, issuer, op, args):
+        """Uma linha JSON do cliente fixado do emissor, ou None. Sem segunda tentativa."""
+        try:
+            code, out = self.world.tool(issuer, [op] + list(args))
+        except Stop:
+            return None
+        if code != 0:
+            return None
+        try:
+            data = unique_json(out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict) or not integer(data.get("version")) or data["version"] != 1:
+            return None
+        return data
+
+    def lookup_reply(self, data, pool):
+        if data is None or data.get("pool") != pool:
+            return None
+        state = data.get("state")
+        if state in ("absent", "superseded", "mismatch", "retired"):
+            return data if set(data) == {"version", "pool", "state"} else None
+        base = {"version", "pool", "state", "grant", "fingerprint", "expiresAt", "renewals"}
+        if state not in ("active", "revoked") or not base <= set(data) <= base | {"pending", "lost"}:
+            return None
+        if (not match(ID, data["grant"]) or not match(SHA256, data["fingerprint"])
+                or parse_stamp(data["expiresAt"]) is None or not integer(data["renewals"]) or data["renewals"] < 0):
+            return None
+        p = data.get("pending")
+        if p is not None and (
+                not isinstance(p, dict) or set(p) != {"renewal", "grant", "fingerprint", "expiresAt", "stale", "mine"}
+                or not match(RENEWAL_ID, p["renewal"]) or not match(ID, p["grant"]) or p["grant"] == data["grant"]
+                or not match(SHA256, p["fingerprint"]) or parse_stamp(p["expiresAt"]) is None
+                or not isinstance(p["stale"], bool) or not isinstance(p["mine"], bool)):
+            return None
+        lost = data.get("lost", [])
+        if not isinstance(lost, list) or len(lost) > 8 or any(
+                not isinstance(x, dict) or set(x) != {"grant", "expiresAt"} or not match(ID, x["grant"])
+                or parse_stamp(x["expiresAt"]) is None for x in lost):
+            return None
+        return data
+
+    def persist(self):
+        if not self.audit_mode:
+            self.save_grants()
+
+    def sync_grant(self, issuer, pool):
+        """O emissor tem o estado autoritativo da autorização. O registo local é só uma cópia.
+
+        Um coordenador sem `grants.json` retoma daqui, depois de provar a identidade: o emissor só
+        responde se a geração, o ambiente, o ID externo e a impressão da máquina coincidirem com a
+        emissão. Sem resposta, marca `issuer_down` e nenhum caminho emite ou renova.
+        """
+        name, now = self.req["name"], self.world.now()
+        data = self.lookup_reply(self.issuer_call(issuer, "lookup", self.identity_args(pool)), pool)
+        if data is None:
+            self.issuer_down = True
+            return None
+        local, _ = self.grant_record(pool)
+        state = data["state"]
+        if state == "superseded":
+            return result("blocked", "stale_generation")
+        if state == "mismatch":
+            return result("blocked", "cpa_grant_state_mismatch")
+        if state == "retired":
+            # A geração saiu da frota antes de receber uma autorização. O emissor nunca lha dará.
+            return result("blocked", "cpa_grant_revoked")
+        if state == "absent":
+            if self.grants.pop(name, None) is not None:
+                # O emissor não conhece o que este coordenador regista. Uma chave assim nunca conta.
+                self.persist()
+            return None
+        rec = {"generation": self.req["generation"], "environmentId": self.req["environmentId"],
+               "externalId": self.req["externalId"], "pool": pool, "grant": data["grant"],
+               "fingerprint": data["fingerprint"],
+               "endpoint": hashlib.sha256(self.cfg["pools"][pool].encode()).hexdigest(),
+               "expiresAt": data["expiresAt"], "renewals": data["renewals"], "source": "issuer", "at": stamp(now)}
+        same = local is not None and local["grant"] == data["grant"]
+        if same:
+            for k in ("attempts", "issuedBy", "renewedFrom", "at"):
+                if k in local:
+                    rec[k] = local[k]
+        if state == "revoked":
+            rec["revoked"] = {"at": stamp(now), "by": "issuer"}
+        p = data.get("pending")
+        mine = local.get("pending") if same else None
+        if not isinstance(mine, dict) or not (
+                mine.get("stage") == "issue" or mine.get("stage") == "install" and p is not None
+                and mine.get("renewal") == p["renewal"]):
+            mine = None
+        if mine is not None:
+            rec["pending"] = mine
+        elif p is not None and state == "active":
+            nxt = {"generation": rec["generation"], "environmentId": rec["environmentId"],
+                   "externalId": rec["externalId"], "pool": pool, "grant": p["grant"],
+                   "fingerprint": p["fingerprint"], "endpoint": rec["endpoint"], "expiresAt": p["expiresAt"],
+                   "issuedBy": "issuer", "at": stamp(now)}
+            # Uma renovação de outro coordenador. Recente: pode estar a ser entregue, espera-se.
+            # Antiga: decide-se pelo destino, sem pedir nova chave.
+            rec["pending"] = {"stage": "install" if p["stale"] else "foreign", "renewal": p["renewal"],
+                              "requestId": "issuer", "at": stamp(now), "next": nxt}
+        lost = data.get("lost", [])
+        listed = {x["grant"] for x in lost} | ({p["grant"]} if p is not None else set())
+        orphan = local.get("orphan") if local is not None else None
+        if isinstance(orphan, dict) and not orphan.get("revoked") and orphan.get("grant") in listed:
+            rec["orphan"] = orphan
+        elif lost:
+            # Retirada pedida mas não confirmada pelo pool. O emissor repete; aqui só bloqueia.
+            last = max(lost, key=lambda x: x["expiresAt"])
+            rec["orphan"] = {"grant": last["grant"], "renewal": "-", "expiresAt": last["expiresAt"], "at": stamp(now)}
+        self.grants[name] = rec
+        self.persist()
+        return None
+
+    # -- renovação automática da autorização CPA
+
+    def live_orphan(self, rec):
+        """Uma autorização emitida cuja chave se perdeu e que ainda pode estar válida no pool."""
+        orphan = rec.get("orphan")
+        if not isinstance(orphan, dict) or orphan.get("revoked"):
+            # Retirada do pool pelo emissor: já não pode ser usada e deixa de bloquear.
+            return False
+        expires = parse_stamp(orphan.get("expiresAt"))
+        return expires is None or expires > self.world.now()
+
+    def renewal_reply(self, out, op, pool, renewal):
+        """Valida a linha do emissor para `renew` ou `status`. Devolve o dicionário ou None."""
+        try:
+            data = unique_json(out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict) or not integer(data.get("version")) or data["version"] != 1:
+            return None
+        if data.get("pool") != pool or data.get("renewal") != renewal:
+            return None
+        state = data.get("state")
+        if op == "status":
+            # A consulta nunca transporta uma chave. Uma resposta com chave não conta.
+            allowed = {"absent": set(), "revoked": set(), "issued": {"grant", "expiresAt"}}.get(state)
+        else:
+            allowed = {"revoked": set(), "refused": set(), "issued": {"grant", "key", "expiresAt"}}.get(state)
+        if allowed is None or set(data) != {"version", "pool", "renewal", "state"} | allowed:
+            return None
+        if "grant" in data and not match(ID, data["grant"]):
+            return None
+        if "expiresAt" in data and parse_stamp(data["expiresAt"]) is None:
+            return None
+        if "key" in data and (not match(GRANT_KEY, data["key"]) or data["key"] in data["grant"]):
+            return None
+        return data
+
+    def ask_issuer(self, issuer, op, pool, rec, renewal):
+        args = [op, self.req["name"], str(self.req["generation"]), self.req["environmentId"], pool, rec["grant"], renewal]
+        try:
+            code, out = self.world.tool(issuer, args)
+        except Stop:
+            return None
+        if code != 0:
+            # Uma saída diferente de 0 ou um timeout não prova que nada foi emitido.
+            return None
+        return self.renewal_reply(out, op, pool, renewal)
+
+    def orphan(self, rec, grant, renewal, expires_at):
+        rec["orphan"] = {"grant": grant, "renewal": renewal, "expiresAt": expires_at, "at": stamp(self.world.now())}
+        rec.pop("pending", None)
+        self.save_grants()
+        pool = rec["pool"]
+        if self.shared(pool) and match(RENEWAL_ID, renewal):
+            # A chave perdida nunca é entregue mais tarde. O emissor retira-a do pool.
+            data = self.issuer_call(self.cfg["grants"][pool], "revoke", self.renewal_args(pool, rec["grant"], renewal))
+            if (data is not None and set(data) == {"version", "pool", "renewal", "state"} and data["pool"] == pool
+                    and data["renewal"] == renewal and data["state"] in ("revoked", "absent")):
+                rec["orphan"]["revoked"] = stamp(self.world.now())
+                self.save_grants()
+                return result("blocked", "cpa_renewal_orphaned", grant=grant, revoked=True)
+        return result("blocked", "cpa_renewal_orphaned", grant=grant)
+
+    def revoke(self, rec, why):
+        rec["revoked"] = {"at": stamp(self.world.now()), "by": why}
+        rec.pop("pending", None)
+        self.save_grants()
+        return result("blocked", "cpa_grant_revoked", grant=rec["grant"])
+
+    def reconcile(self, issuer, pool, rec, pending):
+        """Uma emissão por confirmar só se resolve pela consulta ao emissor. Nunca por nova emissão."""
+        data = self.ask_issuer(issuer, "status", pool, rec, pending["renewal"])
+        if data is None:
+            return result("uncertain", "cpa_renewal_unconfirmed")
+        if data["state"] == "revoked":
+            return self.revoke(rec, "issuer")
+        if data["state"] == "issued":
+            return self.orphan(rec, data["grant"], pending["renewal"], data["expiresAt"])
+        rec.pop("pending", None)
+        self.save_grants()
+        return None
+
+    def promote(self, rec, nxt, facts):
+        new = dict(nxt, renewedFrom=rec["grant"], renewals=int(rec.get("renewals", 0)) + 1)
+        if facts is None:
+            return result("blocked", "cpa_unreachable")
+        if facts.get("grant_fp") != new["fingerprint"]:
+            return result("blocked", "cpa_grant_unrecognized")
+        if parse_stamp(new["expiresAt"]) <= self.world.now():
+            return result("blocked", "cpa_grant_expired")
+        res = self.grant_result(facts, new)
+        if res["reason"] == "cpa_grant_rejected":
+            return self.revoke(rec, "pool")
+        if res["status"] != "ok":
+            return res
+        # A nova chave fica pendente até provar o catálogo e a identidade final.
+        self.probe([])
+        pool = rec["pool"]
+        if self.shared(pool):
+            # O emissor só retira a anterior depois desta prova. Sem confirmação fica pendente.
+            renewal = (rec.get("pending") or {}).get("renewal", "")
+            data = self.issuer_call(self.cfg["grants"][pool], "confirm", self.renewal_args(pool, rec["grant"], renewal))
+            if (data is None or set(data) != {"version", "pool", "renewal", "state", "grant"} or data["pool"] != pool
+                    or data["renewal"] != renewal or data["state"] != "confirmed" or data["grant"] != new["grant"]):
+                return result("uncertain", "cpa_renewal_unconfirmed")
+            new["renewals"] = int(rec.get("renewals", 0)) + 1
+            new["source"] = "issuer"
+        self.grants[self.req["name"]] = new
+        self.save_grants()
+        return result("ok", "cpa_grant_renewed", expiresAt=new["expiresAt"], grant=new["grant"],
+                      previous=rec["grant"], http=res["evidence"]["http"], models=res["evidence"]["models"])
+
+    def renew_grant(self):
+        """Renova antes do fim a autorização registada desta geração, só por reconciliação verificada.
+
+        Nunca faz a primeira emissão, nunca renova depois de uma revogação e nunca repete uma
+        emissão cujo resultado não ficou confirmado.
+        """
+        pool = self.profile["cpa"]
+        url = self.cfg["pools"].get(pool)
+        issuer = self.cfg["grants"].get(pool)
+        if url is None:
+            return result("blocked", "cpa_pool_unapproved")
+        if issuer is None:
+            return result("blocked", "cpa_grant_unapproved")
+        if self.shared(pool):
+            # A identidade é provada antes de consultar o emissor, que a compara com a da emissão.
+            self.probe([])
+            stop = self.sync_grant(issuer, pool)
+            if stop is not None:
+                return stop
+            if self.issuer_down:
+                return result("blocked", "cpa_grant_state_unavailable")
+        rec, _ = self.grant_record(pool)
+        if rec is None:
+            return result("blocked", "cpa_renewal_no_grant")
+        if rec.get("revoked"):
+            return result("blocked", "cpa_grant_revoked", grant=rec["grant"])
+        if self.live_orphan(rec):
+            orphan = rec["orphan"]
+            if self.shared(pool) and match(RENEWAL_ID, orphan.get("renewal")):
+                # Uma revogação anterior sem resposta repete-se. Nunca há nova emissão no mesmo ciclo.
+                return self.orphan(rec, orphan["grant"], orphan["renewal"], orphan["expiresAt"])
+            return result("blocked", "cpa_renewal_orphaned", grant=rec["orphan"]["grant"])
+        if (rec.get("pending") or {}).get("stage") == "foreign":
+            return result("blocked", "cpa_renewal_pending")
+        if rec.get("orphan"):
+            rec.pop("orphan")
+            self.save_grants()
+        self.probe([])
+        pending = rec.get("pending")
+        if isinstance(pending, dict) and pending.get("stage") == "issue":
+            out = self.reconcile(issuer, pool, rec, pending)
+            if out is not None:
+                return out
+        facts = self.grant_facts(url, pool, rec["fingerprint"])
+        if facts is None:
+            return result("blocked", "cpa_unreachable")
+        seen = facts.get("grant_fp", "-")
+        if seen == "insecure":
+            return result("blocked", "state_insecure")
+        pending = rec.get("pending")
+        if isinstance(pending, dict) and pending.get("stage") == "install":
+            nxt = pending["next"]
+            if seen == nxt["fingerprint"]:
+                return self.promote(rec, nxt, self.grant_facts(url, pool, nxt["fingerprint"]))
+            if seen == rec["fingerprint"]:
+                # A chave nova não chegou ao destino e não foi guardada aqui. Não se volta a pedir.
+                return self.orphan(rec, nxt["grant"], pending["renewal"], nxt["expiresAt"])
+            return result("blocked", "cpa_grant_unrecognized")
+        if seen != rec["fingerprint"]:
+            return result("blocked", "cpa_grant_missing" if seen in ("", "-") else "cpa_grant_unrecognized")
+        now = self.world.now()
+        expires = parse_stamp(rec.get("expiresAt"))
+        if expires is None or expires <= now:
+            return result("blocked", "cpa_grant_expired")
+        current = self.grant_result(facts, rec)
+        if current["reason"] == "cpa_grant_rejected":
+            # O pool recusa uma chave ainda no prazo: tratada como revogada. Não se renova.
+            return self.revoke(rec, "pool")
+        if current["status"] != "ok":
+            return current
+        before = self.cfg["renewBefore"].get(pool, RENEW_BEFORE)
+        if expires - now > dt.timedelta(seconds=before):
+            return result("ok", "cpa_grant_current", expiresAt=rec["expiresAt"], grant=rec["grant"])
+        attempt = int(rec.get("attempts", 0)) + 1
+        renewal = "rn-" + hashlib.sha256("\n".join(
+            [self.req["name"], str(self.req["generation"]), rec["grant"], self.req["requestId"], str(attempt)]
+        ).encode()).hexdigest()[:32]
+        self.intent("cpaRenew")
+        # Registar antes de pedir: uma resposta perdida deixa a renovação identificável.
+        rec["attempts"] = attempt
+        rec["pending"] = {"stage": "issue", "renewal": renewal, "requestId": self.req["requestId"], "at": stamp(now)}
+        self.save_grants()
+        data = self.ask_issuer(issuer, "renew", pool, rec, renewal)
+        if data is None:
+            return result("uncertain", "cpa_renewal_unconfirmed")
+        if data["state"] == "revoked":
+            return self.revoke(rec, "issuer")
+        if data["state"] == "refused":
+            rec.pop("pending")
+            self.save_grants()
+            return result("blocked", "cpa_renewal_refused")
+        key = data["key"]
+        new_expires = parse_stamp(data["expiresAt"])
+        fingerprint = hashlib.sha256(key.encode()).hexdigest()
+        if (data["grant"] == rec["grant"] or fingerprint == rec["fingerprint"] or new_expires <= expires
+                or not now + dt.timedelta(seconds=GRANT_MIN_LEFT) < new_expires <= now + dt.timedelta(seconds=GRANT_MAX_TTL)):
+            # Foi emitida uma chave fora do contrato. Não se entrega e não se pede outra.
+            grant, key, data = data["grant"], None, None
+            self.orphan(rec, grant, renewal, stamp(max(new_expires, now + dt.timedelta(seconds=GRANT_MAX_TTL))))
+            return result("blocked", "cpa_renewal_invalid", grant=grant)
+        nxt = {"generation": rec["generation"], "environmentId": rec["environmentId"],
+               "externalId": rec["externalId"], "pool": pool, "grant": data["grant"], "fingerprint": fingerprint,
+               "endpoint": rec["endpoint"], "expiresAt": stamp(new_expires), "issuedBy": self.req["requestId"],
+               "at": stamp(now)}
+        data = None
+        rec["pending"] = {"stage": "install", "renewal": renewal, "requestId": self.req["requestId"],
+                          "at": stamp(now), "next": nxt}
+        self.save_grants()
+        code, out = self.remote.run(["cpa-grant-install", pool, rec["fingerprint"]], APPLY_TIMEOUT, secret=key)
+        key = None
+        if code is None:
+            return result("uncertain", "cpa_renewal_unconfirmed")
+        try:
+            done = parse_facts(out)
+        except Stop:
+            return result("uncertain", "cpa_renewal_unconfirmed")
+        if done.get("grant") != "ok":
+            failed = self.orphan(rec, nxt["grant"], renewal, nxt["expiresAt"])
+            if done.get("grant") == "insecure":
+                return result("blocked", "state_insecure")
+            return result("blocked", "cpa_grant_install_failed", grant=failed["evidence"]["grant"])
+        if done.get("grant_fp") != nxt["fingerprint"]:
+            return result("uncertain", "cpa_renewal_unconfirmed")
+        return self.promote(rec, nxt, self.grant_facts(url, pool, nxt["fingerprint"]))
+
+    def desktop(self):
+        d = self.cfg["desktop"]
+        if d is None:
+            return result("blocked", "desktop_unapproved")
+        try:
+            code, out = self.world.tool(d["token"], [])
+        except Stop as stop:
+            return result(stop.status, stop.reason)
+        token = out.decode("utf-8", "replace").strip() if code == 0 else ""
+        if not token or len(token) > 8192 or any(c.isspace() for c in token):
+            return result("blocked", "desktop_token_unavailable")
+        target = self.req["environmentId"]
+        try:
+            with self.world.mcp(d["mcpUrl"], token) as client:
+                own = client.call("t3_environment_read", {})
+                if own.get("environmentId") != d["environmentId"]:
+                    return result("blocked", "desktop_identity_mismatch")
+                if target == d["environmentId"]:
+                    return result("ok", "desktop_local", desktop=d["environmentId"])
+                seen = client.call("t3_environment_read", {"environmentId": target})
+        except McpError as e:
+            reason = {"client_rejected": "desktop_rejected", "link_missing": "desktop_link_missing"}.get(e.code, "desktop_error")
+            return result("blocked", reason)
+        except Unreachable:
+            return result("blocked", "desktop_unreachable")
+        finally:
+            token = None
+        if seen.get("environmentId") != target:
+            return result("blocked", "desktop_link_mismatch")
+        return result("ok", "desktop_linked", desktop=d["environmentId"], read="authenticated")
+
+    # -- orquestração
+
+    def intent(self, name):
+        self.receipt.setdefault("applied", []).append({"requirement": name, "at": stamp(self.world.now())})
+        self.save()
+
+    def run(self):
+        results = self.receipt["requirements"]
+        flags = self.flags()
+        facts = self.probe(flags)
+        # Configuração: só com identidade provada e autorização explícita na política privada.
+        grant = self.entry.get("cpaAuth") == "grant"
+        if "agentHome" in self.needed:
+            ah = self.agent_home(facts)
+            if ah["reason"] == "agent_home_missing" and self.cfg["apply"]["agentHomeInstall"]:
+                failure = self.install_agent_home()
+                if failure:
+                    results["agentHome"] = failure
+                facts = self.probe(flags)
+            elif ah["status"] != "ok" and ah["reason"] in ("revision_mismatch",) and self.cfg["apply"]["agentHome"]:
+                failure = self.apply_agent_home()
+                if failure:
+                    results["agentHome"] = failure
+                facts = self.probe(flags)
+        # Com autorização limitada nunca corre `harness add`, que copiaria a chave do pool.
+        if "cpa" in self.needed and "agentHome" not in results and not grant:
+            res, missing = self.cpa_status(facts)
+            if missing and self.cfg["apply"]["cpa"]:
+                failure = self.apply_cpa(missing)
+                if failure:
+                    results["cpa"] = failure
+                facts = self.probe(flags)
+        for name in self.needed:
+            if name in results:
+                continue
+            if name == "agentHome":
+                results[name] = self.agent_home(facts)
+            elif name == "transport":
+                results[name] = self.transport(facts)
+            elif name == "cpa" and grant:
+                results[name] = (result("blocked", "agent_home_blocked") if results.get("agentHome", {}).get("status", "ok") != "ok"
+                                 else self.cpa_grant())
+            elif name == "cpa":
+                res, _ = self.cpa_status(facts)
+                results[name] = self.cpa_reach(res) if res["status"] == "ok" else res
+            else:
+                results[name] = self.desktop()
+        # Prova final: o mesmo arranque e o mesmo ambiente depois de todas as verificações.
+        self.probe([])
+
+    def audit(self):
+        """Só leituras. Prova a identidade antes de sondar outro requisito e nunca configura."""
+        self.probe([])
+        facts = self.probe(self.flags())
+        checks = {"identity": result("ok", "identity_verified"),
+                  "marker": result("blocked", "marker_missing") if self.marker_missing
+                  else result("ok", "marker_verified")}
+        for name in self.needed:
+            if name == "agentHome":
+                checks[name] = self.agent_home(facts)
+            elif name == "transport":
+                checks[name] = self.transport(facts)
+            elif name == "cpa" and self.entry.get("cpaAuth") == "grant":
+                checks[name] = self.cpa_grant(effects=False)
+            elif name == "cpa":
+                res, _ = self.cpa_status(facts)
+                checks[name] = self.cpa_reach(res) if res["status"] == "ok" else res
+            else:
+                checks[name] = self.desktop()
+        # O mesmo arranque e o mesmo ambiente no fim. Caso contrário nenhuma verificação conta.
+        self.probe([])
+        return {k: {"status": v["status"], "reason": v["reason"]} for k, v in checks.items()}
+
+
+def result(status, reason, **evidence):
+    return {"status": status, "reason": reason, "evidence": evidence}
+
+
+def lst(value):
+    return value if isinstance(value, list) else []
+
+
+def tailnet(data):
+    suffix = data.get("MagicDNSSuffix") or (data.get("CurrentTailnet") or {}).get("MagicDNSSuffix") or ""
+    return str(suffix).rstrip(".").lower()
+
+
+def stamp(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_stamp(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
+        return None
+    try:
+        return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def overall(needed, results):
+    status, reason = "ok", "verified"
+    for name in ["identity"] + list(needed):
+        r = results.get(name)
+        if r is None:
+            r = result("blocked", "proof_missing")
+        if SEVERITY[r["status"]] > SEVERITY[status]:
+            status, reason = r["status"], r["reason"]
+    return status, reason
+
+
+# ---------------------------------------------------------------- estado
+
+
+@contextlib.contextmanager
+def machine_lock(state, name, world):
+    locks = private_dir(state / "locks", create=True)
+    fd = os.open(locks / (name + ".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise Stop("blocked", "busy") from None
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_private(path, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, sort_keys=True, indent=1)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def read_state(path):
+    try:
+        return unique_json(read_private(path, MAX_CONFIG).decode("utf-8"))
+    except Stop as stop:
+        if stop.reason == "not_configured":
+            return None
+        raise Stop("blocked", "state_insecure") from None
+    except (UnicodeDecodeError, ValueError):
+        raise Stop("blocked", "state_invalid") from None
+
+
+def request_digest(req):
+    return hashlib.sha256(json.dumps(req, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def source(req, cfg):
+    """Escolhe a entrada fixa da mesma geração ou, sem ela, o modelo de provisionamento do nome."""
+    entry, template = cfg["machines"].get(req["name"]), cfg["provision"].get(req["name"])
+    if entry is not None and (entry["generation"] == req["generation"] or template is None):
+        return entry, None
+    check(template is not None, "blocked", "machine_unapproved")
+    check(template["provider"] == req["provider"], "blocked", "provider_mismatch")
+    # Uma tarefa Codex termina com o turno. Não há destino para verificar depois de criado.
+    check(req["provider"] in PROVISION_PROVIDERS, "blocked", "integration_turn_scoped")
+    return None, template
+
+
+def admitted_entry(req, template, admitted):
+    """A entrada de uma geração criada a partir do modelo: fixada na admissão ou por admitir."""
+    a = admitted.get(req["name"])
+    check(a is None or isinstance(a, dict) and integer(a.get("generation")), "blocked", "state_invalid")
+    check(a is None or a["generation"] <= req["generation"], "blocked", "stale_generation")
+    transport = dict(template["transport"]) if template["transport"] else None
+    if a is not None and a["generation"] == req["generation"]:
+        if transport is not None and not transport["address"]:
+            transport["address"] = a.get("address", "")
+        return {"provider": a["provider"], "generation": a["generation"], "externalId": a["externalId"],
+                "environmentId": a["environmentId"], "machine": a["machine"], "route": template["route"],
+                "transport": transport, "cpaAuth": template["cpaAuth"], "cpaRenew": template["cpaRenew"]}
+    return {"provider": template["provider"], "generation": req["generation"], "externalId": req["externalId"],
+            "environmentId": req["environmentId"], "machine": "", "route": template["route"],
+            "transport": transport, "cpaAuth": template["cpaAuth"], "cpaRenew": template["cpaRenew"], "admitting": True}
+
+
+def preflight(req, world):
+    """Sem efeitos e sem contactar o destino: confirma que a política consegue provar o perfil
+    numa máquina com este nome e geração antes de o Fleet a criar."""
+    needed = requirements(req["profile"])
+    check(needed, "failed", "no_requirements")
+    cfg = load_config(world.config_home)
+    check(req["provider"] in PROVISION_PROVIDERS, "blocked", "integration_turn_scoped")
+    entry, template = source(req, cfg)
+    spec = entry or template
+    check(spec["provider"] == req["provider"], "blocked", "provider_mismatch")
+    check(entry is None or entry["generation"] == req["generation"], "blocked", "generation_mismatch")
+    if world.state_home.exists():
+        state = private_dir(world.state_home)
+        gens = read_state(state / "generations.json") or {}
+        admitted = read_state(state / "admitted.json") or {}
+        check(isinstance(gens, dict) and isinstance(admitted, dict), "blocked", "state_invalid")
+        check(gens.get(req["name"], 0) <= req["generation"], "blocked", "stale_generation")
+        if template is not None:
+            admitted_entry(req, template, admitted)
+    if spec["route"]["kind"] == "exec":
+        world.pinned(spec["route"])
+    for name in needed:
+        if name == "agentHome" and cfg["apply"]["agentHomeInstall"]:
+            # Uma instalação só pode trazer a revisão do perfil.
+            check(cfg["distribution"] is not None, "blocked", "distribution_unapproved")
+            check(cfg["distribution"]["revision"] == req["profile"]["revision"], "blocked",
+                  "distribution_revision_mismatch")
+        if name == "transport":
+            check(spec["transport"] is not None, "blocked", "transport_unapproved")
+            check(cfg["tailscale"] is not None, "blocked", "transport_tool_unapproved")
+            world.pinned(cfg["tailscale"])
+        elif name == "cpa":
+            check(req["profile"]["cpa"] in cfg["pools"], "blocked", "cpa_pool_unapproved")
+            check(any(a in CPA_CLIENTS for a in req["profile"]["agents"]), "blocked", "cpa_no_clients")
+            if spec["cpaAuth"] == "grant":
+                issuer = cfg["grants"].get(req["profile"]["cpa"])
+                check(issuer is not None, "blocked", "cpa_grant_unapproved")
+                check(cfg["apply"]["cpaGrant"], "blocked", "cpa_grant_not_allowed")
+                world.pinned(issuer)
+        elif name == "desktop":
+            check(cfg["desktop"] is not None, "blocked", "desktop_unapproved")
+            world.pinned(cfg["desktop"]["token"])
+            # Um ambiente novo ainda não está ligado ao Desktop e o verificador não emparelha.
+            check(template is None or template["desktopPairing"] == "operator", "blocked",
+                  "desktop_pairing_unavailable")
+    return {"version": VERSION, "status": "ok", "reason": "preflight_ready", "verified": False}
+
+
+def audit(req, world):
+    """Diagnóstico só de leitura de uma máquina própria antes da adoção.
+
+    Exige a entrada fixa e completa em `machines`, recusa divergências antes de sondar outros
+    requisitos e aceita a falta de marcador, que assinala. Não admite, não configura e não
+    escreve estado, recibos nem bloqueios. Nunca devolve `verified: true`.
+    """
+    needed = requirements(req["profile"])
+    check(needed, "failed", "no_requirements")
+    check(req["provider"] in AUDIT_PROVIDERS, "failed", "audit_unsupported")
+    cfg = load_config(world.config_home)
+    entry = cfg["machines"].get(req["name"])
+    # Sem admissão pelo modelo: só uma identidade já fixada pelo operador.
+    check(entry is not None, "blocked", "machine_unapproved")
+    check(entry["provider"] == req["provider"], "blocked", "provider_mismatch")
+    check(entry["generation"] == req["generation"], "blocked", "generation_mismatch")
+    check(entry["externalId"] == req["externalId"], "blocked", "identity_mismatch")
+    check(entry["environmentId"] == req["environmentId"], "blocked", "environment_mismatch")
+    check(entry["machine"], "blocked", "identity_unpinned")
+    if req["target"] and entry["route"]["kind"] == "ssh":
+        check(req["target"] == entry["route"]["target"], "blocked", "target_mismatch")
+    grants = {}
+    if world.state_home.exists():
+        state = private_dir(world.state_home)
+        gens = read_state(state / "generations.json") or {}
+        check(isinstance(gens, dict), "blocked", "state_invalid")
+        check(gens.get(req["name"], 0) <= req["generation"], "blocked", "stale_generation")
+        grants = read_state(state / "grants.json") or {}
+        check(isinstance(grants, dict), "blocked", "state_invalid")
+
+    def read_only():
+        raise RuntimeError("audit_write")
+
+    verifier = Verifier(req, cfg, entry, world, {"requirements": {}}, read_only, audit=True,
+                        grants=grants, save_grants=read_only)
+    checks = verifier.audit()
+    return {"version": VERSION, "status": "blocked", "reason": "audit_only", "verified": False, "checks": checks}
+
+
+def renew(req, world):
+    """Renovação automática da autorização CPA de uma máquina adotada, pedida pelo gestor Fleet.
+
+    Opt-in em três sítios: `apply.cpaRenew`, `cpaRenew` na máquina ou no modelo e a lista do gestor.
+    Só renova uma autorização emitida e registada aqui para a mesma geração, ambiente e pool.
+    """
+    check(req["profile"]["cpa"] != "", "failed", "no_requirements")
+    cfg = load_config(world.config_home)
+    check(cfg["apply"]["cpaRenew"], "blocked", "cpa_renewal_not_allowed")
+    # Com o estado no emissor, um coordenador novo retoma sem estado local, depois de provar a identidade.
+    shared = cfg["grantState"].get(req["profile"]["cpa"]) == "issuer"
+    entry, template = source(req, cfg)
+    spec = entry or template
+    check(spec["provider"] == req["provider"], "blocked", "provider_mismatch")
+    check(spec["cpaAuth"] == "grant", "blocked", "cpa_renewal_unsupported")
+    check(spec["cpaRenew"], "blocked", "cpa_renewal_unapproved")
+    if req["target"] and spec["route"]["kind"] == "ssh" and req["provider"] == "ssh":
+        check(req["target"] == spec["route"]["target"], "blocked", "target_mismatch")
+    # Sem estado não há autorização registada a renovar. Nunca cria a primeira.
+    check(shared or world.state_home.exists(), "blocked", "cpa_renewal_no_grant")
+    state = private_dir(world.state_home, create=shared)
+    receipts = private_dir(state / "receipts", create=True)
+    with machine_lock(state, req["name"], world):
+        gens_path, admitted_path = state / "generations.json", state / "admitted.json"
+        gens = read_state(gens_path) or {}
+        check(isinstance(gens, dict), "blocked", "state_invalid")
+        check(gens.get(req["name"], 0) <= req["generation"], "blocked", "stale_generation")
+        resume = shared and gens.get(req["name"], 0) < req["generation"]
+        check(resume or gens.get(req["name"], 0) == req["generation"], "blocked", "not_adopted")
+        admitted = {}
+        if template is not None:
+            admitted = read_state(admitted_path) or {}
+            check(isinstance(admitted, dict), "blocked", "state_invalid")
+            entry = admitted_entry(req, template, admitted)
+            # Retomar exige a mesma admissão independente da primeira integração.
+            check(resume or not entry.get("admitting"), "blocked", "not_adopted")
+        path = receipts / (req["requestId"] + ".json")
+        previous = read_state(path)
+        fingerprint = request_digest(req)
+        if previous is not None:
+            # O mesmo pedido nunca volta a ter efeitos: devolve o que ficou registado.
+            check(previous.get("request") == fingerprint and previous.get("action") == "cpa-renew",
+                  "failed", "request_conflict")
+            check(isinstance(previous.get("reply"), dict), "uncertain", "cpa_renewal_unconfirmed")
+            return previous["reply"], previous
+        receipt = {"version": 1, "action": "cpa-renew", "requestId": req["requestId"], "request": fingerprint,
+                   "name": req["name"], "generation": req["generation"], "provider": req["provider"],
+                   "requirements": {}, "attempt": 1, "startedAt": stamp(world.now())}
+        save = lambda: write_private(path, receipt)  # noqa: E731
+        save()
+        grants_path = state / "grants.json"
+        grants = read_state(grants_path) or {}
+        check(isinstance(grants, dict), "blocked", "state_invalid")
+        verifier = Verifier(req, cfg, entry, world, receipt, save, grants=grants,
+                            save_grants=lambda: write_private(grants_path, grants))
+        try:
+            res = verifier.renew_grant()
+            if res["reason"] == "cpa_grant_current":
+                # promote já fez a prova final antes de substituir o registo.
+                verifier.probe([])
+        except Stop as stop:
+            res = result(stop.status, stop.reason)
+        receipt["requirements"]["cpa"] = res
+        reply = {"version": VERSION, "status": res["status"], "reason": res["reason"], "verified": res["status"] == "ok"}
+        if res["status"] == "ok":
+            reply.update(externalId=req["externalId"], environmentId=req["environmentId"], bootId=req["bootId"],
+                         expiresAt=res["evidence"]["expiresAt"])
+        receipt.update(status=res["status"], reason=res["reason"], reply=reply, finishedAt=stamp(world.now()))
+        save()
+        if resume and res["status"] == "ok" and (grants.get(req["name"]) or {}).get("generation") == req["generation"]:
+            # Identidade provada e estado do emissor coincidente: este coordenador adota a geração.
+            gens[req["name"]] = req["generation"]
+            write_private(gens_path, gens)
+            if template is not None:
+                admitted[req["name"]] = {
+                    "provider": entry["provider"], "generation": req["generation"],
+                    "externalId": entry["externalId"], "environmentId": entry["environmentId"],
+                    "machine": entry["machine"], "address": "", "admittedBy": "issuer:" + req["requestId"],
+                    "at": stamp(world.now())}
+                write_private(admitted_path, admitted)
+    return reply, receipt
+
+
+def handle(raw, world):
+    """Devolve (resposta, recibo). O recibo guarda a prova separada de cada requisito."""
+    req = parse_request(raw)
+    if req["action"] == "preflight":
+        return preflight(req, world), None
+    if req["action"] == "audit":
+        return audit(req, world), None
+    if req["action"] == "cpa-renew":
+        return renew(req, world)
+    needed = requirements(req["profile"])
+    check(needed, "failed", "no_requirements")
+    cfg = load_config(world.config_home)
+    entry, template = source(req, cfg)
+    route = (entry or template)["route"]
+    if req["target"] and route["kind"] == "ssh" and req["provider"] == "ssh":
+        check(req["target"] == route["target"], "blocked", "target_mismatch")
+    state = private_dir(world.state_home, create=True)
+    receipts = private_dir(state / "receipts", create=True)
+    with machine_lock(state, req["name"], world):
+        gens_path = state / "generations.json"
+        gens = read_state(gens_path) or {}
+        check(isinstance(gens, dict), "blocked", "state_invalid")
+        check(gens.get(req["name"], 0) <= req["generation"], "blocked", "stale_generation")
+        admitted_path = state / "admitted.json"
+        admitted = {}
+        if template is not None:
+            admitted = read_state(admitted_path) or {}
+            check(isinstance(admitted, dict), "blocked", "state_invalid")
+            entry = admitted_entry(req, template, admitted)
+        path = receipts / (req["requestId"] + ".json")
+        previous = read_state(path)
+        fingerprint = request_digest(req)
+        if previous is not None and previous.get("request") != fingerprint:
+            raise Stop("failed", "request_conflict")
+        receipt = {"version": 1, "requestId": req["requestId"], "request": fingerprint, "name": req["name"],
+                   "generation": req["generation"], "provider": req["provider"], "requirements": {},
+                   "attempt": (previous or {}).get("attempt", 0) + 1, "startedAt": stamp(world.now())}
+        if previous and previous.get("applied"):
+            receipt["applied"] = previous["applied"]
+        save = lambda: write_private(path, receipt)  # noqa: E731
+        save()
+        grants_path = state / "grants.json"
+        grants = read_state(grants_path) or {}
+        check(isinstance(grants, dict), "blocked", "state_invalid")
+        verifier = Verifier(req, cfg, entry, world, receipt, save, grants=grants,
+                            save_grants=lambda: write_private(grants_path, grants))
+        try:
+            verifier.run()
+        except Stop as stop:
+            receipt["requirements"].setdefault("identity", result(stop.status, stop.reason))
+            if receipt["requirements"]["identity"]["status"] == "ok":
+                receipt["requirements"]["continuity"] = result(stop.status, stop.reason)
+        status, reason = overall(needed, receipt["requirements"])
+        if "continuity" in receipt["requirements"]:
+            status, reason = receipt["requirements"]["continuity"]["status"], receipt["requirements"]["continuity"]["reason"]
+            if SEVERITY[status] < SEVERITY["blocked"]:
+                status = "blocked"
+        receipt.update(status=status, reason=reason, finishedAt=stamp(world.now()))
+        save()
+        if receipt["requirements"].get("identity", {}).get("status") == "ok":
+            gens[req["name"]] = max(gens.get(req["name"], 0), req["generation"])
+            write_private(gens_path, gens)
+            if template is not None:
+                transport = receipt["requirements"].get("transport", {})
+                previous = admitted.get(req["name"]) or {}
+                address = previous.get("address", "") if previous.get("generation") == req["generation"] else ""
+                if entry["transport"] is not None and transport.get("status") == "ok":
+                    address = entry["transport"]["address"]
+                admitted[req["name"]] = {
+                    "provider": entry["provider"], "generation": req["generation"],
+                    "externalId": entry["externalId"], "environmentId": entry["environmentId"],
+                    "machine": entry["machine"], "address": address,
+                    "admittedBy": previous.get("admittedBy") if previous.get("generation") == req["generation"]
+                    else req["requestId"],
+                    "at": previous.get("at") if previous.get("generation") == req["generation"] else stamp(world.now())}
+                write_private(admitted_path, admitted)
+    reply = {"version": VERSION, "status": status, "reason": reason, "verified": status == "ok"}
+    if status == "ok":
+        reply.update(externalId=req["externalId"], environmentId=req["environmentId"], bootId=req["bootId"])
+    return reply, receipt
+
+
+def valid_checks(checks):
+    return isinstance(checks, dict) and set(checks) <= set(AUDIT_CHECKS) and all(
+        isinstance(c, dict) and set(c) == {"status", "reason"} and c["status"] in EXIT
+        and match(REASON, c["reason"]) for c in checks.values())
+
+
+def emit(stdout, reply):
+    if not match(REASON, reply.get("reason", "")) or "checks" in reply and not (
+            reply["reason"] == "audit_only" and reply["verified"] is False and valid_checks(reply["checks"])):
+        reply = {"version": VERSION, "status": "failed", "reason": "internal_error", "verified": False}
+    line = json.dumps(reply, separators=(",", ":"))
+    assert len(line) < MAX_REPLY
+    stdout.write(line + "\n")
+    stdout.flush()
+    return EXIT[reply["status"]] if reply["status"] != "failed" or reply["reason"] not in (
+        "invalid_request", "invalid_profile", "no_requirements", "audit_unsupported") else 2
+
+
+def main(argv=None, stdin=None, stdout=None, world=None):
+    os.umask(0o077)
+    stdout = stdout or sys.stdout
+    try:
+        world = world or World()
+        raw = (stdin or sys.stdin.buffer).read(MAX_INPUT + 1)
+        reply, _ = handle(raw, world)
+    except Stop as stop:
+        reply = {"version": VERSION, "status": stop.status, "reason": stop.reason, "verified": False}
+    except Exception:  # noqa: BLE001 - nunca revelar detalhes internos
+        reply = {"version": VERSION, "status": "failed", "reason": "internal_error", "verified": False}
+    return emit(stdout, reply)
+
+
+def identify(name, world=None, stdout=None):
+    """Ajuda do operador: lê a impressão da máquina e o ID T3 pela rota configurada, sem efeitos."""
+    stdout = stdout or sys.stdout
+    world = world or World()
+    try:
+        check(match(NAME, name), "failed", "invalid_request")
+        entry = load_config(world.config_home)["machines"].get(name)
+        check(entry is not None, "blocked", "machine_unapproved")
+        code, out = world.remote(entry["route"]).run(["probe"], PROBE_TIMEOUT)
+        check(code is not None, "blocked", "timeout")
+        facts = parse_facts(out)
+        machine = facts.get("machine", "").strip().lower()
+        check(match(RAW_ID, machine), "blocked", "identity_unavailable")
+        report = {"name": name, "machine": digest("m1-", "fleet-integrations-v1", machine),
+                  "environmentId": facts.get("environment", "") or None,
+                  "hostExternalId": digest("h1-", "fleet-host-v1", machine)}
+    except Stop as stop:
+        report = {"status": stop.status, "reason": stop.reason}
+    stdout.write(json.dumps(report, sort_keys=True) + "\n")
+    return 0 if "machine" in report else 3
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--identify":
+        sys.exit(identify(sys.argv[2]))
+    if len(sys.argv) != 1:
+        sys.exit(emit(sys.stdout, {"version": VERSION, "status": "failed", "reason": "invalid_request", "verified": False}))
+    sys.exit(main())

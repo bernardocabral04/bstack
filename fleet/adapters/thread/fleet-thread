@@ -1,0 +1,1337 @@
+#!/usr/bin/env -S python3 -I
+"""fleet-thread: run one complete T3 thread in an approved environment.
+
+Reads one JSON request on stdin and writes one JSON result on stdout. The
+private authorisation picks the project, provider and model for an exact
+identity, and the machine and boot are proven before anything is sent. A
+detached supervisor runs `t3 thread start - --wait --json`; status is
+reconciled from the CLI result and a read-only view of `statev2.sqlite`.
+An uncertain send is never repeated.
+
+A remote environment is reached by SSH with a pinned host key. A bootstrap
+checks the digest of the fleet-thread installed there before running it, and
+that copy applies the destination's own policy, pinned by digest.
+
+This file is self-contained so the installer can copy it alone.
+
+See docs/thread.md for the contract, configuration and limits.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import errno
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from pathlib import Path
+
+VERSION = 1
+ACTIONS = ("submit", "status", "logs")
+REQUEST_FIELDS = {"version", "action", "requestId", "name", "generation",
+                  "environmentId", "externalId", "bootId"}
+IDENTITY_FIELDS = ("name", "generation", "externalId", "environmentId")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
+MAX_INPUT = 256 * 1024
+MAX_PROMPT = 128 * 1024
+MAX_FILE = 1024 * 1024
+MAX_CLI_OUTPUT = 1024 * 1024
+MAX_LOGS = 64 * 1024
+HANDSHAKE_TIMEOUT = 15
+LOCK_WAIT = 30
+CMD_TIMEOUT = 10
+# Run states seen in the project's T3 tests. Only "completed" counts as an end.
+ACTIVE_RUNS = ("running", "in_progress", "active")
+DONE_RUN = "completed"
+PROJ = "orchestration_v2_projection_"
+STATUSES = ("running", "succeeded", "failed", "uncertain", "blocked")
+# Same exit codes as fleet-compute. Results computed from the job use 0.
+EXIT = {"running": 0, "succeeded": 0, "failed": 4, "blocked": 3, "uncertain": 5}
+INVALID = ("invalid_request", "unsupported_version", "invalid_prompt", "prompt_too_large")
+REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+MACHINES = ("host", "anthropic", "openai")
+
+# --- remote transport (same SSH hardening as fleet-compute) ---
+REMOTE_PROTOCOL = 1
+REMOTE_MARK = "fleet-thread-remote=1 "
+REMOTE_REFUSALS = ("adapter_digest_mismatch", "protocol_mismatch")
+MAX_REMOTE_OUTPUT = 2 * 1024 * 1024
+SUBMIT_TIMEOUT = 90
+QUERY_TIMEOUT = 45
+TARGET_RE = re.compile(r"^(?:[a-z_][a-z0-9_.-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+HOST_KEY_RE = re.compile(
+    r"^(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa|"
+    r"sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,2}$")
+SSH_HOST_KEY = ("Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED",
+                "No matching host key", "no matching host key type")
+SSH_AUTH = ("Permission denied", "Too many authentication failures")
+SSH_CONNECT = ("Connection refused", "Connection timed out", "Could not resolve hostname",
+               "No route to host", "Network is unreachable", "Operation timed out",
+               "Name or service not known", "nodename nor servname")
+# Runs on the destination: hashes the installed fleet-thread and only executes those exact bytes.
+BOOTSTRAP = r'''import sys,hashlib,os,types
+p,d=sys.argv[1],sys.argv[2]
+s=open(p,'rb').read() if os.path.isfile(p) else b''
+if not s or hashlib.sha256(s).hexdigest()!=d:
+ sys.stdout.write('fleet-thread-remote=1 {"protocol":1,"refused":"adapter_digest_mismatch"}\n');sys.exit(3)
+m=types.ModuleType('fleet_thread');m.__file__=p;sys.modules['fleet_thread']=m
+exec(compile(s,p,'exec'),m.__dict__)
+sys.exit(m.entry(['--remote']))
+'''
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def parse_time(value) -> dt.datetime | None:
+    if not isinstance(value, str) or not 10 < len(value) < 64:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def prompt_digest(text: str) -> str:
+    return sha(text.strip().encode("utf-8", "surrogatepass"))
+
+
+class Stop(Exception):
+    """Ends the action with a fixed result. Never carries private text."""
+
+    def __init__(self, status: str, reason: str, **extra):
+        super().__init__(reason)
+        self.status, self.reason, self.extra = status, reason, extra
+
+
+class Unsent(Stop):
+    """A remote call that provably never reached fleet-thread on the destination."""
+
+
+# --- request ---------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Request:
+    action: str
+    request_id: str
+    name: str
+    generation: int
+    environment_id: str
+    external_id: str
+    boot_id: str
+    prompt: str | None
+
+    def identity(self) -> dict:
+        return {"name": self.name, "generation": self.generation,
+                "externalId": self.external_id, "environmentId": self.environment_id}
+
+
+def echo_fields(obj) -> dict:
+    """Request fields to echo back, only when they have the right type."""
+    out = {"requestId": "", "name": "", "generation": 0,
+           "environmentId": "", "externalId": "", "bootId": ""}
+    if isinstance(obj, dict):
+        for key in out:
+            value = obj.get(key)
+            if key == "generation":
+                if type(value) is int and 0 <= value <= 2**31:
+                    out[key] = value
+            elif isinstance(value, str) and TOKEN_RE.match(value):
+                out[key] = value
+    return out
+
+
+def parse_request(obj) -> Request:
+    if not isinstance(obj, dict):
+        raise Stop("failed", "invalid_request")
+    action = obj.get("action")
+    allowed = REQUEST_FIELDS | ({"argv"} if action == "submit" else set())
+    if set(obj) != allowed:
+        raise Stop("failed", "invalid_request")
+    if type(obj["version"]) is not int or obj["version"] != VERSION:
+        raise Stop("failed", "unsupported_version")
+    if action not in ACTIONS:
+        raise Stop("failed", "invalid_request")
+    for key in ("requestId", "name", "environmentId", "externalId", "bootId"):
+        if not isinstance(obj[key], str) or not TOKEN_RE.match(obj[key]):
+            raise Stop("failed", "invalid_request")
+    gen = obj["generation"]
+    if type(gen) is not int or not 1 <= gen <= 2**31:
+        raise Stop("failed", "invalid_request")
+    prompt = None
+    if action == "submit":
+        argv = obj["argv"]
+        if not isinstance(argv, list) or len(argv) != 1 or not isinstance(argv[0], str):
+            raise Stop("failed", "invalid_request")
+        prompt = argv[0]
+        if not prompt.strip() or "\x00" in prompt:
+            raise Stop("failed", "invalid_prompt")
+        try:
+            size = len(prompt.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise Stop("failed", "invalid_prompt") from None
+        if size > MAX_PROMPT:
+            raise Stop("failed", "prompt_too_large")
+    return Request(action, obj["requestId"], obj["name"], gen,
+                   obj["environmentId"], obj["externalId"], obj["bootId"], prompt)
+
+
+# --- private configuration -------------------------------------------------
+
+
+def thread_home(environ) -> Path:
+    raw = environ.get("FLEET_THREAD_HOME")
+    if raw:
+        return Path(raw)
+    base = environ.get("XDG_CONFIG_HOME") or str(Path(environ.get("HOME", "/nonexistent")) / ".config")
+    return Path(base) / "fleet" / "thread"
+
+
+def inside_worktree(path: Path) -> bool:
+    return any((parent / ".git").exists() for parent in (path, *path.parents))
+
+
+def check_private(path: Path, want_dir: bool) -> None:
+    st = os.lstat(path)
+    kind_ok = stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)
+    if not kind_ok or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise Stop("blocked", "policy_insecure")
+
+
+def ensure_home(home: Path) -> Path:
+    if not home.is_absolute():
+        raise Stop("blocked", "policy_insecure")
+    try:
+        check_private(home, want_dir=True)
+    except FileNotFoundError:
+        raise Stop("blocked", "policy_missing") from None
+    real = home.resolve()
+    if inside_worktree(real):
+        raise Stop("blocked", "policy_insecure")
+    return real
+
+
+def read_private_bytes(path: Path, missing: str, invalid: str) -> bytes:
+    try:
+        check_private(path, want_dir=False)
+    except FileNotFoundError:
+        raise Stop("blocked", missing) from None
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise Stop("blocked", invalid)
+    return data
+
+
+def policy_digest(home: Path) -> str:
+    """Digest of the destination's policy and environments, pinned by the controller."""
+    policy = read_private_bytes(home / "policy.json", "policy_missing", "policy_invalid")
+    envs = read_private_bytes(home / "environments.json", "environments_missing", "environments_invalid")
+    return sha(b"fleet-thread-policy-v1\0" + policy + b"\0" + envs)
+
+
+def self_digest() -> str:
+    return sha(Path(__file__).read_bytes())
+
+
+def read_private_json(path: Path, missing: str, invalid: str):
+    data = read_private_bytes(path, missing, invalid)
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise Stop("blocked", invalid) from None
+
+
+def parse_identity(obj) -> dict | None:
+    if not isinstance(obj, dict) or set(obj) != set(IDENTITY_FIELDS):
+        return None
+    for key in ("name", "externalId", "environmentId"):
+        if not isinstance(obj[key], str) or not TOKEN_RE.match(obj[key]):
+            return None
+    if type(obj["generation"]) is not int or not 1 <= obj["generation"] <= 2**31:
+        return None
+    return dict(obj)
+
+
+def _argv(value) -> list | None:
+    if not isinstance(value, list) or not value or len(value) > 16:
+        return None
+    if not all(isinstance(a, str) and a and "\x00" not in a for a in value):
+        return None
+    return list(value) if os.path.isabs(value[0]) else None
+
+
+def _abs_dir(value) -> str | None:
+    if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
+        return None
+    return os.path.normpath(value)
+
+
+@dataclasses.dataclass(frozen=True)
+class Grant:
+    id: str
+    identity: dict
+    project: str
+    provider: str
+    model: str
+    issued_at: dt.datetime
+    expires_at: dt.datetime
+
+
+def load_policy(home: Path) -> list:
+    obj = read_private_json(home / "policy.json", "policy_missing", "policy_invalid")
+    if not isinstance(obj, dict) or set(obj) != {"version", "grants"} or obj["version"] != VERSION:
+        raise Stop("blocked", "policy_invalid")
+    if not isinstance(obj["grants"], list):
+        raise Stop("blocked", "policy_invalid")
+    keys = {"id", "issuedAt", "expiresAt", "environment", "project", "provider", "model"}
+    grants, ids = [], set()
+    for g in obj["grants"]:
+        if not isinstance(g, dict) or set(g) != keys:
+            raise Stop("blocked", "policy_invalid")
+        ident = parse_identity(g["environment"])
+        issued, expires = parse_time(g["issuedAt"]), parse_time(g["expiresAt"])
+        project = _abs_dir(g["project"])
+        ok = (ident and issued and expires and issued < expires and project
+              and isinstance(g["id"], str) and TOKEN_RE.match(g["id"]) and g["id"] not in ids
+              and isinstance(g["provider"], str) and TOKEN_RE.match(g["provider"])
+              and isinstance(g["model"], str) and SLUG_RE.match(g["model"]))
+        if not ok:
+            raise Stop("blocked", "policy_invalid")
+        ids.add(g["id"])
+        grants.append(Grant(g["id"], ident, project, g["provider"], g["model"], issued, expires))
+    return grants
+
+
+@dataclasses.dataclass(frozen=True)
+class Environment:
+    identity: dict
+    machine: str | None = None
+    argv: list | None = None
+    base_dir: str | None = None
+    port: int | None = None
+    ssh: dict | None = None
+
+
+def parse_ssh(value) -> dict | None:
+    required = {"target", "hostKey", "adapterPath", "adapterDigest", "policyDigest"}
+    if not isinstance(value, dict) or not required <= set(value) <= required | {"sshPort", "identityFile"}:
+        return None
+    port = value.get("sshPort", 22)
+    ident_file = value.get("identityFile", "")
+    path = value["adapterPath"]
+    ok = (isinstance(value["target"], str) and TARGET_RE.match(value["target"])
+          and isinstance(value["hostKey"], str) and HOST_KEY_RE.match(value["hostKey"])
+          and isinstance(path, str) and path.startswith("/") and os.path.normpath(path) == path
+          and not re.search(r"[\x00-\x1f]", path) and len(path) <= 1024
+          and isinstance(value["adapterDigest"], str) and DIGEST_RE.match(value["adapterDigest"])
+          and isinstance(value["policyDigest"], str) and DIGEST_RE.match(value["policyDigest"])
+          and type(port) is int and 0 < port <= 65535
+          and isinstance(ident_file, str) and not re.search(r"[\s\x00-\x1f]", ident_file)
+          and (ident_file == "" or os.path.isabs(ident_file)))
+    return {**value, "sshPort": port, "identityFile": ident_file} if ok else None
+
+
+def load_environments(home: Path) -> list:
+    obj = read_private_json(home / "environments.json", "environments_missing", "environments_invalid")
+    if not isinstance(obj, dict) or set(obj) != {"version", "environments"} or obj["version"] != VERSION:
+        raise Stop("blocked", "environments_invalid")
+    if not isinstance(obj["environments"], list):
+        raise Stop("blocked", "environments_invalid")
+    out, seen = [], set()
+    for e in obj["environments"]:
+        if not isinstance(e, dict):
+            raise Stop("blocked", "environments_invalid")
+        ident = parse_identity(e.get("identity"))
+        if not ident or ident["environmentId"] in seen:
+            raise Stop("blocked", "environments_invalid")
+        if "ssh" in e:
+            ssh = parse_ssh(e["ssh"]) if set(e) == {"identity", "ssh"} else None
+            if not ssh:
+                raise Stop("blocked", "environments_invalid")
+            env = Environment(ident, ssh=ssh)
+        else:
+            keys = set(e)
+            if not {"identity", "machine", "t3"} <= keys <= {"identity", "machine", "t3", "port"}:
+                raise Stop("blocked", "environments_invalid")
+            t3 = e["t3"]
+            if not isinstance(t3, dict) or set(t3) != {"argv", "baseDir"}:
+                raise Stop("blocked", "environments_invalid")
+            argv, base = _argv(t3["argv"]), _abs_dir(t3["baseDir"])
+            port = e.get("port")
+            if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+                raise Stop("blocked", "environments_invalid")
+            if not argv or not base or e["machine"] not in MACHINES:
+                raise Stop("blocked", "environments_invalid")
+            env = Environment(ident, e["machine"], argv, base, port)
+        seen.add(ident["environmentId"])
+        out.append(env)
+    return out
+
+
+def find_environment(home: Path, environment_id_: str) -> Environment | None:
+    hits = [e for e in load_environments(home) if e.identity["environmentId"] == environment_id_]
+    return hits[0] if hits else None
+
+
+# --- T3 state (read only) --------------------------------------------------
+
+
+def state_db(base_dir: str) -> Path:
+    return Path(base_dir) / "userdata" / "statev2.sqlite"
+
+
+@contextlib.contextmanager
+def read_db(base_dir: str):
+    path = state_db(base_dir)
+    if not path.is_file():
+        raise FileNotFoundError(str(path))
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        db.execute("BEGIN")
+        yield db
+    finally:
+        db.close()
+
+
+def environment_id(base_dir: str) -> str | None:
+    path = Path(base_dir) / "userdata" / "environment-id"
+    try:
+        data = path.read_bytes()[:4096]
+    except OSError:
+        return None
+    try:
+        value = data.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    return value or None
+
+
+def project_id(db, workspace: str) -> str | None:
+    rows = db.execute("select project_id, workspace_root from projection_projects").fetchall()
+    hits = [pid for pid, root in rows if isinstance(root, str) and os.path.normpath(root) == workspace]
+    return hits[0] if len(hits) == 1 else None
+
+
+def project_threads(db, pid: str) -> list:
+    return [r[0] for r in db.execute(
+        "select thread_id from " + PROJ + "threads where project_id=? order by rowid", (pid,))]
+
+
+def thread_row(db, tid: str):
+    return db.execute(
+        "select project_id, provider_instance_id from " + PROJ + "threads where thread_id=?", (tid,)
+    ).fetchone()
+
+
+def first_user_text(db, tid: str):
+    row = db.execute(
+        "select json_extract(payload_json,'$.text') from " + PROJ + "messages "
+        "where thread_id=? and role='user' order by rowid limit 1", (tid,)).fetchone()
+    return row[0] if row and isinstance(row[0], str) else None
+
+
+def runs(db, tid: str) -> list:
+    return [r[0] for r in db.execute(
+        "select status from " + PROJ + "runs where thread_id=? order by ordinal", (tid,))]
+
+
+def streaming(db, tid: str) -> bool:
+    return db.execute("select 1 from " + PROJ + "messages where thread_id=? and streaming!=0 limit 1",
+                      (tid,)).fetchone() is not None
+
+
+def transcript(db, tid: str) -> str:
+    lines = []
+    for role, text in db.execute(
+            "select role, json_extract(payload_json,'$.text') from " + PROJ + "messages "
+            "where thread_id=? order by rowid", (tid,)):
+        if isinstance(text, str):
+            lines.append(f"[{role}] {text}")
+    data = "\n".join(lines).encode("utf-8", "replace")
+    if len(data) > MAX_LOGS:
+        data = data[-MAX_LOGS:]
+    return data.decode("utf-8", "ignore")
+
+
+def provider_disabled(base_dir: str, provider: str) -> bool:
+    """True only when settings.json explicitly disables the provider instance."""
+    path = Path(base_dir) / "userdata" / "settings.json"
+    try:
+        data = json.loads(path.read_bytes()[:MAX_FILE])
+    except (OSError, ValueError):
+        return False
+    inst = data.get("providerInstances") if isinstance(data, dict) else None
+    entry = inst.get(provider) if isinstance(inst, dict) else None
+    return isinstance(entry, dict) and entry.get("enabled") is False
+
+
+def server_answers(port: int) -> bool:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", "/")
+        return conn.getresponse().status == 200
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
+# --- machine identity (same derivation as fleet-compute and fleet-host) ----
+
+
+def _quiet(argv) -> str:
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=CMD_TIMEOUT,
+                              check=False, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def _first_file(*paths) -> str:
+    """Exact content, newline included, because the OpenAI digest includes it."""
+    for path in paths:
+        try:
+            with open(path, newline="") as handle:
+                return handle.read(128)
+        except OSError:
+            continue
+    return ""
+
+
+def machine_facts() -> dict:
+    """Raw machine and boot identifiers. Only digests leave this function's callers."""
+    if sys.platform == "darwin":
+        found = re.search(r'"IOPlatformUUID" = "([^"]+)"',
+                          _quiet(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]))
+        machine = found.group(1) if found else ""
+        boot = _quiet(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
+    else:
+        machine = _first_file("/etc/machine-id", "/var/lib/dbus/machine-id")
+        boot = _first_file("/proc/sys/kernel/random/boot_id")
+    return {"machine": machine, "boot": boot}
+
+
+def id_digest(prefix: str, *parts: str) -> str:
+    return prefix + sha("\0".join(parts).encode())[:32]
+
+
+def provider_sessions() -> set:
+    """Digests of CLAUDE_CODE_REMOTE_SESSION_ID in this user's processes."""
+    found, uid = set(), os.geteuid()
+    try:
+        pids = [x for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as handle:
+                data = handle.read(1 << 20)
+        except OSError:
+            continue
+        env = dict(item.split(b"=", 1) for item in data.split(b"\0") if b"=" in item)
+        session = env.get(b"CLAUDE_CODE_REMOTE_SESSION_ID", b"")
+        if env.get(b"CLAUDE_CODE_REMOTE") == b"true" and session:
+            found.add(sha(session))
+    return found
+
+
+def identify(kind: str, external_id: str) -> dict:
+    """externalId and bootId of this machine, as fleet-compute's agent derives them."""
+    facts = machine_facts()
+    machine = str(facts.get("machine", "")).strip().lower()
+    raw_boot = str(facts.get("boot", ""))
+    boot = raw_boot.strip().lower()
+    if len(machine) < 16 or not re.fullmatch(r"[0-9a-f-]+", machine) or not boot:
+        raise Stop("blocked", "identity_unavailable")
+    if kind == "host":
+        return {"externalId": id_digest("h1-", "fleet-host-v1", machine),
+                "bootId": id_digest("b1-", "fleet-boot-v1", machine, boot)}
+    if kind == "anthropic":
+        sessions = provider_sessions()
+        if len(sessions) != 1:
+            raise Stop("blocked", "provider_identity_ambiguous" if sessions else "provider_identity_unavailable")
+        return {"externalId": "ant-" + sessions.pop()[:32], "bootId": boot}
+    if kind == "openai":
+        # The Codex task UUID is not visible in the VM. The operator pins it in the identity.
+        return {"externalId": external_id, "bootId": sha(raw_boot.encode())}
+    raise Stop("blocked", "environments_invalid")
+
+
+def minimal_env() -> dict:
+    env = {"PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+    if os.environ.get("HOME"):
+        env["HOME"] = os.environ["HOME"]
+    return env
+
+
+# --- job files -------------------------------------------------------------
+
+
+def write_json(path: Path, data: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh, separators=(",", ":"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def read_json(path: Path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        raise Stop("uncertain", "state_invalid")
+    with open(path, "rb") as fh:
+        data = fh.read(MAX_CLI_OUTPUT + 1)
+    try:
+        return json.loads(data)
+    except ValueError:
+        return None
+
+
+@contextlib.contextmanager
+def flock(path: Path, wait: float = LOCK_WAIT):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise Stop("uncertain", "busy") from None
+                time.sleep(0.05)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def supervisor_alive(job: Path) -> bool:
+    """The supervisor and its t3 child hold alive.lock for as long as either lives."""
+    try:
+        fd = os.open(job / "alive.lock", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+# --- adapter ---------------------------------------------------------------
+
+
+class Adapter:
+    def __init__(self, environ, remote: bool = False, expected_policy: str | None = None):
+        self.environ = environ
+        self.home = ensure_home(thread_home(environ))
+        self.remote = remote
+        if expected_policy is not None and policy_digest(self.home) != expected_policy:
+            raise Stop("blocked", "policy_mismatch")
+
+    def job_dir(self, req: Request) -> Path:
+        return self.home / "jobs" / sha(("fleet-thread-v1|" + req.request_id).encode())[:40]
+
+    def handle(self, req: Request) -> dict:
+        job = self.job_dir(req)
+        if req.action == "submit":
+            if (job / "record.json").is_file():
+                return self.submit(req)
+            try:
+                env = self.environment(req)
+            except Stop as stop:
+                # A submit that may already be at the destination is never reported as unsent.
+                if stop.status == "blocked" and RemoteClient.forwarded(self.home, req):
+                    raise Stop("uncertain", stop.reason) from None
+                raise
+            if env.ssh:
+                return RemoteClient(self.home).submit(env, req)
+            return self.submit(req)
+        if (job / "record.json").is_file():
+            with flock(job / "job.lock"):
+                record = read_json(job / "record.json")
+                if not record:
+                    raise Stop("failed", "unknown_request")
+                self.bind(record, req)
+                result = self.observe(job, record)
+                if req.action == "logs":
+                    result["logs"] = self.logs(record, result.get("threadId"))
+                return result
+        env = None if self.remote else find_environment(self.home, req.environment_id)
+        if env is not None and env.ssh:
+            if env.identity != req.identity():
+                raise Stop("failed", "request_conflict")
+            return RemoteClient(self.home).query(env, req)
+        raise Stop("failed", "unknown_request")
+
+    # identity and authorisation
+
+    def bind(self, record: dict, req: Request) -> None:
+        mine = {"requestId": req.request_id, "name": req.name, "generation": req.generation,
+                "environmentId": req.environment_id, "externalId": req.external_id,
+                "bootId": req.boot_id}
+        if any(record.get(k) != v for k, v in mine.items()):
+            raise Stop("failed", "request_conflict")
+        if req.prompt is not None and record.get("promptSha") != prompt_digest(req.prompt):
+            raise Stop("failed", "request_conflict")
+
+    def environment(self, req: Request) -> Environment:
+        env = find_environment(self.home, req.environment_id)
+        if env is None:
+            raise Stop("blocked", "unknown_environment")
+        if env.identity != req.identity():
+            raise Stop("blocked", "identity_mismatch")
+        if env.ssh and self.remote:
+            raise Stop("blocked", "remote_chain_refused")
+        return env
+
+    def grant(self, req: Request) -> Grant:
+        ident = req.identity()
+        matching = [g for g in load_policy(self.home) if g.identity == ident]
+        if not matching:
+            raise Stop("blocked", "no_grant")
+        at = now()
+        live = [g for g in matching if g.issued_at <= at < g.expires_at]
+        if not live:
+            future = any(g.issued_at > at for g in matching)
+            raise Stop("blocked", "grant_not_yet_valid" if future else "grant_expired")
+        if len(live) > 1:
+            raise Stop("blocked", "grant_ambiguous")
+        return live[0]
+
+    def confirm_environment(self, env: Environment, req: Request) -> None:
+        """Proves machine, boot and T3 identity before anything is sent."""
+        ident = identify(env.machine, req.external_id)
+        if ident["externalId"] != req.external_id:
+            raise Stop("blocked", "identity_mismatch")
+        if ident["bootId"] != req.boot_id:
+            raise Stop("blocked", "boot_mismatch")
+        if environment_id(env.base_dir) != req.environment_id:
+            raise Stop("blocked", "environment_mismatch")
+        if env.port is not None and not server_answers(env.port):
+            raise Stop("blocked", "t3_not_running")
+
+    # submit
+
+    def submit(self, req: Request) -> dict:
+        jobs = self.home / "jobs"
+        jobs.mkdir(mode=0o700, exist_ok=True)
+        check_private(jobs, want_dir=True)
+        job = self.job_dir(req)
+        with contextlib.suppress(FileExistsError):
+            job.mkdir(mode=0o700)
+        check_private(job, want_dir=True)
+        with flock(job / "job.lock"):
+            record = read_json(job / "record.json")
+            if record:
+                self.bind(record, req)
+                return self.observe(job, record)
+            return self.launch(job, req)
+
+    def launch(self, job: Path, req: Request) -> dict:
+        env = self.environment(req)
+        grant = self.grant(req)
+        self.confirm_environment(env, req)
+        if not os.path.isdir(grant.project):
+            raise Stop("blocked", "project_missing")
+        if provider_disabled(env.base_dir, grant.provider):
+            raise Stop("blocked", "provider_disabled")
+        try:
+            with read_db(env.base_dir) as db:
+                pid = project_id(db, grant.project)
+                if pid is None:
+                    raise Stop("blocked", "project_not_registered")
+                baseline = project_threads(db, pid)
+        except (FileNotFoundError, sqlite3.Error):
+            raise Stop("blocked", "t3_state_unreadable") from None
+        record = {
+            "version": VERSION, "requestId": req.request_id, "name": req.name,
+            "generation": req.generation, "environmentId": req.environment_id,
+            "externalId": req.external_id, "bootId": req.boot_id,
+            "promptSha": prompt_digest(req.prompt), "grantId": grant.id,
+            "project": grant.project, "projectId": pid, "provider": grant.provider,
+            "model": grant.model, "argv": env.argv, "baseDir": env.base_dir,
+            "machine": env.machine,
+            "title": "Fleet " + sha(req.request_id.encode())[:12],
+            "baseline": baseline, "phase": "prepared",
+            "createdAt": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        write_json(job / "record.json", record)
+        return self.spawn(job, record, req.prompt)
+
+    def spawn(self, job: Path, record: dict, prompt: str) -> dict:
+        try:
+            sup = subprocess.Popen(
+                [sys.executable, "-I", os.path.realpath(__file__), "--supervise", str(job)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True, env=minimal_env(), cwd="/")
+        except OSError:
+            record["phase"] = "not_sent"
+            write_json(job / "record.json", record)
+            raise Stop("failed", "launch_failed") from None
+        mark = b""
+        try:
+            sup.stdin.write(prompt.encode("utf-8"))
+            sup.stdin.close()
+            ready, _, _ = select.select([sup.stdout], [], [], HANDSHAKE_TIMEOUT)
+            if ready:
+                mark = os.read(sup.stdout.fileno(), 1)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                sup.stdout.close()
+        if mark not in (b"S", b"N"):
+            # No answer: stop our own child, then decide from what it recorded.
+            with contextlib.suppress(OSError):
+                os.killpg(sup.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                sup.wait(5)
+        current = read_json(job / "record.json") or record
+        if current.get("phase") == "prepared":
+            current["phase"] = "not_sent"
+            write_json(job / "record.json", current)
+        return self.observe(job, current)
+
+    # observation
+
+    def observe(self, job: Path, record: dict) -> dict:
+        final = read_json(job / "final.json")
+        if final:
+            return final
+        result = self.evaluate(job, record)
+        if result["status"] in ("succeeded", "failed"):
+            write_json(job / "final.json", result)
+        return result
+
+    def evaluate(self, job: Path, record: dict) -> dict:
+        phase = record.get("phase")
+        if phase == "not_sent":
+            reason = record.get("notSentReason") or "launch_failed"
+            return {"status": "failed", "reason": reason}
+        alive = supervisor_alive(job)
+        if phase == "prepared":
+            return {"status": "uncertain", "reason": "launch_unconfirmed"}
+        exit_info = read_json(job / "exit.json")
+        cli = read_json(job / "cli.json")
+        cli_tid = cli.get("threadId") if isinstance(cli, dict) else None
+        if cli_tid is not None and not (isinstance(cli_tid, str) and TOKEN_RE.match(cli_tid)):
+            cli_tid = None
+        if environment_id(record["baseDir"]) != record["environmentId"]:
+            return {"status": "uncertain", "reason": "environment_mismatch"}
+        try:
+            with read_db(record["baseDir"]) as db:
+                tid, why = self.reconcile(db, record, cli_tid)
+                if tid is None:
+                    if alive:
+                        return {"status": "running", "reason": "sending"}
+                    return {"status": "uncertain", "reason": why}
+                states, live_msgs = runs(db, tid), streaming(db, tid)
+        except (FileNotFoundError, sqlite3.Error):
+            out = {"status": "running" if alive else "uncertain", "reason": "state_unreadable"}
+            if cli_tid:
+                out["threadId"] = cli_tid
+            return out
+        out = {"threadId": tid}
+        active = live_msgs or any(s in ACTIVE_RUNS for s in states)
+        if alive:
+            return {**out, "status": "running", "reason": "agent_active"}
+        if active:
+            # The CLI is gone but T3 still shows work. Only the same boot can still be running it.
+            try:
+                ident = identify(record.get("machine", ""), record["externalId"])
+            except Stop:
+                return {**out, "status": "uncertain", "reason": "boot_unconfirmable"}
+            if ident["externalId"] != record["externalId"]:
+                return {**out, "status": "uncertain", "reason": "identity_mismatch"}
+            if ident["bootId"] != record["bootId"]:
+                return {**out, "status": "uncertain", "reason": "boot_changed"}
+            return {**out, "status": "running", "reason": "cli_detached"}
+        if not states:
+            return {**out, "status": "uncertain", "reason": "run_missing"}
+        last = states[-1]
+        code = exit_info.get("exitCode") if isinstance(exit_info, dict) else None
+        cli_status = cli.get("status") if isinstance(cli, dict) else None
+        if code not in (0, 1, 2) or cli_tid != tid:
+            # The CLI died or gave no result for this thread. Only T3's projection can prove the end.
+            if last == DONE_RUN:
+                return {**out, "status": "succeeded", "reason": "completed", "exitCode": 0}
+            return {**out, "status": "uncertain", "reason": "run_status_unrecognized"}
+        if code == 0:
+            if last == DONE_RUN and cli_status == DONE_RUN:
+                return {**out, "status": "succeeded", "reason": "completed", "exitCode": 0}
+            return {**out, "status": "uncertain", "reason": "result_mismatch", "exitCode": 0}
+        if code == 1 and last != DONE_RUN:
+            return {**out, "status": "failed", "reason": "run_failed", "exitCode": 1}
+        if code == 2 and last != DONE_RUN:
+            return {**out, "status": "uncertain", "reason": "awaiting_answer", "exitCode": 2}
+        return {**out, "status": "uncertain", "reason": "result_mismatch", "exitCode": code}
+
+    def reconcile(self, db, record: dict, cli_tid: str | None) -> tuple:
+        baseline = set(record.get("baseline") or [])
+        candidates = []
+        for tid in project_threads(db, record["projectId"]):
+            if tid in baseline:
+                continue
+            row = thread_row(db, tid)
+            if not row or row[1] != record["provider"]:
+                continue
+            text = first_user_text(db, tid)
+            if text is not None and prompt_digest(text) == record["promptSha"]:
+                candidates.append(tid)
+        if cli_tid:
+            row = thread_row(db, cli_tid)
+            if not row or row[0] != record["projectId"] or cli_tid in baseline:
+                return None, "thread_unobserved"
+            if row[1] != record["provider"]:
+                return None, "provider_mismatch"
+            if candidates and candidates != [cli_tid]:
+                return None, "thread_ambiguous"
+            return cli_tid, ""
+        if len(candidates) > 1:
+            return None, "thread_ambiguous"
+        if candidates:
+            return candidates[0], ""
+        return None, "submission_unconfirmed"
+
+    def logs(self, record: dict, tid: str | None) -> str:
+        if not tid:
+            return ""
+        try:
+            with read_db(record["baseDir"]) as db:
+                return transcript(db, tid)
+        except (FileNotFoundError, sqlite3.Error):
+            return ""
+
+
+# --- remote client ---------------------------------------------------------
+
+
+def ssh_argv(ssh: dict, known_hosts: str) -> list:
+    """Uses only the pinned key. Ignores ~/.ssh/config, known_hosts, agent forwarding and multiplexing."""
+    kind = ssh["hostKey"].split()[0]
+    algorithms = "rsa-sha2-512,rsa-sha2-256" if kind == "ssh-rsa" else kind
+    options = {
+        "BatchMode": "yes", "ConnectTimeout": "5", "ServerAliveInterval": "5",
+        "ServerAliveCountMax": "3", "StrictHostKeyChecking": "yes",
+        "UserKnownHostsFile": known_hosts, "GlobalKnownHostsFile": "/dev/null",
+        "HostKeyAlias": host_alias(ssh), "HostKeyAlgorithms": algorithms,
+        "CheckHostIP": "no", "UpdateHostKeys": "no", "VerifyHostKeyDNS": "no",
+        "ForwardAgent": "no", "ForwardX11": "no", "ClearAllForwardings": "yes",
+        "PermitLocalCommand": "no", "ControlMaster": "no", "ControlPath": "none",
+        "RequestTTY": "no", "LogLevel": "ERROR", "SendEnv": "-*",
+    }
+    argv = ["ssh", "-F", "/dev/null", "-T", "-x", "-a"]
+    for key, value in options.items():
+        argv += ["-o", f"{key}={value}"]
+    argv += ["-p", str(ssh["sshPort"])]
+    if ssh["identityFile"]:
+        argv += ["-i", ssh["identityFile"], "-o", "IdentitiesOnly=yes"]
+    remote = shlex.join(["python3", "-I", "-c", BOOTSTRAP, ssh["adapterPath"], ssh["adapterDigest"]])
+    return [*argv, "--", ssh["target"], remote]
+
+
+def host_alias(ssh: dict) -> str:
+    return "fleet-thread-" + sha(ssh["target"].encode())[:16]
+
+
+def run_transport(ssh: dict, payload: bytes, timeout: float) -> tuple:
+    folder = tempfile.mkdtemp(prefix="fleet-thread-")
+    try:
+        known = Path(folder) / "known_hosts"
+        known.write_text(f"{host_alias(ssh)} {ssh['hostKey']}\n")
+        # The local SSH agent only authenticates. ForwardAgent=no keeps it off the destination.
+        keep = ("PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK")
+        env = {k: v for k, v in os.environ.items() if k in keep}
+        done = subprocess.run(ssh_argv(ssh, str(known)), check=False, input=payload,
+                              capture_output=True, timeout=timeout, env=env)
+        return done.returncode, done.stdout[:MAX_REMOTE_OUTPUT], done.stderr[:65536]
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+class RemoteClient:
+    """Forwards one request to fleet-thread on the destination. Never resends a submit in doubt.
+
+    A local journal per requestId records that a submit may have reached the destination.
+    After that, a repeated submit becomes a status query.
+    """
+
+    def __init__(self, home: Path):
+        self.dir = home / "remote"
+        self.dir.mkdir(mode=0o700, exist_ok=True)
+        check_private(self.dir, want_dir=True)
+
+    def paths(self, req: Request) -> tuple:
+        return self.journal_paths(self.dir, req)
+
+    @staticmethod
+    def journal_paths(folder: Path, req: Request) -> tuple:
+        key = sha(("fleet-thread-remote-v1|" + req.request_id).encode())[:40]
+        return folder / (key + ".json"), folder / (key + ".lock")
+
+    @classmethod
+    def forwarded(cls, home: Path, req: Request) -> bool:
+        path, _ = cls.journal_paths(home / "remote", req)
+        journal = read_json(path) if path.parent.is_dir() else None
+        return isinstance(journal, dict) and journal.get("state") == "forwarded"
+
+    @staticmethod
+    def binding(req: Request) -> dict:
+        return {"requestId": req.request_id, "name": req.name, "generation": req.generation,
+                "environmentId": req.environment_id, "externalId": req.external_id,
+                "bootId": req.boot_id}
+
+    def check_binding(self, journal: dict, req: Request) -> None:
+        if any(journal.get(k) != v for k, v in self.binding(req).items()):
+            raise Stop("failed", "request_conflict")
+        if req.prompt is not None and journal.get("promptSha") != prompt_digest(req.prompt):
+            raise Stop("failed", "request_conflict")
+
+    def submit(self, env: Environment, req: Request) -> dict:
+        path, lock = self.paths(req)
+        with flock(lock, wait=SUBMIT_TIMEOUT + LOCK_WAIT):
+            journal = read_json(path)
+            if journal:
+                self.check_binding(journal, req)
+                if journal.get("state") == "forwarded":
+                    return self.reconcile(env, req)
+            journal = {**self.binding(req), "promptSha": prompt_digest(req.prompt), "state": "forwarded"}
+            # Write-ahead: from here on the destination may hold the job.
+            write_json(path, journal)
+            try:
+                result = self.exchange(env, req, "submit")
+            except Unsent:
+                journal["state"] = "not_sent"
+                write_json(path, journal)
+                raise
+            if result["status"] == "blocked":
+                journal["state"] = "not_sent"
+                write_json(path, journal)
+            return result
+
+    def query(self, env: Environment, req: Request) -> dict:
+        path, _ = self.paths(req)
+        journal = read_json(path)
+        if journal:
+            self.check_binding(journal, req)
+            if journal.get("state") == "forwarded":
+                return self.reconcile(env, req)
+        try:
+            return self.exchange(env, req, req.action)
+        except Unsent as stop:
+            raise Stop("uncertain", stop.reason) from None
+
+    def reconcile(self, env: Environment, req: Request) -> dict:
+        """Asks the destination about a submit that may have arrived. Never sends it again."""
+        action = "logs" if req.action == "logs" else "status"
+        try:
+            result = self.exchange(env, req, action)
+        except Unsent as stop:
+            raise Stop("uncertain", stop.reason) from None
+        if result["status"] == "failed" and result.get("reason") == "unknown_request":
+            return {"status": "uncertain", "reason": "submission_unconfirmed"}
+        return result
+
+    def exchange(self, env: Environment, req: Request, action: str) -> dict:
+        ssh = env.ssh
+        request = {"version": VERSION, "action": action, **self.binding(req)}
+        if action == "submit":
+            request["argv"] = [req.prompt]
+        envelope = {"fleetThreadRemote": REMOTE_PROTOCOL, "policyDigest": ssh["policyDigest"],
+                    "request": request}
+        payload = json.dumps(envelope, separators=(",", ":")).encode() + b"\n"
+        mutating = action == "submit"
+        try:
+            code, out, err = run_transport(ssh, payload, SUBMIT_TIMEOUT if mutating else QUERY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise Stop("uncertain", "timeout") from None
+        except OSError:
+            raise Unsent("failed" if mutating else "uncertain", "transport_unavailable") from None
+        err_text = err.decode("utf-8", "replace")
+        if code == 255:
+            if any(x in err_text for x in SSH_HOST_KEY):
+                raise Unsent("blocked", "host_key_mismatch")
+            if any(x in err_text for x in SSH_AUTH):
+                raise Unsent("blocked", "ssh_auth_failed")
+            if any(x in err_text for x in SSH_CONNECT):
+                # No TCP connection, so nothing ran on the destination.
+                raise Unsent("failed" if mutating else "uncertain", "unreachable")
+            raise Stop("uncertain", "transport_lost")
+        lines = [ln for ln in out.decode("utf-8", "replace").splitlines() if ln.startswith(REMOTE_MARK)]
+        if code == 127 and not lines:
+            raise Unsent("blocked", "python_missing")
+        if len(lines) != 1:
+            raise Stop("uncertain", "remote_unconfirmed")
+        try:
+            doc = json.loads(lines[0][len(REMOTE_MARK):])
+        except ValueError:
+            raise Stop("uncertain", "remote_unconfirmed") from None
+        return self.verify(doc, request, ssh)
+
+    @staticmethod
+    def verify(doc, request: dict, ssh: dict) -> dict:
+        if isinstance(doc, dict) and set(doc) == {"protocol", "refused"}:
+            if doc["protocol"] == REMOTE_PROTOCOL and doc["refused"] in REMOTE_REFUSALS:
+                # The bootstrap refused before running anything.
+                raise Unsent("blocked", doc["refused"])
+            raise Stop("uncertain", "remote_unconfirmed")
+        keys = {"protocol", "adapterDigest", "policyDigest", "proof", "result"}
+        if not isinstance(doc, dict) or set(doc) != keys or doc["protocol"] != REMOTE_PROTOCOL:
+            raise Stop("uncertain", "remote_unconfirmed")
+        result = doc["result"]
+        allowed = {"version", "requestId", "name", "generation", "environmentId", "externalId",
+                   "bootId", "status", "reason", "exitCode", "threadId", "logs"}
+        echo = {k: request[k] for k in ("requestId", "name", "generation", "environmentId",
+                                        "externalId", "bootId")}
+        ok = (isinstance(result, dict) and set(result) <= allowed
+              and result.get("version") == VERSION
+              and all(result.get(k) == v for k, v in echo.items())
+              and result.get("status") in STATUSES
+              and isinstance(result.get("reason"), str) and REASON_RE.match(result["reason"])
+              and ("exitCode" not in result or type(result["exitCode"]) is int)
+              and ("threadId" not in result or (isinstance(result["threadId"], str)
+                                                and TOKEN_RE.match(result["threadId"])))
+              and ("logs" not in result or (request["action"] == "logs" and isinstance(result["logs"], str))))
+        if not ok:
+            raise Stop("uncertain", "remote_unconfirmed")
+        out = {k: result[k] for k in ("status", "reason", "exitCode", "threadId", "logs") if k in result}
+        if out["status"] == "blocked" and request["action"] == "submit":
+            # The destination refused before sending. Its proof may legitimately differ.
+            return out
+        if doc["adapterDigest"] != ssh["adapterDigest"]:
+            raise Stop("uncertain", "adapter_digest_mismatch")
+        if doc["policyDigest"] != ssh["policyDigest"]:
+            raise Stop("uncertain", "policy_mismatch")
+        proof = doc["proof"]
+        if not isinstance(proof, dict) or proof.get("externalId") != request["externalId"]:
+            raise Stop("uncertain", "identity_unconfirmed")
+        # A recorded end survives a reboot. Anything else must come from the same boot.
+        if out["status"] not in ("succeeded", "failed") and proof.get("bootId") != request["bootId"]:
+            raise Stop("uncertain", "boot_unconfirmed")
+        return out
+
+
+# --- supervisor ------------------------------------------------------------
+
+
+def supervise(job_arg: str) -> int:
+    """Runs detached. Holds alive.lock, marks the send, runs t3 and records its exit."""
+    os.umask(0o077)
+    job = Path(job_arg)
+    out = sys.stdout.buffer
+
+    def tell(mark: bytes) -> None:
+        with contextlib.suppress(OSError):
+            out.write(mark)
+            out.flush()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.close(devnull)
+
+    prompt = sys.stdin.buffer.read(MAX_PROMPT * 4 + 1).decode("utf-8")
+    alive = os.open(job / "alive.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(alive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 1
+    record = read_json(job / "record.json")
+    if not record or record.get("phase") != "prepared" or record.get("promptSha") != prompt_digest(prompt):
+        return 1
+    # Write-ahead: from here on a thread may exist, so nothing resends it.
+    record["phase"] = "sending"
+    write_json(job / "record.json", record)
+    argv = [*record["argv"], "thread", "start", record["project"], "-",
+            "--title", record["title"], "--provider", record["provider"],
+            "--model", record["model"], "--wait", "--json", "--base-dir", record["baseDir"]]
+    cli_fd = os.open(job / "cli.out", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    env = minimal_env()
+    env["T3CODE_HOME"] = record["baseDir"]
+    try:
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=cli_fd, stderr=subprocess.DEVNULL,
+                                 cwd=record["project"], env=env, pass_fds=(alive,), close_fds=True)
+    except OSError as exc:
+        record["phase"] = "not_sent"
+        record["notSentReason"] = "t3_unavailable" if exc.errno in (errno.ENOENT, errno.EACCES, errno.ENOEXEC) else "launch_failed"
+        write_json(job / "record.json", record)
+        tell(b"N")
+        return 0
+    os.close(cli_fd)
+    tell(b"S")
+    with contextlib.suppress(OSError):
+        child.stdin.write(prompt.encode("utf-8"))
+    with contextlib.suppress(OSError):
+        child.stdin.close()
+    code = child.wait()
+    parsed = None
+    with contextlib.suppress(OSError, ValueError):
+        raw = (job / "cli.out").read_bytes()[:MAX_CLI_OUTPUT]
+        lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+        candidate = json.loads(lines[-1]) if lines else None
+        if isinstance(candidate, dict):
+            parsed = {k: candidate[k] for k in ("threadId", "status") if isinstance(candidate.get(k), str)}
+    # The raw reply may hold private text. Keep only the fields that identify the run.
+    with contextlib.suppress(OSError):
+        (job / "cli.out").unlink()
+    if parsed is not None:
+        write_json(job / "cli.json", parsed)
+    write_json(job / "exit.json", {"exitCode": code if code >= 0 else 128 - code})
+    return 0
+
+
+# --- entry point -----------------------------------------------------------
+
+
+def build(base: dict, status: str, reason: str | None, **extra) -> dict:
+    out = {"version": VERSION, **base, "status": status}
+    if reason:
+        out["reason"] = reason
+    for key in ("exitCode", "threadId", "logs"):
+        if key in extra and extra[key] is not None:
+            out[key] = extra[key]
+    return out
+
+
+def run_request(raw: str, environ, remote: bool = False, expected_policy: str | None = None) -> tuple:
+    """Handles one request. Returns (response, exit code), with fleet-compute's exit codes."""
+    obj, action = None, None
+    try:
+        if len(raw) > MAX_INPUT:
+            raise Stop("failed", "invalid_request")
+        try:
+            obj = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise Stop("failed", "invalid_request") from None
+        req = parse_request(obj)
+        action = req.action
+        result = Adapter(environ, remote, expected_policy).handle(req)
+        status, reason = result["status"], result.get("reason")
+        extra = {k: result.get(k) for k in ("exitCode", "threadId")}
+        if action == "logs":
+            extra["logs"] = result.get("logs", "")
+        code = 0 if status in ("running", "succeeded", "failed") else EXIT[status]
+    except Stop as stop:
+        status, reason, extra = stop.status, stop.reason, dict(stop.extra)
+        code = 2 if status == "failed" and reason in INVALID else EXIT[status]
+    except Exception:  # noqa: BLE001 - never leak detail
+        status, reason, extra, code = "uncertain", "internal_error", {}, EXIT["uncertain"]
+    if action in ("status", "logs") and status == "blocked":
+        # A query never frees the slot: something may already be running.
+        status, code = "uncertain", EXIT["uncertain"]
+    if action == "logs" and "logs" not in extra:
+        extra["logs"] = ""
+    return build(echo_fields(obj), status, reason, **extra), code
+
+
+def main(stdin=None, stdout=None, environ=None) -> int:
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    environ = os.environ if environ is None else environ
+    doc, code = run_request(stdin.readline(MAX_INPUT + 1), environ)
+    stdout.write(json.dumps(doc, separators=(",", ":"), ensure_ascii=False) + "\n")
+    stdout.flush()
+    return code
+
+
+def serve_remote(stdin=None, stdout=None, environ=None) -> int:
+    """Destination side of the SSH protocol. Applies this machine's own policy."""
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    environ = os.environ if environ is None else environ
+
+    def emit(doc: dict) -> None:
+        stdout.write(REMOTE_MARK + json.dumps(doc, separators=(",", ":"), ensure_ascii=False) + "\n")
+        stdout.flush()
+
+    raw = stdin.readline(MAX_INPUT + 4096)
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        envelope = None
+    if (not isinstance(envelope, dict) or set(envelope) != {"fleetThreadRemote", "policyDigest", "request"}
+            or envelope["fleetThreadRemote"] != REMOTE_PROTOCOL
+            or not isinstance(envelope["policyDigest"], str) or not DIGEST_RE.match(envelope["policyDigest"])
+            or not isinstance(envelope["request"], dict)):
+        emit({"protocol": REMOTE_PROTOCOL, "refused": "protocol_mismatch"})
+        return 3
+    request = envelope["request"]
+    result, code = run_request(json.dumps(request), environ, remote=True,
+                               expected_policy=envelope["policyDigest"])
+    digest, proof = "", {}
+    with contextlib.suppress(Exception):
+        home = ensure_home(thread_home(environ))
+        digest = policy_digest(home)
+        env = find_environment(home, request.get("environmentId"))
+        if env is not None and env.machine:
+            proof = identify(env.machine, request.get("externalId", ""))
+    emit({"protocol": REMOTE_PROTOCOL, "adapterDigest": self_digest(), "policyDigest": digest,
+          "proof": proof, "result": result})
+    return code
+
+
+def digests(environ=None) -> int:
+    """For the installer: prints this copy's digest and the local policy digest to pin."""
+    environ = os.environ if environ is None else environ
+    out = {"adapterDigest": self_digest()}
+    code = 0
+    try:
+        out["policyDigest"] = policy_digest(ensure_home(thread_home(environ)))
+    except Stop as stop:
+        out["reason"], code = stop.reason, EXIT[stop.status]
+    sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+    return code
+
+
+def entry(argv: list) -> int:
+    os.umask(0o077)
+    if len(argv) == 2 and argv[0] == "--supervise":
+        return supervise(argv[1])
+    if argv == ["--remote"]:
+        return serve_remote()
+    if argv == ["--digests"]:
+        return digests()
+    if argv:
+        return 2
+    return main()
+
+
+if __name__ == "__main__":
+    sys.exit(entry(sys.argv[1:]))

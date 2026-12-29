@@ -1,0 +1,1053 @@
+#!/usr/bin/env -S python3 -I -B
+"""fleet-issuer: emissor operacional de autorizações CPA limitadas, partilhado pelos coordenadores.
+
+Um único processo do operador num anfitrião independente guarda o estado de cada autorização
+(geração, identidade, impressão da chave, validade, renovação pendente e revogação) e é o único que
+fala com a gestão do pool. Os coordenadores Fleet usam `fleet-issuer client`, fixado por SHA-256 no
+verificador, com um certificado próprio. Ficheiro único, só biblioteca padrão e `openssl` para criar
+certificados. Contrato e limites em README.md.
+"""
+
+import base64
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+VERSION = 1
+MAX_BODY = 4 << 10
+MAX_STATE = 4 << 20
+MAX_CONFIG = 64 << 10
+GRANT_MAX_TTL = 24 * 3600
+GRANT_MIN_LEFT = 600
+TTL_RANGE = (900, GRANT_MAX_TTL)
+GRACE_RANGE = (5, 86400)
+GRACE = 2000                 # mais do que o tempo máximo de uma entrega do verificador
+RATE_HOUR = 3600
+BACKEND_TIMEOUT = 20
+SWEEP = 60                   # o CPA não expira chaves: o `serve` retira-as mesmo sem pedidos
+CLIENT_TIMEOUT = 15
+LOCK_WAIT = 20
+KEEP_DAYS = 7
+PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+REF = re.compile(r"[a-z][a-z0-9-]{0,62}")
+GEN = re.compile(r"[1-9][0-9]{0,8}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+RENEWAL = re.compile(r"rn-[0-9a-f]{32}")
+FINGERPRINT = re.compile(r"m1-[0-9a-f]{32}")
+CLIENT = re.compile(r"[a-z][a-z0-9-]{0,62}")
+SECRET_VALUE = re.compile(r"(tskey-|sk-|ghp_|gho_|github_pat_|xox[abp]-|bearer\s|eyj[a-z0-9_-]{10,})", re.I)
+TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128")] + [TAILNET_V4, TAILNET_V6]
+
+# Argumentos de cada operação, na ordem do verificador. Nenhum transporta segredos.
+OPS = {
+    "issue": ("name", "generation", "environmentId", "pool", "externalId", "machine"),
+    "lookup": ("name", "generation", "environmentId", "pool", "externalId", "machine"),
+    "renew": ("name", "generation", "environmentId", "pool", "grant", "renewal"),
+    "status": ("name", "generation", "environmentId", "pool", "grant", "renewal"),
+    "confirm": ("name", "generation", "environmentId", "pool", "grant", "renewal"),
+    "revoke": ("name", "generation", "environmentId", "pool", "grant", "renewal"),
+}
+FIELDS = {"name": NAME, "generation": GEN, "environmentId": ID, "pool": REF, "externalId": ID,
+          "machine": FINGERPRINT, "grant": ID, "renewal": RENEWAL}
+# Estados de uma autorização. Só `active` e `pending` podem ser usados no pool.
+LIVE = ("adding", "active", "pending")
+
+
+class Refuse(Exception):
+    """Falha que garante que nada foi emitido nem alterado no pool."""
+
+    def __init__(self, reason, code=3):
+        super().__init__(reason)
+        self.reason, self.code = reason, code
+
+
+def check(cond, reason, code=3):
+    if not cond:
+        raise Refuse(reason, code)
+
+
+def match(rx, value):
+    return isinstance(value, str) and rx.fullmatch(value) is not None
+
+
+def integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def stamp(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_stamp(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
+        return None
+    try:
+        return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def unique_json(raw):
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate")
+            out[k] = v
+        return out
+    return json.loads(raw, object_pairs_hook=pairs)
+
+
+def private_host(host):
+    if not host:
+        return False
+    host = host.lower()
+    if host == "localhost" or host.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in PRIVATE_NETS if net.version == ip.version)
+
+
+def inside_worktree(path):
+    return any((parent / ".git").exists() for parent in (path, *path.parents))
+
+
+def private_dir(path, create=False):
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.makedirs(path, mode=0o700)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Refuse("not_configured", 4) from None
+    check(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077, "insecure", 4)
+    check(not inside_worktree(Path(path).resolve()), "insecure", 4)
+    return Path(path)
+
+
+def read_private(path, limit, missing_ok=False):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise Refuse("not_configured", 4) from None
+    except OSError:
+        raise Refuse("insecure", 4) from None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        check(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+              and st.st_nlink == 1, "insecure", 4)
+        data = fh.read(limit + 1)
+    check(len(data) <= limit, "invalid", 4)
+    return data
+
+
+def write_private(path, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def strict(obj, required, optional=()):
+    check(isinstance(obj, dict) and set(required) <= set(obj) <= set(required) | set(optional), "config_invalid", 4)
+    return obj
+
+
+def pinned(spec):
+    strict(spec, ("argv", "sha256"))
+    check(match(SHA256, spec["sha256"]), "config_invalid", 4)
+    argv = spec["argv"]
+    check(isinstance(argv, list) and 1 <= len(argv) <= 16 and os.path.isabs(argv[0] if argv else ""),
+          "config_invalid", 4)
+    for item in argv:
+        check(isinstance(item, str) and 0 < len(item) <= 512 and "\0" not in item, "config_invalid", 4)
+        check(not SECRET_VALUE.search(item), "config_secret", 4)
+    return {"argv": list(argv), "sha256": spec["sha256"]}
+
+
+def verify_pinned(spec):
+    path = os.path.realpath(spec["argv"][0])
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise Refuse("backend_unavailable", 4) from None
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        check(stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022 and st.st_uid in (0, os.getuid()),
+              "backend_insecure", 4)
+        h = hashlib.sha256(fh.read())
+    check(h.hexdigest() == spec["sha256"], "backend_digest_mismatch", 4)
+    return [path] + spec["argv"][1:]
+
+
+def cert_sha256(pem):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+def make_cert(directory, base, cn):
+    """Par de chave EC P-256 e certificado autoassinado, só em ficheiros 0600. Nada em argv é segredo."""
+    key, crt = directory / (base + ".key"), directory / (base + ".pem")
+    check(not key.exists() and not crt.exists(), "exists", 4)
+    old = os.umask(0o077)
+    try:
+        done = subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-keyout", str(key), "-out", str(crt), "-days", "825", "-subj", "/CN=" + cn],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"PATH": PATH, "HOME": str(directory), "LANG": "C"}, timeout=30, check=False)
+    finally:
+        os.umask(old)
+    check(done.returncode == 0 and key.is_file() and crt.is_file(), "openssl_failed", 4)
+    os.chmod(key, 0o600)
+    os.chmod(crt, 0o600)
+    return cert_sha256(crt.read_text())
+
+
+# ------------------------------------------------------------------ política
+
+
+def load_config(base):
+    try:
+        cfg = unique_json(read_private(base / "config.json", MAX_CONFIG).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refuse("config_invalid", 4) from None
+    strict(cfg, ("version", "listen", "pools", "clients"), ("pendingGraceSeconds",))
+    check(cfg["version"] == 1 and integer(cfg["version"]), "config_invalid", 4)
+    listen = strict(cfg["listen"], ("host", "port"))
+    check(isinstance(listen["host"], str) and private_host(listen["host"]), "listen_public", 4)
+    check(integer(listen["port"]) and 0 < listen["port"] < 65536, "config_invalid", 4)
+    grace = cfg.get("pendingGraceSeconds", GRACE)
+    check(integer(grace) and GRACE_RANGE[0] <= grace <= GRACE_RANGE[1], "config_invalid", 4)
+    pools = {}
+    check(isinstance(cfg["pools"], dict) and cfg["pools"], "config_invalid", 4)
+    for ref, p in cfg["pools"].items():
+        check(match(REF, ref), "config_invalid", 4)
+        strict(p, ("backend", "ttlSeconds"))
+        check(integer(p["ttlSeconds"]) and TTL_RANGE[0] <= p["ttlSeconds"] <= TTL_RANGE[1], "config_invalid", 4)
+        pools[ref] = {"backend": pinned(p["backend"]), "ttl": p["ttlSeconds"]}
+    clients = {}
+    check(isinstance(cfg["clients"], dict), "config_invalid", 4)
+    seen = set()
+    for cid, c in cfg["clients"].items():
+        check(match(CLIENT, cid), "config_invalid", 4)
+        strict(c, ("sha256", "pools", "machines"), ("maxIssuesPerHour",))
+        check(match(SHA256, c["sha256"]) and c["sha256"] not in seen, "config_invalid", 4)
+        seen.add(c["sha256"])
+        check(isinstance(c["pools"], list) and c["pools"] and all(p in pools for p in c["pools"]), "config_invalid", 4)
+        check(isinstance(c["machines"], list) and 1 <= len(c["machines"]) <= 64
+              and all(match(NAME, m) for m in c["machines"]) and len(set(c["machines"])) == len(c["machines"]),
+              "config_invalid", 4)
+        rate = c.get("maxIssuesPerHour", 12)
+        check(integer(rate) and 1 <= rate <= 120, "config_invalid", 4)
+        pem = read_private(base / "clients" / (cid + ".pem"), 16 << 10).decode("ascii", "replace")
+        check(cert_sha256(pem) == c["sha256"], "client_cert_mismatch", 4)
+        clients[cid] = {"sha256": c["sha256"], "pools": set(c["pools"]), "machines": set(c["machines"]),
+                        "rate": rate, "pem": pem}
+    return {"host": listen["host"], "port": listen["port"], "grace": grace, "pools": pools, "clients": clients}
+
+
+# ------------------------------------------------------------------ estado e emissão
+
+
+class Backend:
+    """Gestão do pool do operador: `ARGV… add POOL GRANT EXPIRA` e `ARGV… remove POOL GRANT`, com a chave no stdin.
+
+    Só este processo, no anfitrião do emissor, conhece a credencial de gestão do pool.
+    """
+
+    def __init__(self, pools, home, key=None, log=None):
+        self.pools, self.home = pools, home
+        self.key, self.log = key or (lambda *_: ""), log or (lambda *_: None)
+
+    def call(self, pool, args, secret=None):
+        env = {"HOME": str(self.home), "PATH": PATH, "LANG": "C", "FLEET_ISSUER_PID": str(os.getpid())}
+        try:
+            argv = verify_pinned(self.pools[pool]["backend"]) + list(args)
+            done = subprocess.run(argv, input=(secret or "").encode(), stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, env=env, cwd=str(self.home), timeout=BACKEND_TIMEOUT,
+                                  check=False)
+        except (Refuse, KeyError, subprocess.TimeoutExpired, OSError):
+            # A missing pool or a replaced executable cannot prevent sweeping
+            # expired grants on independent, still-pinned backends.
+            self.log("backend", args[0], pool, args[2], "no_answer")
+            return False
+        if done.returncode != 0:
+            # Só uma razão curta e conhecida chega ao registo. Qualquer outro texto fica de fora.
+            why = re.search(rb"(?:^|\n)[\w-]+: ([a-z_]{1,40})\n?$", done.stderr or b"")
+            self.log("backend", args[0], pool, args[2], why.group(1).decode() if why else "exit_%d" % done.returncode)
+        return done.returncode == 0
+
+    def add(self, pool, grant, key, expires):
+        return self.call(pool, ["add", pool, grant, expires], secret=key)
+
+    def remove(self, pool, grant):
+        return self.call(pool, ["remove", pool, grant], secret=self.key(pool, grant))
+
+
+class Issuer:
+    """Máquina de estados do emissor. Cada operação corre com o bloqueio exclusivo do estado."""
+
+    def __init__(self, base, cfg=None, backend=None, now=None, log=None):
+        self.base = private_dir(base)
+        self.cfg = cfg or load_config(self.base)
+        self.now = now or (lambda: dt.datetime.now(dt.timezone.utc).replace(microsecond=0))
+        self.log = log or (lambda *_: None)
+        self.mutex = threading.Lock()
+        raw = read_private(self.base / "issuer.secret", 4096)
+        try:
+            self.secret = base64.b64decode(raw.strip(), validate=True)
+        except ValueError:
+            raise Refuse("secret_invalid", 4) from None
+        check(len(self.secret) == 32, "secret_invalid", 4)
+        self.backend = backend or Backend(self.cfg["pools"], self.base, self.key, self.log)
+        self.key_id = hashlib.sha256(b"fleet-issuer-key-id\n" + self.secret).hexdigest()[:16]
+        with self.locked() as state:
+            # Uma chave mestra diferente da que criou o estado não pode reproduzir as autorizações.
+            check(state.get("keyId", self.key_id) == self.key_id, "secret_mismatch", 4)
+
+    # -- estado
+
+    @contextlib.contextmanager
+    def locked(self):
+        with self.mutex:
+            fd = os.open(self.base / "state.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                deadline = time.monotonic() + LOCK_WAIT
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        check(time.monotonic() < deadline, "busy", 4)
+                        time.sleep(0.1)
+                raw = read_private(self.base / "state.json", MAX_STATE, missing_ok=True)
+                try:
+                    state = unique_json(raw.decode("utf-8")) if raw else None
+                except (UnicodeDecodeError, ValueError):
+                    raise Refuse("state_invalid", 4) from None
+                if state is None:
+                    state = {"version": 1, "keyId": self.key_id, "records": {}, "grants": {}, "renewals": {},
+                             "rate": {}}
+                check(isinstance(state, dict) and state.get("version") == 1, "state_invalid", 4)
+                yield state
+            finally:
+                os.close(fd)
+
+    def save(self, state):
+        write_private(self.base / "state.json", (json.dumps(state, sort_keys=True, indent=1) + "\n").encode())
+
+    def key(self, pool, grant):
+        """A chave nunca é guardada. Deriva-se da chave mestra para repetir a mesma resposta."""
+        mac = hmac.new(self.secret, ("fleet-grant-v1\n%s\n%s" % (pool, grant)).encode(), hashlib.sha256).digest()
+        return "fg1-" + base64.urlsafe_b64encode(mac).decode().rstrip("=")
+
+    def fingerprint(self, pool, grant):
+        return hashlib.sha256(self.key(pool, grant).encode()).hexdigest()
+
+    # -- manutenção
+
+    def sweep(self, state):
+        """Retira do pool tudo o que já não deve funcionar. Uma falha fica marcada e é repetida."""
+        now = self.now()
+        changed = False
+        for gid, g in state["grants"].items():
+            expired = parse_stamp(g["expiresAt"]) <= now
+            if g["state"] == "adding":
+                # Só sobra de um processo terminado durante a emissão: nunca foi entregue.
+                g["state"], changed = "aborted", True
+            elif g["state"] in ("active", "pending") and expired:
+                g["state"], changed = "expired", True
+                rec = state["records"].get(g["record"])
+                if rec and rec.get("pending") and rec["pending"]["grant"] == gid:
+                    rec["pending"] = None
+            if g.get("inPool") and g["state"] not in ("active", "pending"):
+                if self.backend.remove(g["pool"], gid):
+                    g["inPool"] = False
+                    g.pop("removeFailed", None)
+                    self.log("removed", g["pool"], gid, g["state"])
+                else:
+                    g["removeFailed"] = stamp(now)
+                changed = True
+        # Histórico sem efeito no pool com mais de uma semana. As consultas a IDs tão antigos dão `absent`.
+        cutoff = stamp(now - dt.timedelta(days=KEEP_DAYS))
+        old = [gid for gid, g in state["grants"].items()
+               if g["state"] not in LIVE and not g.get("inPool") and g["expiresAt"] < cutoff
+               and all(rec.get("current") != gid for rec in state["records"].values())]
+        for gid in old:
+            del state["grants"][gid]
+        for rn in [rn for rn, v in state["renewals"].items() if v.get("at", "") < cutoff
+                   and (v.get("grant") is None or v["grant"] not in state["grants"])]:
+            del state["renewals"][rn]
+        if changed or old:
+            self.save(state)
+
+    def allow(self, state, client, cid, n=1):
+        hour = stamp(self.now() - dt.timedelta(seconds=RATE_HOUR))
+        recent = [t for t in state["rate"].get(cid, []) if t > hour]
+        check(len(recent) + n <= client["rate"], "rate_limited")
+        state["rate"][cid] = recent
+
+    def charge(self, state, cid):
+        state["rate"].setdefault(cid, []).append(stamp(self.now()))
+
+    def new_grant(self, state, cid, rec_id, pool, kind, renewal=None, after=None):
+        """Regista a intenção, acrescenta ao pool e só depois responde. Uma falha nunca deixa a chave viva."""
+        now = self.now()
+        gid = "g-" + secrets.token_hex(8)
+        expires = now + dt.timedelta(seconds=self.cfg["pools"][pool]["ttl"])
+        if after is not None and expires <= after:
+            # Uma renovação termina sempre depois da autorização que substitui.
+            expires = after + dt.timedelta(seconds=1)
+        check(expires <= now + dt.timedelta(seconds=GRANT_MAX_TTL), "ttl_exceeded")
+        g = {"record": rec_id, "pool": pool, "fingerprint": self.fingerprint(pool, gid), "expiresAt": stamp(expires),
+             "issuedAt": stamp(now), "client": cid, "state": "adding", "inPool": True, "kind": kind}
+        if renewal:
+            g["renewal"] = renewal
+        state["grants"][gid] = g
+        self.charge(state, cid)
+        self.save(state)
+        if not self.backend.add(pool, gid, self.key(pool, gid), stamp(expires)):
+            g["state"] = "aborted"
+            if self.backend.remove(pool, gid):
+                g["inPool"] = False
+            else:
+                g["removeFailed"] = stamp(now)
+            self.save(state)
+            raise Refuse("backend_failed")
+        g["state"] = "active" if kind == "issue" else "pending"
+        return gid, g
+
+    def retire(self, state, gid, why):
+        g = state["grants"].get(gid)
+        if g is None or g["state"] not in LIVE:
+            return
+        g["state"] = why
+        if g.get("inPool"):
+            if self.backend.remove(g["pool"], gid):
+                g["inPool"] = False
+            else:
+                g["removeFailed"] = stamp(self.now())
+
+    # -- operações dos clientes
+
+    def request(self, cid, op, args):
+        """Devolve (código, resposta). 0 é uma resposta do contrato; 3 garante que nada foi emitido."""
+        client = self.cfg["clients"].get(cid)
+        check(client is not None, "client_unknown")
+        check(op in OPS and isinstance(args, list) and len(args) == len(OPS[op]), "invalid_request")
+        a = dict(zip(OPS[op], args))
+        for k, v in a.items():
+            check(match(FIELDS[k], v), "invalid_request")
+        a["generation"] = int(a["generation"])
+        check(a["pool"] in self.cfg["pools"] and a["pool"] in client["pools"], "pool_not_allowed")
+        check(a["name"] in client["machines"], "machine_not_allowed")
+        with self.locked() as state:
+            self.sweep(state)
+            reply = getattr(self, "op_" + op)(state, cid, client, a)
+            self.save(state)
+        self.log(op, cid, a["name"], a["generation"], reply.get("state", "issued"))
+        return 0, dict({"version": VERSION, "pool": a["pool"]}, **reply)
+
+    def record(self, state, a):
+        return "%s/%s" % (a["pool"], a["name"]), state["records"].get("%s/%s" % (a["pool"], a["name"]))
+
+    def same(self, rec, a, full=False):
+        ok = rec["generation"] == a["generation"] and rec["environmentId"] == a["environmentId"]
+        if full:
+            ok = ok and rec["externalId"] == a["externalId"] and rec["machine"] == a["machine"]
+        return ok
+
+    def floor(self, state, rid):
+        """A maior geração retirada antes de lhe ter sido emitida uma autorização."""
+        return state.get("retired", {}).get(rid, {}).get("generation", 0)
+
+    def op_issue(self, state, cid, client, a):
+        rid, rec = self.record(state, a)
+        now = self.now()
+        check(rec is None or a["generation"] >= rec["generation"], "stale_generation")
+        # Um pedido atrasado de uma geração já retirada chega aqui antes de qualquer contacto com o pool.
+        check(a["generation"] >= self.floor(state, rid), "stale_generation")
+        check(a["generation"] > self.floor(state, rid), "revoked")
+        if rec is not None and a["generation"] == rec["generation"]:
+            check(self.same(rec, a, full=True), "identity_mismatch")
+            check(not rec.get("revoked"), "revoked")
+            check(not rec.get("pending"), "renewal_pending")
+            cur = state["grants"].get(rec.get("current") or "")
+            if (cur and cur["state"] == "active"
+                    and parse_stamp(cur["expiresAt"]) > now + dt.timedelta(seconds=GRANT_MIN_LEFT)):
+                # A mesma geração recebe a mesma autorização enquanto for válida. Nunca uma segunda.
+                return {"grant": rec["current"], "key": self.key(a["pool"], rec["current"]),
+                        "expiresAt": cur["expiresAt"]}
+            self.allow(state, client, cid)
+            if cur:
+                self.retire(state, rec["current"], "superseded")
+        else:
+            self.allow(state, client, cid)
+            if rec is not None:
+                # Uma geração nova substitui a anterior: as suas chaves deixam de funcionar.
+                for gid, g in state["grants"].items():
+                    if g["record"] == rid:
+                        self.retire(state, gid, "superseded")
+            rec = {"name": a["name"], "pool": a["pool"], "generation": a["generation"],
+                   "environmentId": a["environmentId"], "externalId": a["externalId"], "machine": a["machine"],
+                   "current": None, "pending": None, "revoked": None, "renewals": 0, "createdBy": cid,
+                   "at": stamp(now)}
+            state["records"][rid] = rec
+        gid, g = self.new_grant(state, cid, rid, a["pool"], "issue")
+        rec["current"] = gid
+        return {"grant": gid, "key": self.key(a["pool"], gid), "expiresAt": g["expiresAt"]}
+
+    def op_lookup(self, state, cid, client, a):
+        rid, rec = self.record(state, a)
+        if rec is None or a["generation"] > rec["generation"]:
+            floor = self.floor(state, rid)
+            return {"state": "retired" if a["generation"] == floor else "superseded" if a["generation"] < floor
+                    else "absent"}
+        if a["generation"] < rec["generation"]:
+            return {"state": "superseded"}
+        if not self.same(rec, a, full=True):
+            return {"state": "mismatch"}
+        cur = state["grants"].get(rec.get("current") or "")
+        if cur is None:
+            return {"state": "absent"}
+        out = {"state": "revoked" if rec.get("revoked") else "active", "grant": rec["current"],
+               "fingerprint": cur["fingerprint"], "expiresAt": cur["expiresAt"], "renewals": rec["renewals"]}
+        p = rec.get("pending")
+        if p and not rec.get("revoked"):
+            g = state["grants"][p["grant"]]
+            age = (self.now() - parse_stamp(p["at"])).total_seconds()
+            out["pending"] = {"renewal": p["renewal"], "grant": p["grant"], "fingerprint": g["fingerprint"],
+                              "expiresAt": g["expiresAt"], "stale": age >= self.cfg["grace"], "mine": p["client"] == cid}
+        lost = [{"grant": gid, "expiresAt": g["expiresAt"]} for gid, g in sorted(state["grants"].items())
+                if g["record"] == rid and g.get("inPool") and g["state"] not in LIVE
+                and parse_stamp(g["expiresAt"]) > self.now()]
+        if lost:
+            # Uma chave que devia estar retirada e que o pool ainda pode aceitar.
+            out["lost"] = lost[-8:]
+        return out
+
+    def renewal_target(self, state, a):
+        rid, rec = self.record(state, a)
+        check(rec is not None and self.same(rec, a), "no_grant")
+        return rid, rec
+
+    def op_renew(self, state, cid, client, a):
+        rid, rec = self.record(state, a)
+        if rec is None or not self.same(rec, a):
+            return {"renewal": a["renewal"], "state": "refused"}
+        if rec.get("revoked"):
+            return {"renewal": a["renewal"], "state": "revoked"}
+        seen = state["renewals"].get(a["renewal"])
+        if seen is not None:
+            check(seen["record"] == rid and seen["from"] == a["grant"], "renewal_conflict")
+            g = state["grants"].get(seen["grant"], {})
+            if g.get("state") in ("pending", "active"):
+                # O mesmo ID de renovação devolve a mesma autorização, nunca outra.
+                return {"renewal": a["renewal"], "state": "issued", "grant": seen["grant"],
+                        "key": self.key(a["pool"], seen["grant"]), "expiresAt": g["expiresAt"]}
+            return {"renewal": a["renewal"], "state": "refused"}
+        cur = state["grants"].get(rec.get("current") or "")
+        now = self.now()
+        if (a["generation"] < self.floor(state, rid) or a["grant"] != rec.get("current") or cur is None or cur["state"] != "active"
+                or parse_stamp(cur["expiresAt"]) <= now or rec.get("pending")):
+            # Outro coordenador já renovou ou tem uma renovação em curso. Nada é emitido.
+            return {"renewal": a["renewal"], "state": "refused"}
+        try:
+            self.allow(state, client, cid)
+        except Refuse:
+            return {"renewal": a["renewal"], "state": "refused"}
+        state["renewals"][a["renewal"]] = {"record": rid, "from": a["grant"], "grant": None, "client": cid,
+                                           "at": stamp(now)}
+        try:
+            gid, g = self.new_grant(state, cid, rid, a["pool"], "renew", a["renewal"],
+                                    after=parse_stamp(cur["expiresAt"]))
+        except Refuse:
+            state["renewals"][a["renewal"]]["state"] = "aborted"
+            return {"renewal": a["renewal"], "state": "refused"}
+        state["renewals"][a["renewal"]]["grant"] = gid
+        rec["pending"] = {"renewal": a["renewal"], "grant": gid, "client": cid, "at": stamp(now)}
+        return {"renewal": a["renewal"], "state": "issued", "grant": gid, "key": self.key(a["pool"], gid),
+                "expiresAt": g["expiresAt"]}
+
+    def op_status(self, state, cid, client, a):
+        rid, rec = self.record(state, a)
+        if rec is None or not self.same(rec, a):
+            return {"renewal": a["renewal"], "state": "absent"}
+        if rec.get("revoked"):
+            return {"renewal": a["renewal"], "state": "revoked"}
+        seen = state["renewals"].get(a["renewal"])
+        g = state["grants"].get((seen or {}).get("grant") or "")
+        if seen is None or seen["record"] != rid or g is None or g["state"] not in ("pending", "active", "superseded"):
+            # Nada utilizável ficou desta renovação: abortada, perdida e retirada, ou nunca pedida.
+            return {"renewal": a["renewal"], "state": "absent"}
+        return {"renewal": a["renewal"], "state": "issued", "grant": seen["grant"], "expiresAt": g["expiresAt"]}
+
+    def op_confirm(self, state, cid, client, a):
+        """O verificador provou a chave nova a partir do destino. Ela passa a atual e a anterior sai do pool."""
+        rid, rec = self.renewal_target(state, a)
+        check(not rec.get("revoked"), "revoked")
+        seen = state["renewals"].get(a["renewal"])
+        check(seen is not None and seen["record"] == rid and seen["from"] == a["grant"], "renewal_unknown")
+        if rec.get("current") == seen["grant"]:
+            return {"renewal": a["renewal"], "state": "confirmed", "grant": seen["grant"]}
+        p = rec.get("pending")
+        check(p is not None and p["renewal"] == a["renewal"] and rec.get("current") == a["grant"], "renewal_unknown")
+        g = state["grants"][p["grant"]]
+        check(g["state"] == "pending" and parse_stamp(g["expiresAt"]) > self.now(), "renewal_unknown")
+        g["state"] = "active"
+        self.retire(state, a["grant"], "superseded")
+        rec.update(current=p["grant"], pending=None, renewals=rec["renewals"] + 1)
+        return {"renewal": a["renewal"], "state": "confirmed", "grant": p["grant"]}
+
+    def op_revoke(self, state, cid, client, a):
+        """Retira a chave de uma renovação que não chegou ao destino. Nunca a autorização atual."""
+        rid, rec = self.renewal_target(state, a)
+        seen = state["renewals"].get(a["renewal"])
+        if seen is None or seen["record"] != rid or not seen.get("grant"):
+            return {"renewal": a["renewal"], "state": "absent"}
+        check(seen["grant"] != rec.get("current"), "grant_current")
+        g = state["grants"][seen["grant"]]
+        p = rec.get("pending")
+        if p and p["renewal"] == a["renewal"]:
+            age = (self.now() - parse_stamp(p["at"])).total_seconds()
+            if p["client"] != cid and age < self.cfg["grace"]:
+                # Outro coordenador pode estar a entregar esta chave agora.
+                return {"renewal": a["renewal"], "state": "busy"}
+            rec["pending"] = None
+        self.retire(state, seen["grant"], "lost")
+        check(not g.get("inPool"), "backend_failed", 4)
+        return {"renewal": a["renewal"], "state": "revoked"}
+
+    # -- operações do operador, no anfitrião do emissor
+
+    def withdraw(self, state, rid, by):
+        """Revoga a geração registada. Corre sempre dentro do bloqueio que a leu."""
+        rec = state["records"][rid]
+        rec["revoked"] = {"at": stamp(self.now()), "by": by}
+        rec["pending"] = None
+        mine = {gid: g for gid, g in state["grants"].items() if g["record"] == rid}
+        for g in mine.values():
+            if g["state"] in LIVE:
+                g["state"] = "revoked"
+        # A intenção fica em disco antes de falar com o pool. Uma interrupção nunca devolve a chave ao uso.
+        self.save(state)
+        for gid, g in mine.items():
+            if g.get("inPool"):
+                if self.backend.remove(g["pool"], gid):
+                    g["inPool"] = False
+                    g.pop("removeFailed", None)
+                else:
+                    g["removeFailed"] = stamp(self.now())
+        self.save(state)
+        return [gid for gid, g in mine.items() if g.get("inPool")]
+
+    def revoke_machine(self, pool, name):
+        """Decisão do operador: revoga a máquina, seja qual for a geração registada."""
+        with self.locked() as state:
+            rid = "%s/%s" % (pool, name)
+            rec = state["records"].get(rid)
+            check(rec is not None, "no_grant", 4)
+            left = self.withdraw(state, rid, "operator")
+        self.log("revoke", "operator", name, rec["generation"], "revoked")
+        return left
+
+    def revoke_generation(self, pool, name, generation, environment):
+        """Revoga só se a geração registada for a indicada. Compara e revoga no mesmo bloqueio.
+
+        `environment` é o ambiente T3 da máquina, ou `-` se quem pede não o conhece.
+        """
+        with self.locked() as state:
+            rid = "%s/%s" % (pool, name)
+            rec = state["records"].get(rid)
+            left = []
+            if rec is None or rec["generation"] < generation:
+                found = "absent"
+            elif rec["generation"] > generation:
+                found = "superseded"
+            elif environment not in ("-", rec["environmentId"]):
+                found = "mismatch"
+            else:
+                found = "revoked"
+                left = self.withdraw(state, rid, "generation")
+        self.log("revoke-generation", "operator", name, generation, found)
+        return {"record": rid, "generation": generation, "state": found, "stillInPool": left}
+
+    def retire_generation(self, pool, name, generation, environment):
+        """A geração saiu da frota: revoga-a se foi emitida, ou impede para sempre que o venha a ser.
+
+        Ao contrário de `revoke_generation`, não deixa em aberto uma emissão ainda a caminho. Não toca
+        nas chaves de outra geração. O ambiente só é comparado se houver um registo.
+        """
+        check(pool in self.cfg["pools"], "pool_unknown", 4)
+        with self.locked() as state:
+            rid = "%s/%s" % (pool, name)
+            rec = state["records"].get(rid)
+            left = []
+            if rec is not None and rec["generation"] == generation:
+                if environment not in ("-", rec["environmentId"]):
+                    found = "mismatch"
+                else:
+                    found = "revoked"
+                    left = self.withdraw(state, rid, "generation")
+            elif rec is not None and rec["generation"] > generation:
+                found = "superseded"
+            else:
+                # Também quando já se fechou uma geração posterior: esta nunca será emitida.
+                found = "retired"
+                if self.floor(state, rid) < generation:
+                    state.setdefault("retired", {})[rid] = {"generation": generation, "at": stamp(self.now())}
+                    self.save(state)
+        self.log("retire-generation", "operator", name, generation, found)
+        return {"record": rid, "generation": generation, "state": found, "stillInPool": left}
+
+    def show(self):
+        with self.locked() as state:
+            self.sweep(state)
+            out = []
+            for rid, rec in sorted(state["records"].items()):
+                live = [gid for gid, g in state["grants"].items() if g["record"] == rid and g.get("inPool")]
+                cur = state["grants"].get(rec.get("current") or "", {})
+                out.append({"record": rid, "generation": rec["generation"], "current": rec.get("current"),
+                            "expiresAt": cur.get("expiresAt"), "pending": (rec.get("pending") or {}).get("grant"),
+                            "revoked": bool(rec.get("revoked")), "renewals": rec["renewals"], "inPool": live})
+            for rid, r in sorted(state.get("retired", {}).items()):
+                if rid not in state["records"]:
+                    out.append({"record": rid, "generation": r["generation"], "current": None, "expiresAt": None,
+                                "pending": None, "revoked": True, "renewals": 0, "inPool": []})
+        return out
+
+
+# ------------------------------------------------------------------ servidor
+
+
+def server_context(base, cfg):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(str(base / "server.pem"), str(base / "server.key"))
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    # Cada certificado de cliente autoassinado é a sua própria âncora. A impressão é verificada depois.
+    ctx.load_verify_locations(cadata="".join(c["pem"] for c in cfg["clients"].values()))
+    return ctx
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "fleet-issuer"
+    sys_version = ""
+
+    def log_message(self, *_):
+        pass
+
+    def setup(self):
+        self.request.settimeout(10)
+        try:
+            self.request.do_handshake()
+        except (ssl.SSLError, OSError):
+            self.server.issuer.log("tls_refused", "-", "-", "-", "-")
+            raise
+        super().setup()
+
+    def reply(self, code, body):
+        data = (json.dumps(body, separators=(",", ":")) + "\n").encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        issuer = self.server.issuer
+        der = self.request.getpeercert(binary_form=True) or b""
+        fp = hashlib.sha256(der).hexdigest()
+        cid = next((k for k, c in issuer.cfg["clients"].items() if hmac.compare_digest(c["sha256"], fp)), None)
+        if cid is None or self.path != "/v1/op":
+            issuer.log("refused", "-", "-", "-", "client_unknown")
+            self.reply(403, {"code": 3, "reason": "client_unknown"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 < n <= MAX_BODY:
+                raise ValueError
+            body = unique_json(self.rfile.read(n).decode("utf-8"))
+            if not isinstance(body, dict) or set(body) != {"op", "args"}:
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            self.reply(400, {"code": 3, "reason": "invalid_request"})
+            return
+        try:
+            code, out = issuer.request(cid, body["op"], body["args"])
+            self.reply(200, {"code": code, "reply": out})
+        except Refuse as r:
+            issuer.log("refused", cid, "-", "-", r.reason)
+            self.reply(200, {"code": r.code, "reason": r.reason})
+        except Exception:  # noqa: BLE001 - nunca revelar detalhes internos
+            issuer.log("error", cid, "-", "-", "internal")
+            self.reply(500, {"code": 4, "reason": "internal_error"})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, issuer, ctx):
+        host, port = issuer.cfg["host"], issuer.cfg["port"]
+        self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self.issuer, self.ctx = issuer, ctx
+        super().__init__((host, port), Handler)
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        return self.ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+def stderr_log(*parts):
+    # Só operação, cliente, nome, geração e resultado. Nunca chaves, impressões completas ou corpos.
+    sys.stderr.write("%s %s\n" % (stamp(dt.datetime.now(dt.timezone.utc)), " ".join(str(p) for p in parts)))
+    sys.stderr.flush()
+
+
+def serve(base):
+    base = private_dir(Path(base))
+    issuer = Issuer(base, log=stderr_log)
+    srv = Server(issuer, server_context(base, issuer.cfg))
+    stderr_log("listening", issuer.cfg["host"], srv.server_address[1], "clients", len(issuer.cfg["clients"]))
+    stop = threading.Event()
+
+    def sweeper():
+        while not stop.wait(SWEEP):
+            try:
+                with issuer.locked() as state:
+                    issuer.sweep(state)
+            except Exception:  # noqa: BLE001 - a próxima volta tenta de novo
+                stderr_log("sweep_failed")
+
+    threading.Thread(target=sweeper, daemon=True).start()
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        srv.server_close()
+    return 0
+
+
+# ------------------------------------------------------------------ cliente
+
+
+def load_client(path):
+    path = Path(path)
+    check(path.is_absolute(), "client_config_invalid", 4)
+    private_dir(path.parent)
+    try:
+        c = unique_json(read_private(path, 16 << 10).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refuse("client_config_invalid", 4) from None
+    strict(c, ("version", "url", "issuer", "cert", "key"))
+    check(c["version"] == 1 and match(SHA256, c["issuer"]), "client_config_invalid", 4)
+    u = urlsplit(c["url"]) if isinstance(c["url"], str) else None
+    check(u is not None and u.scheme == "https" and u.port and u.path in ("", "/") and not u.username
+          and not u.password and not u.query and not u.fragment, "client_config_invalid", 4)
+    check(private_host(u.hostname), "issuer_public", 4)
+    for k in ("cert", "key"):
+        check(isinstance(c[k], str) and os.path.isabs(c[k]), "client_config_invalid", 4)
+        read_private(Path(c[k]), 16 << 10)
+    return {"host": u.hostname, "port": u.port, "issuer": c["issuer"], "cert": c["cert"], "key": c["key"]}
+
+
+def client_call(cfg, op, args):
+    """Uma ligação TLS 1.3, certificado do emissor fixado por SHA-256 antes de enviar o pedido."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.load_cert_chain(cfg["cert"], cfg["key"])
+    body = json.dumps({"op": op, "args": args}, separators=(",", ":")).encode()
+    with socket.create_connection((cfg["host"], cfg["port"]), timeout=CLIENT_TIMEOUT) as raw:
+        with ctx.wrap_socket(raw, server_hostname=None) as s:
+            der = s.getpeercert(binary_form=True) or b""
+            check(hmac.compare_digest(hashlib.sha256(der).hexdigest(), cfg["issuer"]), "issuer_mismatch", 4)
+            s.sendall(b"POST /v1/op HTTP/1.1\r\nHost: fleet-issuer\r\nContent-Type: application/json\r\n"
+                      b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            data = b""
+            while len(data) < 64 << 10:
+                chunk = s.recv(8192)
+                if not chunk:
+                    break
+                data += chunk
+    head, _, payload = data.partition(b"\r\n\r\n")
+    check(head.startswith(b"HTTP/1."), "issuer_invalid", 4)
+    try:
+        out = unique_json(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refuse("issuer_invalid", 4) from None
+    check(isinstance(out, dict) and integer(out.get("code")), "issuer_invalid", 4)
+    return out
+
+
+def client_main(argv):
+    """`fleet-issuer client CONFIG OP ARGS…`: uma linha JSON no stdout, saída 0 só com resposta do contrato."""
+    try:
+        check(len(argv) >= 2, "invalid_request", 2)
+        cfg = load_client(argv[0])
+        op, args = argv[1], argv[2:]
+        check(op in OPS and len(args) == len(OPS[op]), "invalid_request", 2)
+        out = client_call(cfg, op, args)
+    except Refuse as r:
+        sys.stderr.write("fleet-issuer client: %s\n" % r.reason)
+        return r.code
+    except (OSError, ssl.SSLError):
+        sys.stderr.write("fleet-issuer client: unreachable\n")
+        return 4
+    if out["code"] != 0 or not isinstance(out.get("reply"), dict):
+        sys.stderr.write("fleet-issuer client: %s\n" % out.get("reason", "refused"))
+        return out["code"] if out["code"] in (3, 4) else 4
+    sys.stdout.write(json.dumps(out["reply"], separators=(",", ":")) + "\n")
+    return 0
+
+
+# ------------------------------------------------------------------ administração
+
+
+def init(base, host, port):
+    base = Path(base)
+    check(not base.exists(), "exists", 4)
+    os.makedirs(base, mode=0o700)
+    private_dir(base)
+    os.makedirs(base / "clients", mode=0o700)
+    fd = os.open(base / "issuer.secret", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(base64.b64encode(secrets.token_bytes(32)) + b"\n")
+    fp = make_cert(base, "server", "fleet-issuer")
+    cfg = {"version": 1, "listen": {"host": host, "port": port}, "pendingGraceSeconds": GRACE, "pools": {},
+           "clients": {}}
+    write_private(base / "config.json", (json.dumps(cfg, indent=1) + "\n").encode())
+    print(json.dumps({"issuer": fp}))
+    return 0
+
+
+def keygen(directory, cid):
+    directory = private_dir(Path(directory), create=True)
+    check(match(CLIENT, cid), "invalid_request", 2)
+    fp = make_cert(directory, "client", "fleet-coordinator-" + cid)
+    print(json.dumps({"client": cid, "sha256": fp, "cert": str(directory / "client.pem")}))
+    return 0
+
+
+def add_client(base, cid, pem_path, pools, machines):
+    base = private_dir(Path(base))
+    check(match(CLIENT, cid), "invalid_request", 2)
+    pem = Path(pem_path).read_text()
+    check("PRIVATE KEY" not in pem, "invalid_request", 2)
+    fp = cert_sha256(pem)
+    raw = read_private(base / "config.json", MAX_CONFIG)
+    cfg = unique_json(raw.decode("utf-8"))
+    write_private(base / "clients" / (cid + ".pem"), pem.encode())
+    cfg["clients"][cid] = {"sha256": fp, "pools": pools, "machines": machines}
+    write_private(base / "config.json", (json.dumps(cfg, indent=1) + "\n").encode())
+    load_config(base)
+    print(json.dumps({"client": cid, "sha256": fp}))
+    return 0
+
+
+USAGE = """uso:
+  fleet-issuer init DIR HOST PORT
+  fleet-issuer add-client DIR ID CERT.pem POOL[,POOL] MÁQUINA[,MÁQUINA]
+  fleet-issuer serve DIR
+  fleet-issuer show DIR
+  fleet-issuer sweep DIR
+  fleet-issuer revoke DIR POOL NOME
+  fleet-issuer revoke-generation DIR POOL NOME GERAÇÃO AMBIENTE|-
+  fleet-issuer retire-generation DIR POOL NOME GERAÇÃO AMBIENTE|-
+  fleet-issuer keygen DIR ID
+  fleet-issuer client CONFIG OPERAÇÃO ARGS…
+"""
+
+
+def main(argv):
+    os.umask(0o077)
+    if argv[:1] == ["client"]:
+        return client_main(argv[1:])
+    try:
+        cmd = argv[0] if argv else ""
+        if cmd == "init" and len(argv) == 4:
+            return init(argv[1], argv[2], int(argv[3]))
+        if cmd == "keygen" and len(argv) == 3:
+            return keygen(argv[1], argv[2])
+        if cmd == "add-client" and len(argv) == 6:
+            return add_client(argv[1], argv[2], argv[3], argv[4].split(","), argv[5].split(","))
+        if cmd == "serve" and len(argv) == 2:
+            return serve(argv[1])
+        if cmd == "show" and len(argv) == 2:
+            print(json.dumps(Issuer(Path(argv[1])).show(), indent=1))
+            return 0
+        if cmd == "sweep" and len(argv) == 2:
+            issuer = Issuer(Path(argv[1]), log=stderr_log)
+            with issuer.locked() as state:
+                issuer.sweep(state)
+            return 0
+        if cmd == "revoke" and len(argv) == 4:
+            left = Issuer(Path(argv[1]), log=stderr_log).revoke_machine(argv[2], argv[3])
+            print(json.dumps({"revoked": argv[3], "stillInPool": left}))
+            return 0 if not left else 5
+        if cmd == "revoke-generation" and len(argv) == 6 and match(GEN, argv[4]):
+            out = Issuer(Path(argv[1]), log=stderr_log).revoke_generation(argv[2], argv[3], int(argv[4]), argv[5])
+            print(json.dumps(out))
+            # 3: a condição falhou e nada mudou.
+            return 3 if out["state"] != "revoked" else 5 if out["stillInPool"] else 0
+        if (cmd == "retire-generation" and len(argv) == 6 and match(REF, argv[2]) and match(NAME, argv[3])
+                and match(GEN, argv[4]) and (argv[5] == "-" or match(ID, argv[5]))):
+            out = Issuer(Path(argv[1]), log=stderr_log).retire_generation(argv[2], argv[3], int(argv[4]), argv[5])
+            print(json.dumps(out))
+            return 3 if out["state"] not in ("revoked", "retired") else 5 if out["stillInPool"] else 0
+    except Refuse as r:
+        sys.stderr.write("fleet-issuer: %s\n" % r.reason)
+        return r.code
+    except ValueError:
+        pass
+    sys.stderr.write(USAGE)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

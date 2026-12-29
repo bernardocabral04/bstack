@@ -1,0 +1,29 @@
+{
+  "machines": [
+    {
+      "id": "laptop", "name": "laptop.example.com", "icon": "laptop",
+      "ageSeconds": 6, "cpuPercent": 23, "usedMemoryBytes": 9400000000, "totalMemoryBytes": 16000000000,
+      "usedSwapBytes": 1000000000, "totalSwapBytes": 4000000000,
+      "freeDiskBytes": 84000000000, "totalDiskBytes": 512000000000,
+      "diskReadBytesPerSecond": 12000000, "diskWriteBytesPerSecond": 3000000,
+      "receivedBytesPerSecond": 4800000, "sentBytesPerSecond": 325000,
+      "memoryPressure": "normal", "cpuPressureEstimate": "normal", "diskPressureEstimate": "warning"
+    },
+    {
+      "id": "desktop", "name": "desktop.example.org", "icon": "desktop",
+      "ageSeconds": 2, "cpuPercent": 67, "usedMemoryBytes": 27400000000, "totalMemoryBytes": 32000000000,
+      "receivedBytesPerSecond": 23100000, "sentBytesPerSecond": 8100000,
+      "memoryPressure": "warning"
+    },
+    {
+      "id": "server", "name": "server.example.com", "icon": "server",
+      "ageSeconds": 8, "cpuPercent": 91, "usedMemoryBytes": 15300000000, "totalMemoryBytes": 16000000000,
+      "usedSwapBytes": 7600000000, "totalSwapBytes": 8000000000,
+      "freeDiskBytes": 250000000000, "totalDiskBytes": 1000000000000,
+      "diskReadBytesPerSecond": 0, "diskWriteBytesPerSecond": 260000,
+      "receivedBytesPerSecond": 768000, "sentBytesPerSecond": 1300000,
+      "cpuPressurePercent": 14.2, "memoryPressurePercent": 1.8, "diskPressurePercent": 0.3
+    },
+    { "id": "workstation", "name": "workstation.example.org", "icon": "mac-studio", "ageSeconds": 297 }
+  ]
+}

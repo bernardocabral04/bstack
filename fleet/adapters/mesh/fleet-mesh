@@ -1,0 +1,1567 @@
+#!/usr/bin/env -S python3 -I
+"""fleet-mesh: one-direction T3 link adapter for the Fleet access matrix.
+
+Reads one JSON request on stdin and writes one JSON result on stdout. Each call
+covers exactly one direction (source -> destination), or the CPA grant of one retired machine. Trust comes only from a
+private policy outside any checkout, matched on the full identity tuple. Pairing
+codes, bearer tokens and CLI output never reach stdout or stderr.
+
+See README.md next to this file for the contract, configuration and limits.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+VERSION = 1
+SCOPE = "full-access"
+ACTIONS = ("link", "verify", "renew", "revoke", "lookup", "preflight")
+# Per machine, not per direction: withdraws the CPA grant of one retired generation at the issuer.
+CPA_ACTIONS = ("cpa-revoke", "cpa-preflight")
+CPA_FIELDS = {"version", "action", "requestId", "name", "generation", "environmentId", "cpa"}
+IDENTITY_FIELDS = ("name", "generation", "provider", "externalId", "environmentId", "port")
+REQUEST_FIELDS = {"version", "action", "requestId", "source", "destination", "scope"}
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+SECRET_RE = re.compile(r"^[\x21-\x7e]{8,4096}$")
+MAX_INPUT = 64 * 1024
+MAX_FILE = 1024 * 1024
+CMD_TIMEOUT = 30
+HTTP_TIMEOUT = 30
+LOCK_WAIT = 90
+PAIRING_TTL = "2m"
+GRANT_MARGIN = dt.timedelta(minutes=1)
+# Optional operator limit on the age of one T3 session inside a grant. Fleet renews before it
+# and cuts at it, so a long grant never means a long-lived session.
+SESSION_MIN, SESSION_MAX = 600, 90 * 86400
+GRANT_FIELDS = {"id", "source", "destination", "scope", "issuedAt", "expiresAt"}
+# Proof failures that show the renewed link is not the authorised one. Anything else may be transient.
+PROOF_DENIALS = ("capability_denied", "access_insufficient", "wrong_destination", "proof_mismatch")
+MCP_PROTOCOL = "2025-06-18"
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def rfc3339(value: dt.datetime) -> str:
+    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(value) -> dt.datetime | None:
+    if not isinstance(value, str) or not 10 < len(value) < 64:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+@dataclasses.dataclass
+class Result:
+    status: str
+    reason: str
+    verified: bool = False
+    expires_at: dt.datetime | None = None
+
+    def to_dict(self) -> dict:
+        out = {"version": VERSION, "status": self.status, "reason": self.reason,
+               "verified": bool(self.verified and self.status == "ok")}
+        if self.expires_at is not None:
+            out["expiresAt"] = rfc3339(self.expires_at)
+        return out
+
+
+class Stop(Exception):
+    """Ends the action with a fixed result. Never carries private text."""
+
+    def __init__(self, status: str, reason: str, verified: bool = False):
+        super().__init__(reason)
+        self.result = Result(status, reason, verified)
+
+
+class Unreachable(Exception):
+    """An environment did not answer. The caller decides what that means."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Identity:
+    name: str
+    generation: int
+    provider: str
+    externalId: str
+    environmentId: str
+    port: int
+
+    def key(self) -> str:
+        return "|".join(str(getattr(self, f)) for f in IDENTITY_FIELDS)
+
+
+def parse_identity(obj, status="failed", reason="invalid_request") -> Identity:
+    if not isinstance(obj, dict) or set(obj) != set(IDENTITY_FIELDS):
+        raise Stop(status, reason)
+    for f in ("name", "provider", "externalId", "environmentId"):
+        if not isinstance(obj[f], str) or not TOKEN_RE.match(obj[f]):
+            raise Stop(status, reason)
+    gen, port = obj["generation"], obj["port"]
+    if type(gen) is not int or not 1 <= gen <= 2**31:
+        raise Stop(status, reason)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise Stop(status, reason)
+    return Identity(**{f: obj[f] for f in IDENTITY_FIELDS})
+
+
+@dataclasses.dataclass(frozen=True)
+class Request:
+    action: str
+    request_id: str
+    source: Identity
+    destination: Identity
+
+
+def parse_request(raw: str) -> Request:
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise Stop("failed", "invalid_request") from None
+    if not isinstance(obj, dict) or set(obj) != REQUEST_FIELDS:
+        raise Stop("failed", "invalid_request")
+    if type(obj["version"]) is not int or obj["version"] != VERSION:
+        raise Stop("failed", "unsupported_version")
+    if obj["action"] not in ACTIONS:
+        raise Stop("failed", "invalid_request")
+    if not isinstance(obj["requestId"], str) or not TOKEN_RE.match(obj["requestId"]):
+        raise Stop("failed", "invalid_request")
+    if obj["scope"] != SCOPE:
+        raise Stop("failed", "unsupported_scope")
+    src, dst = parse_identity(obj["source"]), parse_identity(obj["destination"])
+    if src.environmentId == dst.environmentId:
+        raise Stop("failed", "same_environment")
+    return Request(obj["action"], obj["requestId"], src, dst)
+
+
+# --- private configuration -------------------------------------------------
+
+
+def mesh_home(environ) -> Path:
+    raw = environ.get("FLEET_MESH_HOME")
+    if raw:
+        return Path(raw)
+    base = environ.get("XDG_CONFIG_HOME") or str(Path(environ.get("HOME", "/nonexistent")) / ".config")
+    return Path(base) / "fleet" / "mesh"
+
+
+def inside_worktree(path: Path) -> bool:
+    for parent in (path, *path.parents):
+        if (parent / ".git").exists():
+            return True
+    return False
+
+
+def check_private(path: Path, want_dir: bool) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise
+    kind_ok = stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)
+    if not kind_ok or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise Stop("blocked", "policy_insecure")
+
+
+def ensure_home(home: Path) -> Path:
+    if not home.is_absolute():
+        raise Stop("blocked", "policy_insecure")
+    try:
+        check_private(home, want_dir=True)
+    except FileNotFoundError:
+        raise Stop("blocked", "policy_missing") from None
+    real = home.resolve()
+    if inside_worktree(real):
+        raise Stop("blocked", "policy_insecure")
+    return real
+
+
+def read_private_json(path: Path, missing: str):
+    try:
+        check_private(path, want_dir=False)
+    except FileNotFoundError:
+        raise Stop("blocked", missing) from None
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise Stop("blocked", "policy_invalid")
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise Stop("blocked", "policy_invalid") from None
+
+
+@dataclasses.dataclass(frozen=True)
+class Grant:
+    id: str
+    source: Identity
+    destination: Identity
+    issued_at: dt.datetime
+    expires_at: dt.datetime
+    session_seconds: int | None = None
+
+
+def load_policy(home: Path) -> list[Grant]:
+    obj = read_private_json(home / "policy.json", "policy_missing")
+    if not isinstance(obj, dict) or obj.get("version") != VERSION or not isinstance(obj.get("grants"), list):
+        raise Stop("blocked", "policy_invalid")
+    grants, ids = [], set()
+    for g in obj["grants"]:
+        if not isinstance(g, dict) or set(g) - {"sessionSeconds"} != GRANT_FIELDS:
+            raise Stop("blocked", "policy_invalid")
+        cap = g.get("sessionSeconds")
+        if "sessionSeconds" in g and (type(cap) is not int or not SESSION_MIN <= cap <= SESSION_MAX):
+            raise Stop("blocked", "policy_invalid")
+        issued, expires = parse_time(g["issuedAt"]), parse_time(g["expiresAt"])
+        if (g["scope"] != SCOPE or not isinstance(g["id"], str) or not TOKEN_RE.match(g["id"])
+                or g["id"] in ids or not issued or not expires or expires <= issued):
+            raise Stop("blocked", "policy_invalid")
+        src = parse_identity(g["source"], "blocked", "policy_invalid")
+        dst = parse_identity(g["destination"], "blocked", "policy_invalid")
+        if src.environmentId == dst.environmentId:
+            raise Stop("blocked", "policy_invalid")
+        ids.add(g["id"])
+        grants.append(Grant(g["id"], src, dst, issued, expires, cap))
+    return grants
+
+
+@dataclasses.dataclass(frozen=True)
+class Environment:
+    identity: Identity
+    t3: tuple[str, ...]
+    base_dir: str | None
+    link_url: str | None
+    id_file: str | None
+    mcp_url: str | None
+    token_command: tuple[str, ...] | None
+    force_stop: bool = False
+    run_index: tuple[str, ...] | None = None
+    # Environments the manager crosses to reach this one. None: the operator declared nothing.
+    control_via: tuple[str, ...] | None = None
+
+
+def _argv(value) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if (not isinstance(value, list) or not value or len(value) > 32
+            or not all(isinstance(a, str) and a and "\0" not in a for a in value)):
+        raise Stop("blocked", "environments_invalid")
+    return tuple(value)
+
+
+def _via(value) -> tuple[str, ...]:
+    if (not isinstance(value, list) or len(value) > 32 or len(set(map(str, value))) != len(value)
+            or not all(isinstance(v, str) and TOKEN_RE.match(v) for v in value)):
+        raise Stop("blocked", "environments_invalid")
+    return tuple(value)
+
+
+def _url(value, path_ok: bool) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Stop("blocked", "environments_invalid")
+    parts = urlsplit(value)
+    if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password
+            or parts.query or parts.fragment or (not path_ok and parts.path not in ("", "/"))
+            or any(c.isspace() for c in value)):
+        raise Stop("blocked", "environments_invalid")
+    return value
+
+
+def load_environments(home: Path) -> dict[str, Environment]:
+    obj = read_private_json(home / "environments.json", "environments_missing")
+    if not isinstance(obj, dict) or obj.get("version") != VERSION or not isinstance(obj.get("environments"), list):
+        raise Stop("blocked", "environments_invalid")
+    allowed = {"identity", "t3", "linkUrl", "environmentIdFile", "mcp", "forceStopOnRevoke", "runIndexCommand",
+               "controlVia"}
+    out: dict[str, Environment] = {}
+    for e in obj["environments"]:
+        if not isinstance(e, dict) or not set(e) <= allowed or "identity" not in e or "t3" not in e:
+            raise Stop("blocked", "environments_invalid")
+        ident = parse_identity(e["identity"], "blocked", "environments_invalid")
+        if ident.environmentId in out:
+            raise Stop("blocked", "environments_invalid")
+        t3 = e["t3"]
+        if not isinstance(t3, dict) or not set(t3) <= {"argv", "baseDir"} or "argv" not in t3:
+            raise Stop("blocked", "environments_invalid")
+        base_dir = t3.get("baseDir")
+        if base_dir is not None and (not isinstance(base_dir, str) or not base_dir.startswith("/")):
+            raise Stop("blocked", "environments_invalid")
+        link_url = _url(e.get("linkUrl"), path_ok=False)
+        if link_url is not None and (urlsplit(link_url).port or 0) != ident.port:
+            raise Stop("blocked", "environments_invalid")
+        id_file = e.get("environmentIdFile")
+        if id_file is not None and (not isinstance(id_file, str) or not id_file.startswith("/")):
+            raise Stop("blocked", "environments_invalid")
+        mcp = e.get("mcp")
+        mcp_url = token_cmd = None
+        if mcp is not None:
+            if not isinstance(mcp, dict) or set(mcp) != {"url", "tokenCommand"}:
+                raise Stop("blocked", "environments_invalid")
+            mcp_url, token_cmd = _url(mcp["url"], path_ok=True), _argv(mcp["tokenCommand"])
+        force = e.get("forceStopOnRevoke", False)
+        if not isinstance(force, bool):
+            raise Stop("blocked", "environments_invalid")
+        index = _argv(e.get("runIndexCommand"))
+        if "runIndexCommand" in e and not index:
+            raise Stop("blocked", "environments_invalid")
+        out[ident.environmentId] = Environment(ident, _argv(t3["argv"]), base_dir, link_url, id_file,
+                                               mcp_url, token_cmd, force, index,
+                                               _via(e["controlVia"]) if "controlVia" in e else None)
+    return out
+
+
+class State:
+    """Adapter-owned record of sessions and revocations. Holds no secrets."""
+
+    def __init__(self, home: Path):
+        self.path = home / "state.json"
+        self.lock_path = home / "state.lock"
+
+    @contextlib.contextmanager
+    def edit(self):
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            data = self._read()
+            yield data
+            self._write(data)
+        finally:
+            os.close(fd)
+
+    def snapshot(self) -> dict:
+        return self._read()
+
+    def _read(self) -> dict:
+        if not self.path.exists():
+            return {"version": VERSION, "links": {}, "revoked": {}, "renewals": {}}
+        data = read_private_json(self.path, "state_missing")
+        if (not isinstance(data, dict) or data.get("version") != VERSION
+                or not isinstance(data.get("links"), dict) or not isinstance(data.get("revoked"), dict)
+                or not isinstance(data.setdefault("renewals", {}), dict)):
+            raise Stop("blocked", "state_invalid")
+        return data
+
+    def _write(self, data: dict) -> None:
+        fd, tmp = tempfile.mkstemp(prefix=".state-", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+
+def direction_key(src: Identity, dst: Identity) -> str:
+    return src.key() + " -> " + dst.key()
+
+
+@contextlib.contextmanager
+def environment_locks(home: Path, *idents: Identity):
+    """Serialises every call that touches the same environment, in a fixed order.
+
+    Sessions are attributed by diffing the destination's session list, so nothing else
+    run by this adapter may create sessions there in the meantime.
+    """
+    locks = home / "locks"
+    locks.mkdir(mode=0o700, exist_ok=True)
+    fds = []
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        for eid in sorted({i.environmentId for i in idents}):
+            name = hashlib.sha256(eid.encode()).hexdigest()[:24] + ".lock"
+            fd = os.open(locks / name, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fds.append(fd)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        raise Stop("failed", "busy") from None
+                    time.sleep(0.05)
+        yield
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+# --- external interfaces ---------------------------------------------------
+
+
+def run_process(argv, stdin_text=None, timeout=CMD_TIMEOUT):
+    """Runs argv with output captured. Returns (returncode, stdout). Raises on timeout."""
+    try:
+        p = subprocess.run(list(argv), input=stdin_text if stdin_text is not None else "", text=True,
+                           capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError from None
+    except OSError:
+        return 127, ""
+    return p.returncode, p.stdout
+
+
+class T3Cli:
+    """The real T3 CLI (tried with v0.1.16 and v0.1.17) on one environment, reached through the configured argv."""
+
+    def __init__(self, env: Environment, run):
+        self.env, self.run = env, run
+
+    def __call__(self, *args: str, stdin_text: str | None = None):
+        for a in args:
+            if not TOKEN_RE.match(a) and a not in ("-", "--json", "--force", "--from", "--access", "--ttl", "--label"):
+                raise Stop("failed", "unsafe_argument")
+        argv = [*self.env.t3, *args]
+        if self.env.base_dir:
+            argv += ["--base-dir", self.env.base_dir]
+        return self.run(argv, stdin_text)
+
+    def json(self, *args: str):
+        try:
+            code, out = self(*args)
+        except TimeoutError:
+            raise Unreachable from None
+        if code != 0:
+            raise Unreachable
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise Stop("uncertain", "unexpected_cli_output") from None
+
+    def links(self) -> list[dict]:
+        data = self.json("environment", "list", "--json")
+        if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+            raise Stop("uncertain", "unexpected_cli_output")
+        return data
+
+    def sessions(self) -> set[str]:
+        data = self.json("auth", "session", "list", "--json")
+        if not isinstance(data, list) or not all(isinstance(x, dict) and isinstance(x.get("sessionId"), str)
+                                                for x in data):
+            raise Stop("uncertain", "unexpected_cli_output")
+        return {x["sessionId"] for x in data}
+
+
+class McpError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+ERROR_CODES = (
+    ("capability_denied", "capability_denied"),
+    ("no longer accepts", "link_rejected"),
+    ("revoked", "link_rejected"),
+    ("not linked", "link_rejected"),
+    ("full access", "access_insufficient"),
+    ("expired", "link_expired"),
+    ("not available", "destination_unavailable"),
+)
+
+
+class McpClient:
+    """Minimal streamable-HTTP MCP client, as used by tests/mesh/mesh.py."""
+
+    def __init__(self, url: str, token: str, timeout: float = HTTP_TIMEOUT):
+        self.parts = urlsplit(url)
+        self.path = self.parts.path or "/"
+        self.token, self.timeout, self.session = token, timeout, None
+        self.next_id = 1
+
+    def _conn(self):
+        host, port = self.parts.hostname, self.parts.port
+        if self.parts.scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.timeout,
+                                               context=ssl.create_default_context())
+        return http.client.HTTPConnection(host, port, timeout=self.timeout)
+
+    def _send(self, method: str, payload):
+        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json, text/event-stream"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        if self.session:
+            headers.update({"mcp-session-id": self.session, "mcp-protocol-version": MCP_PROTOCOL})
+        conn = self._conn()
+        try:
+            conn.request(method, self.path, json.dumps(payload) if payload is not None else None, headers)
+            res = conn.getresponse()
+            return res.status, res.getheader("mcp-session-id"), res.read(MAX_FILE)
+        finally:
+            conn.close()
+
+    def open(self):
+        init = {"protocolVersion": MCP_PROTOCOL, "capabilities": {},
+                "clientInfo": {"name": "fleet-mesh", "version": str(VERSION)}}
+        try:
+            status, session, _ = self._send("POST", {"jsonrpc": "2.0", "method": "initialize", "params": init,
+                                                     "id": self._id()})
+        except (OSError, http.client.HTTPException):
+            raise Unreachable from None
+        if status == 401 or status == 403:
+            raise McpError("client_rejected")
+        if status != 200 or not session:
+            raise Unreachable
+        self.session = session
+        try:
+            status, _, _ = self._send("POST", {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except (OSError, http.client.HTTPException):
+            raise Unreachable from None
+        if status not in (200, 202):
+            raise Unreachable
+        return self
+
+    def close(self):
+        if self.session:
+            with contextlib.suppress(Exception):
+                self._send("DELETE", None)
+            self.session = None
+
+    def _id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def call(self, name: str, args: dict) -> dict:
+        req = {"jsonrpc": "2.0", "id": self._id(), "method": "tools/call",
+               "params": {"name": name, "arguments": args}}
+        status, _, body = self._send("POST", req)
+        if status == 401 or status == 403:
+            raise McpError("client_rejected")
+        if status != 200:
+            raise McpError("remote_error")
+        if b"data:" in body and not body.lstrip().startswith(b"{"):
+            body = next((x[5:] for x in body.splitlines() if x.startswith(b"data:")), b"")
+        try:
+            response = json.loads(body)
+        except ValueError:
+            raise McpError("remote_error") from None
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict):
+            raise McpError("remote_error")
+        if result.get("isError"):
+            text = json.dumps(result).lower()
+            for needle, code in ERROR_CODES:
+                if needle in text:
+                    raise McpError(code)
+            raise McpError("remote_error")
+        data = result.get("structuredContent")
+        if not isinstance(data, dict):
+            raise McpError("remote_error")
+        return data
+
+
+TERMINAL = {"interrupted", "cancelled", "completed", "failed", "rolled_back"}
+ACTIVE = {"preparing", "queued", "starting", "running", "waiting"}
+
+
+def run_key(thread: str, run: str) -> str:
+    return hashlib.sha256(json.dumps([thread, run]).encode()).hexdigest()
+
+
+RESUME = "effect:restart-continuation:"
+
+
+def from_peer(db, thread: str, run: str, origin, sessions: set[str]) -> bool | None:
+    """Did one of these link sessions ask for this run? None when T3 does not say.
+
+    T3 0.1.17 continues a turn cut short by a restart, or by the agent's exit, in a new run with a
+    message of its own. Its author is the one of the run it resumes, so follow that first.
+    """
+    seen = set()
+    while True:
+        row = db.execute("""
+            SELECT ordinal, json_extract(payload_json, '$.userMessageId'),
+                   json_extract(payload_json, '$.restartContinuationOfRunId')
+            FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
+        """, (thread, run)).fetchone()
+        if row is None or run in seen:
+            return None
+        ordinal, message, resumes = row
+        if resumes is None:
+            break
+        seen.add(run)
+        run = resumes
+    # The launch message shares the thread ID. thread-send encodes
+    # its own client, even on a thread created by another peer.
+    sent = re.fullmatch(r"message:mcp:(client%3A[^:]+):thread-send:.+", message or "")
+    if sent:
+        return sent[1] in {quote("client:" + sid, safe="") for sid in sessions}
+    if origin not in sessions:
+        return False
+    return True if ordinal == 1 and message == thread else None
+
+
+def linked_runs(base: str, eid: str, sessions: set[str], tracked: set[str]) -> tuple[dict, dict, bool]:
+    """Read only T3 routing metadata. A later turn can have a different author."""
+    if not base:
+        raise Unreachable
+    root = Path(base) / "userdata"
+    path = root / "statev2.sqlite"
+    if (path.is_symlink() or not path.is_file()
+            or (root / "environment-id").read_text().strip() != eid):
+        raise Unreachable
+    active, terminal, ambiguous = {}, {}, False
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        rows = db.execute("""
+            SELECT r.thread_id, r.run_id, r.status, json_extract(t.payload_json, '$.linkOrigin.sessionId')
+            FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+            WHERE r.status NOT IN ('completed','failed','cancelled','interrupted','rolled_back')
+        """).fetchall()
+        for thread, run, status, origin in rows:
+            ours = from_peer(db, thread, run, origin, sessions)
+            if ours is False:
+                continue
+            if ours is None or not all(isinstance(s, str) and s for s in (thread, run)) or status not in ACTIVE:
+                ambiguous = True
+                continue
+            active[run_key(thread, run)] = (thread, run)
+        # Before that new run exists there is only a queued effect. Nothing is active yet, but the
+        # work is not over: hold the confirmation until the run shows up or T3 gives it up.
+        waiting = db.execute("""
+            SELECT e.thread_id, substr(e.effect_id, ?), json_extract(t.payload_json, '$.linkOrigin.sessionId')
+            FROM orchestration_v2_effect_outbox e
+            LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = e.thread_id
+            WHERE e.status IN ('pending','running') AND substr(e.effect_id, 1, ?) = ?
+        """, (len(RESUME) + 1, len(RESUME), RESUME)).fetchall()
+        if any(from_peer(db, thread, run, origin, sessions) is not False for thread, run, origin in waiting):
+            ambiguous = True
+        if tracked and not active:
+            for thread, run, status in db.execute(
+                    "SELECT thread_id, run_id, status FROM orchestration_v2_projection_runs"):
+                if status in TERMINAL and (key := run_key(thread, run)) in tracked:
+                    terminal[key] = status
+    return active, terminal, ambiguous
+
+
+def index_request(base: str) -> int:
+    """Destination-side, read-only helper. The operator fixes the path in argv."""
+    try:
+        os.umask(0o077)
+        req = json.loads(sys.stdin.read(MAX_INPUT + 1))
+        sessions, tracked = set(req["sessions"]), set(req["runs"])
+        if (not Path(base).is_absolute() or req["version"] != VERSION or not sessions
+                or not all(TOKEN_RE.fullmatch(s) for s in sessions)
+                or not all(re.fullmatch("[a-f0-9]{64}", s) for s in tracked)
+                or not re.fullmatch("[a-f0-9]{32}", req["nonce"])):
+            return 2
+        active, ended, ambiguous = linked_runs(base, req["environmentId"], sessions, tracked)
+        print(json.dumps({"version": VERSION, "nonce": req["nonce"], "active": active,
+                          "ended": ended, "ambiguous": ambiguous}))
+        return 0
+    except Exception:  # no private paths, routing IDs or database details on errors
+        return 3
+
+
+# --- the adapter -----------------------------------------------------------
+
+
+def link_state(links: list[dict], dst: Identity, at: dt.datetime):
+    """Returns (state, expiresAt) for the source's view of the destination."""
+    found = [x for x in links if x.get("environmentId") == dst.environmentId]
+    if not found:
+        return "not_linked", None
+    if len(found) > 1:
+        return "link_duplicated", None
+    link = found[0]
+    expires = parse_time(link.get("expiresAt"))
+    if link.get("access") != SCOPE:
+        return "access_mismatch", expires
+    if expires is None:
+        return "expiry_unknown", None
+    if expires <= at:
+        return "link_expired", expires
+    if link.get("status") != "reachable":
+        return "link_unreachable", expires
+    return "linked", expires
+
+
+def earliest(*values):
+    present = [v for v in values if v is not None]
+    return min(present) if present else None
+
+
+class Adapter:
+    def __init__(self, environ, run=run_process, mcp_factory=McpClient):
+        self.environ, self.run, self.mcp_factory = environ, run, mcp_factory
+
+    # configuration and trust
+
+    def load(self, req: Request):
+        self.home = ensure_home(mesh_home(self.environ))
+        # A cut never depends on the grants: a broken policy must not keep access alive.
+        self.grants = [] if req.action == "revoke" else load_policy(self.home)
+        self.envs = load_environments(self.home)
+        self.state = State(self.home)
+        self.src = self.resolve(req.source)
+        self.dst = self.resolve(req.destination)
+
+    def resolve(self, ident: Identity) -> Environment:
+        env = self.envs.get(ident.environmentId)
+        if env is None:
+            if any(e.identity.name == ident.name for e in self.envs.values()):
+                raise Stop("blocked", "identity_mismatch")
+            raise Stop("blocked", "unknown_environment")
+        if env.identity != ident:
+            if env.identity.generation != ident.generation:
+                raise Stop("blocked", "generation_mismatch")
+            raise Stop("blocked", "identity_mismatch")
+        return env
+
+    def grant(self, src: Identity, dst: Identity) -> Grant:
+        exact = [g for g in self.grants if g.source == src and g.destination == dst]
+        if not exact:
+            near = [g for g in self.grants if g.source.environmentId == src.environmentId
+                    and g.destination.environmentId == dst.environmentId]
+            if not near:
+                raise Stop("blocked", "no_grant")
+            gens = any(g.source.generation != src.generation or g.destination.generation != dst.generation
+                       for g in near)
+            raise Stop("blocked", "generation_mismatch" if gens else "identity_mismatch")
+        at = now()
+        live = [g for g in exact if g.issued_at <= at < g.expires_at]
+        if not live:
+            if all(g.expires_at <= at for g in exact):
+                raise Stop("blocked", "grant_expired")
+            raise Stop("blocked", "grant_not_yet_valid")
+        record = self.state.snapshot()["revoked"].get(direction_key(src, dst), {})
+        revoked = parse_time(record.get("at"))
+        if revoked is not None:
+            live = [g for g in live if g.issued_at > revoked]
+            if not live:
+                raise Stop("blocked", "direction_revoked")
+            if record.get("pending"):
+                raise Stop("blocked", "cancellation_unconfirmed")
+        return max(live, key=lambda g: g.expires_at)
+
+    # identity and proof
+
+    def token(self, env: Environment) -> str:
+        try:
+            code, out = self.run(env.token_command, None)
+        except TimeoutError:
+            raise Unreachable from None
+        token = out.strip()
+        if code != 0 or not SECRET_RE.match(token):
+            raise Stop("blocked", "token_unavailable")
+        return token
+
+    @contextlib.contextmanager
+    def mcp(self, env: Environment):
+        client = self.mcp_factory(env.mcp_url, self.token(env))
+        try:
+            yield client.open()
+        finally:
+            client.close()
+
+    def confirm_identity(self, env: Environment) -> None:
+        """Proves that the configured runner reaches the expected environment."""
+        eid = env.identity.environmentId
+        if env.id_file:
+            try:
+                seen = Path(env.id_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                raise Unreachable from None
+        elif env.mcp_url:
+            try:
+                with self.mcp(env) as client:
+                    seen = client.call("t3_environment_read", {}).get("environmentId")
+            except McpError as e:
+                if e.code == "client_rejected":
+                    raise Stop("blocked", "client_rejected") from None
+                raise Unreachable from None
+            except (OSError, http.client.HTTPException):
+                raise Unreachable from None
+        else:
+            raise Stop("blocked", "identity_unconfirmable")
+        if seen != eid:
+            raise Stop("blocked", "identity_mismatch")
+
+    def can_prove(self) -> bool:
+        return bool(self.src.mcp_url and self.dst.mcp_url)
+
+    def proof(self) -> None:
+        """Creates a unique project at the destination through the source and confirms it there.
+
+        A project create is refused below full-access (capability_denied), so success proves
+        both the directed link and the access level. Raises Stop on any failure.
+        """
+        src, dst = self.src.identity, self.dst.identity
+        title = "fleet-mesh-" + secrets.token_hex(8)
+        try:
+            with self.mcp(self.src) as s, self.mcp(self.dst) as d:
+                if s.call("t3_environment_read", {}).get("environmentId") != src.environmentId:
+                    raise Stop("blocked", "identity_mismatch")
+                if d.call("t3_environment_read", {}).get("environmentId") != dst.environmentId:
+                    raise Stop("blocked", "identity_mismatch")
+                remote = s.call("t3_environment_read", {"environmentId": dst.environmentId})
+                if remote.get("environmentId") != dst.environmentId:
+                    raise Stop("failed", "wrong_destination")
+                try:
+                    made = s.call("t3_project_create", {"title": title, "environmentId": dst.environmentId})
+                except (OSError, http.client.HTTPException):
+                    raise Stop("uncertain", "proof_interrupted") from None
+                pid, root = made.get("id"), made.get("workspaceRoot")
+                if made.get("title") != title or not isinstance(pid, str) or not TOKEN_RE.match(pid) \
+                        or not isinstance(root, str):
+                    raise Stop("uncertain", "proof_unexpected")
+                local = d.call("t3_project_read", {"projectId": pid})
+                back = s.call("t3_project_read", {"environmentId": dst.environmentId, "projectId": pid})
+                if not (local.get("title") == back.get("title") == title
+                        and local.get("workspaceRoot") == back.get("workspaceRoot") == root):
+                    raise Stop("failed", "proof_mismatch")
+        except McpError as e:
+            raise Stop("failed", e.code) from None
+        except Unreachable:
+            raise Stop("failed", "proof_unreachable") from None
+        except (OSError, http.client.HTTPException):
+            raise Stop("uncertain", "proof_interrupted") from None
+        try:
+            code, _ = T3Cli(self.dst, self.run)("project", "remove", pid, "--force")
+        except TimeoutError:
+            code = -1
+        if code != 0:
+            raise Stop("uncertain", "cleanup_failed")
+
+    # actions
+
+    def handle(self, req: Request) -> Result:
+        self.load(req)
+        if req.action == "preflight":
+            return self.do_preflight(req)  # Reads files only, so a rotation in progress never delays it.
+        with environment_locks(self.home, req.source, req.destination):
+            return getattr(self, "do_" + req.action)(req)
+
+    def require_reachable(self, env: Environment, reason: str) -> None:
+        try:
+            self.confirm_identity(env)
+        except Unreachable:
+            raise Stop("failed", reason) from None
+
+    def do_preflight(self, req: Request) -> Result:
+        """Can this direction be linked, renewed and, above all, cut without its source? Contacts nobody.
+
+        The control path is what the operator declared. A drill has to prove it.
+        """
+        src, dst = self.src.identity, self.dst.identity
+        grant = self.grant(src, dst)
+        if grant.expires_at <= now() + GRANT_MARGIN:
+            raise Stop("blocked", "grant_expired")
+        if not self.dst.link_url:
+            raise Stop("blocked", "link_url_missing")
+        if not self.can_prove():
+            raise Stop("blocked", "proof_interface_missing")
+        if not (self.dst.run_index or self.dst.base_dir):
+            raise Stop("blocked", "cancellation_evidence_missing")
+        if self.dst.control_via is None:
+            raise Stop("blocked", "control_path_undeclared")
+        if src.environmentId in self.dst.control_via:
+            raise Stop("blocked", "control_path_through_source")
+        return Result("ok", "preflight_ready", expires_at=grant.expires_at)
+
+    def do_lookup(self, req: Request) -> Result:
+        src, dst = self.src.identity, self.dst.identity
+        try:
+            grant, grant_reason = self.grant(src, dst), None
+        except Stop as s:
+            grant, grant_reason = None, s.result.reason
+        self.require_reachable(self.src, "source_unreachable")
+        try:
+            links = T3Cli(self.src, self.run).links()
+        except Unreachable:
+            raise Stop("failed", "source_unreachable") from None
+        state, expires = link_state(links, dst, now())
+        if state == "not_linked":
+            return Result("ok", "not_linked")
+        if grant is None:
+            return Result("blocked", "link_without_grant" if grant_reason != "generation_mismatch"
+                          else "link_generation_mismatch", expires_at=expires)
+        if state == "linked":
+            end = self.session_end(src, dst, grant)
+            if end is not None and end <= now():
+                return Result("ok", "link_expired", expires_at=end)
+            return Result("ok", "linked_unverified", expires_at=earliest(expires, grant.expires_at, end))
+        return Result("ok", state, expires_at=expires)
+
+    def do_verify(self, req: Request) -> Result:
+        src, dst = self.src.identity, self.dst.identity
+        grant = self.grant(src, dst)
+        if not self.can_prove():
+            raise Stop("blocked", "proof_interface_missing")
+        self.require_reachable(self.src, "source_unreachable")
+        self.require_reachable(self.dst, "destination_unreachable")
+        try:
+            links = T3Cli(self.src, self.run).links()
+        except Unreachable:
+            raise Stop("failed", "source_unreachable") from None
+        state, expires = link_state(links, dst, now())
+        if state != "linked":
+            raise Stop("failed", state)
+        end = self.session_end(src, dst, grant)
+        if end is not None and end <= now():
+            raise Stop("failed", "link_expired")
+        self.proof()
+        tracked = self.tracked_session_live(src, dst)
+        return Result("ok", "verified" if tracked else "verified_untracked_session", True,
+                      earliest(expires, grant.expires_at, end))
+
+    def session_end(self, src: Identity, dst: Identity, grant: Grant) -> dt.datetime | None:
+        """End of the tracked session under the grant's sessionSeconds. None without a limit.
+
+        A limit without a readable start fails closed: the session counts as already over.
+        """
+        if grant.session_seconds is None:
+            return None
+        record = self.state.snapshot()["links"].get(direction_key(src, dst)) or {}
+        started = None
+        for field in ("sessionStartedAt", "renewedAt", "linkedAt"):
+            started = parse_time(record.get(field))
+            if started is not None:
+                break
+        if started is None:
+            return now()
+        return started + dt.timedelta(seconds=grant.session_seconds)
+
+    def tracked_session_live(self, src: Identity, dst: Identity) -> bool:
+        record = self.state.snapshot()["links"].get(direction_key(src, dst))
+        if not record or not isinstance(record.get("sessionId"), str):
+            return False
+        try:
+            return record["sessionId"] in T3Cli(self.dst, self.run).sessions()
+        except Unreachable:
+            return False
+
+    def do_link(self, req: Request) -> Result:
+        src, dst = self.src.identity, self.dst.identity
+        grant = self.grant(src, dst)
+        if not self.dst.link_url:
+            raise Stop("blocked", "link_url_missing")
+        self.require_reachable(self.src, "source_unreachable")
+        self.require_reachable(self.dst, "destination_unreachable")
+        if not self.can_prove():
+            raise Stop("blocked", "proof_interface_missing")
+        if grant.expires_at <= now() + GRANT_MARGIN:
+            raise Stop("blocked", "grant_expired")
+        if (self.journal(direction_key(src, dst)) or {}).get("phase") == "rotating":
+            # An interrupted renewal may hold a session at the destination. renew or revoke settles it.
+            raise Stop("blocked", "renewal_pending")
+        src_cli, dst_cli = T3Cli(self.src, self.run), T3Cli(self.dst, self.run)
+        try:
+            state, expires = link_state(src_cli.links(), dst, now())
+        except Unreachable:
+            raise Stop("failed", "source_unreachable") from None
+        created = state == "not_linked"
+        if created:
+            timed_out = self.create_link(src_cli, dst_cli, src, dst, grant)
+            try:
+                state, expires = link_state(src_cli.links(), dst, now())
+            except Unreachable:
+                raise Stop("uncertain", "link_unconfirmed") from None
+            if state != "linked":
+                raise Stop("uncertain", "link_unconfirmed") if timed_out else Stop("failed", "link_failed")
+        elif state != "linked":
+            raise Stop("blocked", "existing_link_mismatch" if state == "access_mismatch" else "existing_link_stale")
+        end = self.session_end(src, dst, grant)
+        if not created and end is not None and end <= now():
+            raise Stop("blocked", "existing_link_stale")
+        until = earliest(expires, grant.expires_at, end)
+        tracked = self.tracked_session_live(src, dst)
+        if created and not tracked:
+            return Result("uncertain", "session_unidentified", expires_at=until)
+        if not tracked:
+            raise Stop("blocked", "untracked_session")
+        try:
+            self.proof()
+        except Stop:
+            # A failed proof after a new pairing must not leave an invisible grant.
+            if created:
+                try:
+                    cut = self.do_revoke(req)
+                except Exception:
+                    raise Stop("uncertain", "cleanup_failed") from None
+                if not cut.verified:
+                    raise Stop("uncertain", "cleanup_failed") from None
+            raise
+        return Result("ok", "linked" if created else "already_linked", True, until)
+
+    def create_link(self, src_cli: T3Cli, dst_cli: T3Cli, src: Identity, dst: Identity, grant: Grant) -> bool:
+        """Pairs on the destination and links from the source. Returns True if the link call timed out."""
+        started = now().isoformat()
+        try:
+            before = dst_cli.sessions()
+            pairing = dst_cli.json("auth", "pairing", "create", "--ttl", PAIRING_TTL, "--label",
+                                   "fleet-mesh", "--json")
+        except Unreachable:
+            raise Stop("failed", "destination_unreachable") from None
+        code = pairing.get("credential") if isinstance(pairing, dict) else None
+        if not isinstance(code, str) or not SECRET_RE.match(code):
+            raise Stop("uncertain", "unexpected_cli_output")
+        pairing_id = pairing.get("id")
+        timed_out, rc = False, None
+        try:
+            rc, _ = src_cli("environment", "link", "--from", "-", "--access", SCOPE,
+                            stdin_text=f"{self.dst.link_url} {code}\n")
+        except TimeoutError:
+            timed_out = True
+        if rc not in (0, None) and isinstance(pairing_id, str) and TOKEN_RE.match(pairing_id):
+            with contextlib.suppress(TimeoutError):
+                dst_cli("auth", "pairing", "revoke", pairing_id)
+        try:
+            new = dst_cli.sessions() - before
+        except Unreachable:
+            new = set()
+        if len(new) == 1:
+            with self.state.edit() as data:
+                data["links"][direction_key(src, dst)] = {"sessionId": new.pop(), "grantId": grant.id,
+                                                          "linkedAt": now().isoformat(),
+                                                          "sessionStartedAt": started}
+                # A fresh link supersedes whatever an earlier renewal left behind.
+                data["renewals"].pop(direction_key(src, dst), None)
+        return timed_out
+
+    def do_revoke(self, req: Request) -> Result:
+        src, dst = self.src.identity, self.dst.identity
+        key = direction_key(src, dst)
+        with self.state.edit() as data:
+            prior = data["revoked"].get(key, {})
+            if not prior.get("pending"):
+                data["revoked"][key] = {"at": now().isoformat(), "requestId": req.request_id,
+                                        "pending": True}
+        snap = self.state.snapshot()
+        journal = snap["renewals"].get(key)
+        record = snap["links"].get(key, {})
+        sessions = {record.get("sessionId"), *record.get("previousSessions", [])}
+        if isinstance(journal, dict):
+            sessions |= {journal.get("oldSessionId"), journal.get("newSessionId")}
+        dst_cli, src_cli = T3Cli(self.dst, self.run), T3Cli(self.src, self.run)
+        why = None
+        try:
+            dst_state = self.revoke_at_destination(dst_cli, sessions, key, journal)
+        except Stop as stop:
+            dst_state, why = "refused", stop.result.reason
+        outcome = None
+        if dst_state == "cut":
+            try:
+                outcome = self.stop_work(key)
+            except (Stop, Unreachable, McpError, OSError, sqlite3.Error, TypeError, ValueError, http.client.HTTPException):
+                pass
+        # The source only tidies its own entry. It may be hostile: what it answers never undoes the cut.
+        try:
+            src_state = self.unlink_at_source(src_cli, dst)
+        except Stop:
+            src_state = "failed"
+        if not outcome:
+            # Every step above can be repeated. Saying "blocked" lets the caller go on with the other
+            # directions and come back, instead of holding them for one destination that is away.
+            with self.state.edit() as data:
+                data["revoked"][key]["unconfirmed"] = why or {
+                    "cut": "work_unconfirmed", "unreachable": "destination_unreachable",
+                    "failed": "revoke_failed"}.get(dst_state, "destination_unconfirmed")
+            return Result("blocked", "cancellation_unconfirmed")
+        with self.state.edit() as data:
+            data["links"].pop(key, None)
+            data["renewals"].pop(key, None)
+            revoked = data["revoked"][key]
+            data["revoked"][key] = {"at": revoked["at"], "requestId": revoked["requestId"], "outcome": outcome}
+        if outcome == "finished":
+            return Result("ok", "revoked_work_finished", True)
+        return Result("ok", {"clean": "revoked", "unreachable": "revoked_source_offline"}.get(
+            src_state, "revoked_source_unconfirmed"), True)
+
+    def run_snapshot(self, sessions: set, tracked: set) -> tuple[dict, dict, bool]:
+        eid = self.dst.identity.environmentId
+        if not self.dst.run_index:
+            return linked_runs(self.dst.base_dir, eid, sessions, tracked)
+        nonce = secrets.token_hex(16)
+        request = {"version": VERSION, "nonce": nonce, "environmentId": eid,
+                   "sessions": sorted(sessions), "runs": sorted(tracked)}
+        code, raw = self.run(self.dst.run_index, json.dumps(request))
+        if code or len(raw) > MAX_FILE:
+            raise Unreachable
+        reply = json.loads(raw)
+        if (not isinstance(reply, dict) or reply.get("version") != VERSION or reply.get("nonce") != nonce
+                or not isinstance(reply.get("ambiguous"), bool) or not isinstance(reply.get("active"), dict)
+                or not isinstance(reply.get("ended"), dict)):
+            raise Unreachable
+        for key, pair in reply["active"].items():
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or not all(isinstance(s, str) and 0 < len(s) <= 4096 for s in pair)
+                    or key != run_key(*pair)):
+                raise Unreachable
+        for key, status in reply["ended"].items():
+            if key not in tracked or not isinstance(status, str) or status not in TERMINAL:
+                raise Unreachable
+        return reply["active"], reply["ended"], reply["ambiguous"]
+
+    def stop_work(self, key: str) -> str | None:
+        """Stop exact destination runs, then require independent terminal evidence."""
+        record = self.state.snapshot()["revoked"][key]
+        sessions = set(record["sessions"])
+        tracked = set(record.get("runs", []))
+        active, ended, ambiguous = self.run_snapshot(sessions, tracked)
+        if active:
+            if not self.dst.mcp_url:
+                return None
+            tracked.update(active)
+            with self.state.edit() as data:
+                data["revoked"][key]["runs"] = sorted(tracked)
+            with self.mcp(self.dst) as client:
+                if client.call("t3_environment_read", {}).get("environmentId") != self.dst.identity.environmentId:
+                    return None
+                steps = [("t3_thread_interrupt", {"stop": True}, 1.5)]
+                if self.dst.force_stop:
+                    steps.append(("t3_thread_force_stop", {}, 4))
+                for tool, extra, grace in steps:
+                    for target, (thread, run) in active.items():
+                        if target not in tracked:
+                            continue
+                        with contextlib.suppress(McpError, OSError, http.client.HTTPException):
+                            client.call(tool, {"threadId": thread, "runId": run, **extra})
+                    deadline = time.monotonic() + grace
+                    while True:
+                        active, ended, ambiguous = self.run_snapshot(sessions, tracked)
+                        if not (active or ambiguous) or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.1)
+                    if not active:
+                        break
+        if active or ambiguous or tracked != ended.keys():
+            return None
+        if any(s not in ("interrupted", "cancelled") for s in ended.values()):
+            return "finished"
+        return "cancelled" if tracked else "idle"
+
+    def revoke_at_destination(self, cli: T3Cli, sessions: set, key: str, journal) -> str:
+        """Cuts every session this direction may hold, including one left by an interrupted renewal."""
+        try:
+            self.confirm_identity(self.dst)
+            ids = {s for s in sessions if isinstance(s, str) and TOKEN_RE.match(s)}
+            live = cli.sessions()
+            unknown = False
+            prior = self.state.snapshot()["revoked"][key]
+            if prior.get("sessions") and not prior.get("ambiguous"):
+                ids.update(prior["sessions"])
+            elif isinstance(journal, dict) and journal.get("phase") == "rotating":
+                self.drop_pairing(cli, journal)
+                if not journal.get("newSessionId"):
+                    # The renewal may have linked before it could record the new session.
+                    found = self.unclaimed_sessions(key, journal, live) - ids
+                    if len(found) == 1:
+                        ids |= found
+                    elif found:
+                        unknown = True
+            if not ids:
+                return "untracked"
+            # Keep the attribution even if we die just after revoking an
+            # unjournalled session of an interrupted rotation.
+            with self.state.edit() as data:
+                entry = data["revoked"][key]
+                ids.update(entry.get("sessions", []))
+                entry["sessions"] = sorted(ids)
+                entry["ambiguous"] = unknown
+            if not self.cut_sessions(cli, ids, live):
+                return "failed"
+            return "untracked" if unknown else "cut"
+        except Unreachable:
+            return "unreachable"
+
+    def cut_sessions(self, cli: T3Cli, ids: set, live: set | None = None) -> bool:
+        """Revokes the given sessions at the destination. True once none of them is listed."""
+        if live is None:
+            live = cli.sessions()
+        for sid in sorted(ids & live):
+            with contextlib.suppress(TimeoutError):
+                cli("auth", "session", "revoke", sid)
+        if not ids & live:
+            return True
+        return not (ids & cli.sessions())
+
+    def drop_pairing(self, cli: T3Cli, journal: dict) -> None:
+        pid = journal.get("pairingId")
+        if isinstance(pid, str) and TOKEN_RE.match(pid):
+            with contextlib.suppress(TimeoutError):
+                cli("auth", "pairing", "revoke", pid)
+
+    # renewal
+
+    def journal(self, key: str):
+        found = self.state.snapshot()["renewals"].get(key)
+        return found if isinstance(found, dict) else None
+
+    def set_journal(self, key: str, value: dict | None, record: dict | None = None) -> None:
+        with self.state.edit() as data:
+            if value is None:
+                data["renewals"].pop(key, None)
+            else:
+                data["renewals"][key] = value
+            if record is not None:
+                data["links"][key] = record
+
+    def unclaimed_sessions(self, key: str, journal: dict, live: set) -> set:
+        """Sessions at the destination that appeared after the renewal began and no direction owns."""
+        before = journal.get("before")
+        if not isinstance(before, list):
+            return set()
+        snap = self.state.snapshot()
+        owned = {r.get("sessionId") for k, r in snap["links"].items() if k != key and isinstance(r, dict)}
+        for k, j in snap["renewals"].items():
+            if k != key and isinstance(j, dict):
+                owned |= {j.get("oldSessionId"), j.get("newSessionId")}
+        return live - set(before) - owned - {journal.get("oldSessionId")}
+
+    def do_renew(self, req: Request) -> Result:
+        """Replaces the tracked T3 session of a live link before it expires, under the existing grant.
+
+        Never creates a link that is not there, never writes the policy, and never extends access
+        past the grant. A journal in state.json lets a retry settle an interrupted rotation.
+        """
+        src, dst = self.src.identity, self.dst.identity
+        key = direction_key(src, dst)
+        grant = self.grant(src, dst)
+        if not self.dst.link_url:
+            raise Stop("blocked", "link_url_missing")
+        self.require_reachable(self.src, "source_unreachable")
+        self.require_reachable(self.dst, "destination_unreachable")
+        if not self.can_prove():
+            raise Stop("blocked", "proof_interface_missing")
+        if grant.expires_at <= now() + GRANT_MARGIN:
+            raise Stop("blocked", "grant_expired")
+        src_cli, dst_cli = T3Cli(self.src, self.run), T3Cli(self.dst, self.run)
+        journal = self.journal(key)
+        phase = journal.get("phase") if journal else None
+        if phase == "rotating":
+            settled = self.settle_rotation(req, key, journal, grant, src_cli, dst_cli)
+            if settled is not None:
+                return settled
+        elif phase == "proving" or (phase == "done" and req.request_id in journal.get("requestIds", [])):
+            return self.finish_renewal(req, key, grant, src_cli)
+        try:
+            state, expires = link_state(src_cli.links(), dst, now())
+        except Unreachable:
+            raise Stop("failed", "source_unreachable") from None
+        if state == "access_mismatch":
+            raise Stop("blocked", "existing_link_mismatch")
+        if state != "linked":
+            raise Stop("failed", state)
+        if not self.tracked_session_live(src, dst):
+            raise Stop("blocked", "untracked_session")
+        end = self.session_end(src, dst, grant)
+        if end is not None and end <= now():
+            # Same rule as an expired T3 link: a missed renewal never revives the old session.
+            raise Stop("failed", "link_expired")
+        if grant.expires_at <= earliest(expires, end):
+            raise Stop("blocked", "grant_limits_renewal")
+        return self.rotate(req, key, grant, src_cli, dst_cli)
+
+    def rotate(self, req: Request, key: str, grant: Grant, src_cli: T3Cli, dst_cli: T3Cli) -> Result:
+        dst = self.dst.identity
+        old = self.state.snapshot()["links"][key]["sessionId"]
+        try:
+            before = dst_cli.sessions()
+            pairing = dst_cli.json("auth", "pairing", "create", "--ttl", PAIRING_TTL, "--label",
+                                   "fleet-mesh", "--json")
+        except Unreachable:
+            raise Stop("failed", "destination_unreachable") from None
+        code = pairing.get("credential") if isinstance(pairing, dict) else None
+        if not isinstance(code, str) or not SECRET_RE.match(code):
+            raise Stop("uncertain", "unexpected_cli_output")
+        pid = pairing.get("id")
+        journal = {"requestId": req.request_id, "phase": "rotating", "grantId": grant.id,
+                   "oldSessionId": old, "before": sorted(before),
+                   "pairingId": pid if isinstance(pid, str) and TOKEN_RE.match(pid) else None,
+                   "startedAt": now().isoformat()}
+        self.set_journal(key, journal)
+        # T3 keeps one link per destination, so the source drops the old one before linking again.
+        with contextlib.suppress(TimeoutError):
+            src_cli("environment", "unlink", dst.environmentId)
+        try:
+            unlinked = link_state(src_cli.links(), dst, now())[0] == "not_linked"
+        except Unreachable:
+            unlinked = False
+        rc = 1
+        if unlinked:
+            try:
+                rc, _ = src_cli("environment", "link", "--from", "-", "--access", SCOPE,
+                                stdin_text=f"{self.dst.link_url} {code}\n")
+            except TimeoutError:
+                rc = None
+        if rc not in (0, None):
+            self.drop_pairing(dst_cli, journal)
+        settled = self.settle_rotation(req, key, journal, grant, src_cli, dst_cli)
+        return settled if settled is not None else Result("failed", "rotation_failed")
+
+    def settle_rotation(self, req: Request, key: str, journal: dict, grant: Grant,
+                        src_cli: T3Cli, dst_cli: T3Cli) -> Result | None:
+        """Brings a rotation to one consistent outcome from what the two sides now show.
+
+        Returns None when nothing changed and the old link still stands; the journal is cleared.
+        """
+        dst = self.dst.identity
+        old, known = journal.get("oldSessionId"), journal.get("newSessionId")
+        try:
+            state, _ = link_state(src_cli.links(), dst, now())
+            live = dst_cli.sessions()
+        except Unreachable:
+            return Result("uncertain", "link_unconfirmed")
+        found = self.unclaimed_sessions(key, journal, live)
+        if state == "linked" and not found and not known and old in live:
+            self.drop_pairing(dst_cli, journal)
+            self.set_journal(key, None)
+            return None
+        if state == "not_linked" and not found:
+            # The new link was never made. Leave the direction cleanly unlinked, old session cut.
+            self.drop_pairing(dst_cli, journal)
+            try:
+                cut = self.cut_sessions(dst_cli, {s for s in (old, known) if isinstance(s, str)}, live)
+            except Unreachable:
+                cut = False
+            if not cut:
+                return Result("uncertain", "old_session_unrevoked")
+            with self.state.edit() as data:
+                data["links"].pop(key, None)
+                data["renewals"].pop(key, None)
+            return Result("failed", "link_failed")
+        if state != "linked" or len(found) != 1 or (known and found != {known}):
+            return Result("uncertain", "session_unidentified" if state == "linked" else "link_unconfirmed")
+        new = found.pop()
+        previous = self.state.snapshot()["links"].get(key) or {}
+        record = {"sessionId": new, "grantId": grant.id, "linkedAt": previous.get("linkedAt", now().isoformat()),
+                  "renewedAt": now().isoformat(),
+                  "sessionStartedAt": journal.get("startedAt") if parse_time(journal.get("startedAt"))
+                  else now().isoformat()}
+        record["previousSessions"] = sorted((set(previous.get("previousSessions", [])) | {old}) - {None, new})
+        journal = {**journal, "newSessionId": new}
+        self.set_journal(key, journal, record)
+        try:
+            cut = self.cut_sessions(dst_cli, {old} if isinstance(old, str) else set())
+        except Unreachable:
+            cut = False
+        if not cut:
+            return Result("uncertain", "old_session_unrevoked")
+        self.drop_pairing(dst_cli, journal)
+        done = {k: v for k, v in journal.items() if k not in ("before", "pairingId")}
+        self.set_journal(key, {**done, "phase": "proving", "rotatedAt": now().isoformat()})
+        return self.finish_renewal(req, key, grant, src_cli)
+
+    def finish_renewal(self, req: Request, key: str, grant: Grant, src_cli: T3Cli) -> Result:
+        """Proves the rotated link. Repeating it is safe and never rotates again."""
+        src, dst = self.src.identity, self.dst.identity
+        journal = self.journal(key) or {}
+        try:
+            state, expires = link_state(src_cli.links(), dst, now())
+        except Unreachable:
+            raise Stop("failed", "source_unreachable") from None
+        if state != "linked":
+            raise Stop("failed", state)
+        record = self.state.snapshot()["links"].get(key) or {}
+        if record.get("sessionId") != journal.get("newSessionId") or not self.tracked_session_live(src, dst):
+            raise Stop("blocked", "untracked_session")
+        try:
+            self.proof()
+        except Stop as s:
+            if s.result.reason in PROOF_DENIALS:
+                # The renewed link is not the authorised one. Same rule as a failed first link.
+                cut = self.do_revoke(req)
+                if not cut.verified:
+                    raise Stop("uncertain", "cleanup_failed") from None
+            raise
+        until = earliest(expires, grant.expires_at, self.session_end(src, dst, grant))
+        answered = [journal.get("requestId"), *journal.get("requestIds", []), req.request_id]
+        answered = list(dict.fromkeys(r for r in answered if isinstance(r, str)))[-8:]
+        self.set_journal(key, {**journal, "phase": "done", "requestIds": answered,
+                               "finishedAt": now().isoformat(), "expiresAt": rfc3339(until)})
+        return Result("ok", "renewed", True, until)
+
+    def unlink_at_source(self, cli: T3Cli, dst: Identity) -> str:
+        try:
+            self.confirm_identity(self.src)
+            if link_state(cli.links(), dst, now())[0] == "not_linked":
+                return "clean"
+            try:
+                cli("environment", "unlink", dst.environmentId)
+            except TimeoutError:
+                pass
+            return "clean" if link_state(cli.links(), dst, now())[0] == "not_linked" else "failed"
+        except Unreachable:
+            return "unreachable"
+
+
+# --- CPA grants of a retired machine ---------------------------------------
+
+
+def cpa_pool(home: Path, name: str) -> dict:
+    obj = read_private_json(home / "cpa.json", "cpa_config_missing")
+    pools = obj.get("pools") if isinstance(obj, dict) and obj.get("version") == VERSION else None
+    if not isinstance(pools, dict):
+        raise Stop("blocked", "cpa_config_invalid")
+    pool = pools.get(name)
+    if pool is None:
+        raise Stop("blocked", "cpa_pool_unknown")
+    if (not isinstance(pool, dict) or not {"argv", "sha256", "directory"} <= set(pool)
+            or not set(pool) <= {"argv", "sha256", "directory", "controlVia"}
+            or not isinstance(pool["directory"], str) or not pool["directory"].startswith("/")
+            or not isinstance(pool["sha256"], str)):
+        raise Stop("blocked", "cpa_config_invalid")
+    try:
+        argv = _argv(pool["argv"])
+        via = _via(pool["controlVia"]) if "controlVia" in pool else None
+    except Stop:
+        raise Stop("blocked", "cpa_config_invalid") from None
+    if not argv or not argv[0].startswith("/"):
+        raise Stop("blocked", "cpa_config_invalid")
+    try:
+        same = hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest() == pool["sha256"]
+    except OSError:
+        same = False
+    if not same:
+        raise Stop("blocked", "cpa_issuer_not_approved")
+    return {"argv": argv, "directory": pool["directory"], "via": via}
+
+
+def cpa_record(run, pool: dict, ref: str) -> dict | None:
+    """The issuer's own account of one machine, with the keys the pool may still accept."""
+    try:
+        code, out = run([*pool["argv"], "show", pool["directory"]])
+        rows = json.loads(out) if code == 0 else None
+    except (TimeoutError, ValueError):
+        rows = None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise Unreachable
+    found = [r for r in rows if r.get("record") == ref]
+    if not found:
+        return None
+    rec = found[0]
+    if (len(found) > 1 or type(rec.get("generation")) is not int or not isinstance(rec.get("revoked"), bool)
+            or not isinstance(rec.get("inPool"), list)):
+        raise Unreachable
+    return rec
+
+
+def cpa_state(rec: dict | None, generation: int) -> str | None:
+    """Final reason once no key of this generation can work. None while one still may."""
+    if rec is None or rec["generation"] < generation:
+        return "cpa_never_issued"
+    if rec["generation"] > generation:
+        return "cpa_superseded" if set(rec["inPool"]) <= {rec.get("current"), rec.get("pending")} else None
+    return "cpa_revoked" if rec["revoked"] and not rec["inPool"] else None
+
+
+def cpa_handle(environ, run, obj: dict) -> Result:
+    """Withdraws a generation's grants at the issuer. The machine itself is never contacted.
+
+    The issuer compares the generation and revokes under one lock, so a newer one issued meanwhile is
+    left alone. An issuer without that command answers with its usage: nothing falls back to `revoke`,
+    which goes by name only.
+    """
+    if set(obj) != CPA_FIELDS or type(obj["version"]) is not int or obj["version"] != VERSION:
+        raise Stop("failed", "invalid_request")
+    if not all(isinstance(obj[f], str) and TOKEN_RE.match(obj[f]) for f in ("requestId", "name", "cpa")):
+        raise Stop("failed", "invalid_request")
+    eid, gen = obj["environmentId"], obj["generation"]
+    if (not isinstance(eid, str) or eid and not TOKEN_RE.match(eid) or type(gen) is not int
+            or not 1 <= gen <= 2**31):
+        raise Stop("failed", "invalid_request")
+    pool = cpa_pool(ensure_home(mesh_home(environ)), obj["cpa"])
+    if obj["action"] == "cpa-preflight":
+        if pool["via"] is None:
+            raise Stop("blocked", "control_path_undeclared")
+        if not eid or eid in pool["via"]:
+            raise Stop("blocked", "control_path_through_source")
+        return Result("ok", "preflight_ready")
+    ref = obj["cpa"] + "/" + obj["name"]
+    try:
+        rec = cpa_record(run, pool, ref)
+    except Unreachable:
+        raise Stop("blocked", "cpa_issuer_unreachable") from None
+    done = cpa_state(rec, gen)
+    if done and done != "cpa_never_issued":
+        return Result("ok", done, True)
+    if rec is not None and rec["generation"] > gen:
+        raise Stop("blocked", "cpa_keys_left")
+    # A missing record can race the first issue. Seal this generation under
+    # the issuer lock, even if a different generation currently owns the name.
+    verb = "retire-generation" if done == "cpa_never_issued" else "revoke-generation"
+    code, out = None, ""
+    with contextlib.suppress(TimeoutError):
+        code, out = run([*pool["argv"], verb, pool["directory"], obj["cpa"], obj["name"], str(gen), eid or "-"])
+    if code == 2:
+        raise Stop("blocked", "cpa_issuer_unsupported")
+    if verb == "retire-generation" and code == 0:
+        with contextlib.suppress(ValueError, TypeError):
+            proof = json.loads(out)
+            if proof == {"record": ref, "generation": gen, "state": "retired", "stillInPool": []} and type(proof["generation"]) is int:
+                return Result("ok", "cpa_retired", True)
+    try:
+        rec = cpa_record(run, pool, ref)
+    except Unreachable:
+        raise Stop("uncertain", "cpa_revoke_unconfirmed") from None
+    if rec is None or rec["generation"] < gen:
+        raise Stop("uncertain", "cpa_revoke_unconfirmed")   # the record was there a moment ago
+    done = cpa_state(rec, gen)
+    if done:
+        return Result("ok", done, True)
+    # Still this generation and refused by the condition: the name belongs to another environment.
+    raise Stop("blocked", "cpa_identity_mismatch" if code == 3 and rec["generation"] == gen else "cpa_keys_left")
+
+
+def main(stdin=None, stdout=None, environ=None, run=run_process, mcp_factory=McpClient) -> int:
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    environ = os.environ if environ is None else environ
+    os.umask(0o077)
+    try:
+        raw = stdin.read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT:
+            raise Stop("failed", "invalid_request")
+        try:
+            obj = json.loads(raw)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict) and obj.get("action") in CPA_ACTIONS:
+            result = cpa_handle(environ, run, obj)
+        else:
+            result = Adapter(environ, run, mcp_factory).handle(parse_request(raw))
+    except Stop as s:
+        result = s.result
+    except Exception:  # noqa: BLE001 - never surface private details
+        result = Result("failed", "internal_error")
+    stdout.write(json.dumps(result.to_dict(), separators=(",", ":")) + "\n")
+    stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--run-index":
+        sys.exit(index_request(sys.argv[2]))
+    sys.exit(main())

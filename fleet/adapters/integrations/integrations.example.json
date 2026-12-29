@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "apply": {
+    "agentHome": false,
+    "cpa": false,
+    "agentHomeInstall": false,
+    "cpaGrant": false
+  },
+  "controller": {
+    "tailscale": {
+      "path": "/opt/homebrew/bin/tailscale",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "desktop": {
+    "environmentId": "00000000-0000-4000-8000-00000000000d",
+    "mcpUrl": "http://127.0.0.1:3773/mcp",
+    "tokenCommand": {
+      "argv": [
+        "/usr/local/bin/fleet-desktop-token"
+      ],
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "distribution": {
+    "url": "https://git.example.invalid/operator/agent-home.git",
+    "revision": "0000000000000000000000000000000000000000"
+  },
+  "pools": {
+    "work": {
+      "url": "http://100.64.0.1:8318",
+      "grant": {
+        "argv": [
+          "/usr/local/bin/fleet-cpa-grant",
+          "work"
+        ],
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  },
+  "machines": {
+    "worker-03": {
+      "provider": "ssh",
+      "generation": 2,
+      "externalId": "h1-00000000000000000000000000000000",
+      "environmentId": "00000000-0000-4000-8000-000000000003",
+      "machine": "m1-00000000000000000000000000000000",
+      "route": {
+        "kind": "ssh",
+        "target": "operator@100.64.0.10",
+        "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyNotARealHostKey000000000000000",
+        "identityFile": "~/.ssh/fleet_ed25519"
+      },
+      "transport": {
+        "tailnet": "example-tailnet.ts.net",
+        "dnsName": "worker-03.example-tailnet.ts.net",
+        "address": "100.64.0.10"
+      }
+    },
+    "anthropic-a": {
+      "provider": "anthropic",
+      "generation": 1,
+      "externalId": "ant-00000000000000000000000000000000",
+      "environmentId": "00000000-0000-4000-8000-00000000000a",
+      "machine": "m1-00000000000000000000000000000000",
+      "route": {
+        "kind": "exec",
+        "argv": [
+          "/usr/local/bin/fleet-cloud-shell",
+          "anthropic-a"
+        ],
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transport": {
+        "tailnet": "example-tailnet.ts.net",
+        "dnsName": "anthropic-a.example-tailnet.ts.net",
+        "address": "100.64.0.20"
+      }
+    }
+  },
+  "provision": {
+    "anthropic-b": {
+      "provider": "anthropic",
+      "route": {
+        "kind": "exec",
+        "argv": [
+          "/usr/local/bin/fleet-cloud-shell",
+          "anthropic-b"
+        ],
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "transport": {
+        "tailnet": "example-tailnet.ts.net",
+        "dnsName": "anthropic-b.example-tailnet.ts.net"
+      },
+      "desktopPairing": "operator",
+      "cpaAuth": "grant"
+    }
+  }
+}

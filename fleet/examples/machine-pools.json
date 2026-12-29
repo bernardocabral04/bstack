@@ -1,0 +1,19 @@
+{
+  "pools": {
+    "linux-boxes": { "members": ["linux-box-1", "linux-box-2"], "strategy": "capacity" },
+    "apple": { "members": ["macbook"], "strategy": "priority" },
+    "local": { "members": ["macbook", "linux-box-1", "linux-box-2"], "strategy": "affinity" },
+    "cloud": { "members": [], "strategy": "capacity" }
+  },
+  "routes": {
+    "tests": ["linux-boxes"],
+    "build": ["linux-boxes"],
+    "audit": ["linux-boxes"],
+    "long": ["linux-boxes"],
+    "scheduled": ["linux-boxes"]
+  },
+  "runFrom": {
+    "linux-box-1": ["macbook"],
+    "linux-box-2": ["macbook"]
+  }
+}

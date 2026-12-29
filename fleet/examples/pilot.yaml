@@ -1,0 +1,23 @@
+version: 1
+defaultProfile: pilot
+profiles:
+  pilot:
+    tools:
+      git: required
+    t3:
+      server: required
+  private-pair:
+    extends: pilot
+    t3:
+      mesh:
+        peers: pilot
+        scope: full-access
+  openai-task:
+    tools:
+      git: required
+    t3:
+      server: optional
+  bun-pilot:
+    extends: pilot
+    tools:
+      bun: required

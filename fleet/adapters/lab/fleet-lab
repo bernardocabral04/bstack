@@ -1,0 +1,434 @@
+#!/usr/bin/env -S python3 -IB
+"""One RC32 generation. Only the operator's host sees the two private credentials."""
+
+import datetime as dt
+import fcntl
+import hashlib
+import hmac
+import http.client
+import ipaddress
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+UTC = dt.timezone.utc  # noqa: UP017 - the Mac hook also runs on Python 3.9
+MODEL = "claude-haiku-5-5"
+MAX_TOKENS = 120
+
+
+class Rejected(Exception):
+    """The single inference was sent and its definite answer is not acceptable."""
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("refused")
+
+
+def private(path):
+    require(path.is_absolute() and path.resolve(strict=True) == path)
+    st = path.lstat()
+    require(
+        stat.S_ISREG(st.st_mode)
+        and st.st_uid == os.getuid()
+        and st.st_nlink == 1
+        and not st.st_mode & 0o077
+    )
+    require(0 < st.st_size < 65536)
+    return path.read_text().strip()
+
+
+def request(conn, token, method, path, body=None):
+    try:
+        conn.request(
+            method,
+            path,
+            body=json.dumps(body) if body is not None else None,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+        )
+        with conn.getresponse() as r:
+            raw = r.read(2**21)
+            require(len(raw) < 2**21)
+            if r.status == 404 and method == "DELETE":
+                return {}
+            require(r.status in (200, 201, 204))
+            return json.loads(raw) if raw.strip() else {}
+    finally:
+        conn.close()
+
+
+def challenge_token(challenge):
+    """What the model must echo. The VM's value is only hashed, so none of it reaches the prompt."""
+    return hashlib.sha256(b"fleet-inference-v1:" + challenge.encode()).hexdigest()[:16]
+
+
+def closed_prompt(token):
+    return {
+        "model": MODEL,
+        "stream": True,
+        "max_tokens": MAX_TOKENS,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Synthetic streaming test. No tools, Markdown or explanation. "
+                "Output exactly this single lowercase string: " + token,
+            }
+        ],
+    }
+
+
+def stream_text(response):
+    """The text of one complete stream from the expected model. A cut stream is not an answer."""
+    model, reason, text, left = None, None, "", 2**16
+    while True:
+        line = response.readline(left)
+        left -= len(line)
+        if not line or left <= 0:
+            raise RuntimeError("stream_incomplete")
+        if not line.startswith(b"data:"):
+            continue
+        ev = json.loads(line[5:])
+        kind = ev.get("type")
+        if kind == "error":
+            raise Rejected("provider_error")
+        if kind == "message_start":
+            model = ev["message"]["model"]
+        elif kind == "content_block_delta" and ev["delta"].get("type") == "text_delta":
+            text += ev["delta"]["text"]
+        elif kind == "message_delta":
+            reason = ev["delta"].get("stop_reason") or reason
+        elif kind == "message_stop":
+            if not re.fullmatch(MODEL + "(-[0-9]+)?", model or "") or reason != "end_turn":
+                raise Rejected("unexpected_completion")
+            return text.strip()
+
+
+def stamp(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Lab:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = json.loads(private(root / "config.json"))
+        # Absent in every RC32 and RC34 lab: without it no inference is ever possible.
+        self.inference = self.cfg.get("inference", False)
+        require(type(self.inference) is bool)
+        require(
+            set(self.cfg) - {"inference"} == {"name", "tag", "tailnet", "workHost"}
+        )
+        self.name = self.cfg["name"]
+        self.tag = self.cfg["tag"]
+        self.tail = self.cfg["tailnet"]
+        require(re.fullmatch("rc32-[0-9a-f]{10}", self.name))
+        require(re.fullmatch("tag:[a-z0-9-]{1,62}", self.tag))
+        require(re.fullmatch("[a-z0-9.-]+[.]ts[.]net", self.tail))
+        require(
+            ipaddress.ip_address(self.cfg["workHost"])
+            in ipaddress.ip_network("100.64.0.0/10")
+        )
+        self.path = root / "state.json"
+        self.state = json.loads(private(self.path)) if self.path.exists() else {}
+        require(self.state.get("scope", self.cfg) == self.cfg)
+        self.state["scope"] = self.cfg
+        self.base = "/tailnet/" + self.tail
+
+    def save(self):
+        with tempfile.NamedTemporaryFile(dir=self.root, mode="w", delete=False) as f:
+            json.dump(self.state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, self.path)
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def api(self, method, path, body=None):
+        return request(
+            http.client.HTTPSConnection("api.tailscale.com", timeout=8),
+            private(self.root / "tailscale.token"),
+            method,
+            "/api/v2" + path,
+            body,
+        )
+
+    def nodes(self):
+        rows = self.api("GET", self.base + "/devices?fields=all")["devices"]
+        return [
+            {
+                "id": r["nodeId"],
+                "name": self.name,
+                "nodeKey": r["nodeKey"],
+                "tags": r.get("tags", []),
+                "ephemeral": r.get("isEphemeral", False),
+            }
+            for r in rows
+            if r.get("hostname") == self.name
+        ]
+
+    def tailnet(self, op, *args):
+        st = self.state
+        if op == "issue":
+            name, gen, external = args
+            require(
+                name == self.name
+                and gen == "1"
+                and re.fullmatch("ant-[0-9a-f]{32}", external)
+            )
+            require(not st.get("revoked"))
+            if "intent" in st:
+                # A lost POST response is never permission to create a second key.
+                require(st["intent"] == external)
+                if "issued" not in st:
+                    raise RuntimeError("issue_unconfirmed")
+                require(not self.nodes())
+                require(st["issued"]["expiresAt"] > stamp(dt.datetime.now(UTC)))
+                return st["issued"]
+            # This read precedes the first durable intent. A missing credential
+            # or failed lookup here cannot have issued a key. After an intent,
+            # keep the existing uncertainty rules, even if the token disappears.
+            try:
+                require(not self.nodes())
+            except (OSError, http.client.HTTPException) as exc:
+                raise ValueError("preflight_refused") from exc
+            st["intent"] = external
+            self.save()
+            try:
+                return self.issue_key()
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                # The POST may have succeeded even if its response was unusable.
+                if "keyId" not in st:
+                    raise RuntimeError("issue_unconfirmed") from exc
+                try:
+                    self.tailnet("revoke", st["keyId"])
+                except (ValueError, KeyError, TypeError) as revoke_error:
+                    raise RuntimeError("revoke_unconfirmed") from revoke_error
+                raise ValueError("invalid_key_revoked") from exc
+        if op == "revoke":
+            require(args == (st["keyId"],))
+            if not st.get("revoked"):
+                self.api("DELETE", self.base + "/keys/" + st["keyId"])
+                st.pop("issued", None)
+                st["revoked"] = True
+                self.save()
+            return {"keyId": st["keyId"], "revoked": True}
+        if op == "nodes":
+            require(args == (self.name,))
+            rows = self.nodes()
+            if (
+                "issued" in st
+                and len(rows) == 1
+                and rows[0]["tags"] == [self.tag]
+                and rows[0]["ephemeral"] is True
+            ):
+                st.setdefault("node", rows[0])
+                self.save()
+            return {"nodes": rows}
+        require(
+            op == "remove"
+            and args == (st["node"]["id"],)
+            and re.fullmatch("[A-Za-z0-9_-]{3,63}", args[0])
+        )
+        rows = self.nodes()
+        if rows:
+            require(rows == [st["node"]])
+            self.api("DELETE", "/device/" + args[0])
+            require(not self.nodes())
+        return {"nodeId": args[0], "removed": True}
+
+    def issue_key(self):
+        st = self.state
+        limits = {
+            "ephemeral": True,
+            "reusable": False,
+            "preauthorized": True,
+            "tags": [self.tag],
+        }
+        doc = self.api(
+            "POST",
+            self.base + "/keys",
+            {
+                "keyType": "auth",
+                "description": self.name,
+                "expirySeconds": 900,
+                "capabilities": {"devices": {"create": limits}},
+            },
+        )
+        require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{2,63}", doc["id"]))
+        st["keyId"] = doc["id"]
+        self.save()
+        caps = doc["capabilities"]["devices"]["create"]
+        expiry = dt.datetime.fromisoformat(doc["expires"].replace("Z", "+00:00"))  # noqa: FURB162 - Python 3.9
+        require(
+            caps == limits
+            and all(
+                caps[k] is limits[k]
+                for k in ("ephemeral", "reusable", "preauthorized")
+            )
+            and 300 < (expiry - dt.datetime.now(UTC)).total_seconds() <= 910
+        )
+        require(re.fullmatch("tskey-auth-[A-Za-z0-9-]{8,160}", doc["key"]))
+        st["issued"] = {
+            **limits,
+            "key": doc["key"],
+            "keyId": doc["id"],
+            "expiresAt": stamp(expiry.astimezone(UTC)),
+        }
+        self.save()
+        return st["issued"]
+
+    def work(self):
+        return http.client.HTTPConnection(self.cfg["workHost"], 8318, timeout=5)
+
+    def models(self):
+        result = request(
+            self.work(),
+            private(self.root / "work.key"),
+            "GET",
+            "/v1/models",
+        )
+        return [r["id"] for r in result["data"] if r.get("id") == MODEL]
+
+    def granted(self, pool, digest):
+        require(pool == "work" and re.fullmatch("[0-9a-f]{64}", digest))
+        grant = self.state.get("grant")
+        return (
+            bool(grant)
+            and hmac.compare_digest(
+                digest, hashlib.sha256(grant["key"].encode()).hexdigest()
+            )
+            and grant["expiresAt"] > stamp(dt.datetime.now(UTC))
+        )
+
+    def infer(self, pool, digest, challenge):
+        """One real inference in the life of this lab. The intent is durable before the request leaves and
+        nothing removes it, so no outcome, known or not, allows a second one."""
+        st = self.state
+        require(self.inference and re.fullmatch("[0-9a-f]{16}", challenge))
+        if not self.granted(pool, digest):
+            return {"http": 401, "model": "", "answer": ""}
+        if st.get("inference", {}).get("phase") == "sent":
+            raise RuntimeError("inference_unconfirmed")
+        require("inference" not in st)
+        token = challenge_token(challenge)
+        conn = self.work()
+        try:
+            try:
+                key = private(self.root / "work.key")
+                conn.connect()
+            except OSError as exc:
+                raise ValueError("preflight_refused") from exc  # nothing was sent
+            conn.sock.settimeout(30)
+            st["inference"] = {"phase": "sent", "challenge": challenge}
+            self.save()
+            try:
+                self.ask(conn, key, token)
+            except Rejected:
+                st["inference"]["phase"] = "rejected"
+                self.save()
+                raise
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise RuntimeError("inference_unconfirmed") from exc
+        finally:
+            conn.close()
+        st["inference"]["phase"] = "done"
+        self.save()
+        return {"http": 200, "model": MODEL, "answer": token}
+
+    def ask(self, conn, key, token):
+        conn.request(
+            "POST",
+            "/v1/messages",
+            json.dumps(closed_prompt(token)),
+            {
+                "Authorization": "Bearer " + key,
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "anthropic-version": "2023-06-01",
+            },
+        )
+        with conn.getresponse() as r:
+            if 400 <= r.status < 500:
+                raise Rejected("refused_by_pool")
+            require(r.status == 200)
+            if stream_text(r) != token:
+                raise Rejected("answer_mismatch")
+
+    def cpa(self, op, *args):
+        st = self.state
+        if op == "infer":
+            return self.infer(*args)
+        if op == "catalog":
+            pool, digest = args
+            if not self.granted(pool, digest):
+                return {"http": 401, "models": []}
+            require(st["reads"] < 3)
+            st["reads"] += 1
+            self.save()
+            return {"http": 200, "models": self.models()}
+        name, gen, env, pool = args
+        require(
+            name == self.name
+            and gen == "1"
+            and pool == "work"
+            and re.fullmatch("[a-zA-Z0-9_.-]{1,96}", env)
+        )
+        require(st.setdefault("environment", env) == env)
+        if op == "revoke":
+            st.pop("grant", None)
+            st["closed"] = True
+            self.save()
+            return {"revoked": True}
+        require(op == "issue" and not st.get("closed"))
+        if "grant" not in st:
+            st["grant"] = {
+                "pool": pool,
+                "key": secrets.token_urlsafe(32),
+                "grant": "lab-" + secrets.token_hex(12),
+                "expiresAt": stamp(dt.datetime.now(UTC) + dt.timedelta(minutes=20)),
+            }
+            st["reads"] = 0
+            self.save()
+        return st["grant"]
+
+
+def main(root, mode, verb, *args):
+    require(verb != "issue" or not sys.stdout.isatty())
+    root = Path(root)
+    require(root.is_absolute() and root.resolve(strict=True) == root)
+    info = root.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+    )
+    require(not any((p / ".git").exists() for p in (root, *root.parents)))
+    with os.fdopen(
+        os.open(root / "lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w"
+    ) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lab = Lab(root)
+        reply = {"tailnet": lab.tailnet, "cpa": lab.cpa}[mode](verb, *args)
+        print(json.dumps({"version": 1, **reply}))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main(*sys.argv[1:])
+    except (ValueError, KeyError, TypeError):
+        sys.exit(3)
+    except Rejected:
+        sys.exit(4)
+    except Exception:  # noqa: BLE001 - never expose a credential or a remote response
+        sys.exit(5)

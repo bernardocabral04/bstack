@@ -1,0 +1,51 @@
+#!/bin/bash
+# Fleet @@VERSION@@ CLI only. No account data, agent prompts, VPN, services or repository access.
+set -euo pipefail
+umask 077
+test "$(uname -sm)" = "Linux x86_64"
+dest=@@DEST@@
+digest=@@FLEET@@
+verify() {
+    echo "$digest  $1" | sha256sum --check --quiet -
+    env -i HOME="$stage" PATH=/usr/bin:/bin "$1" profile show default --json |
+        python3 -IB -c 'import json,sys; v=json.load(sys.stdin); assert v["status"]=="ok" and v["data"]["digest"]=="@@PROFILE@@"'
+    python3 -IB -c 'import sqlite3'
+}
+stage=$(mktemp -d)
+tmp=
+cleanup() {
+    [ -z "$tmp" ] || rm -f -- "$tmp"
+    chmod -R u+w "$stage"
+    rm -rf -- "$stage"
+}
+trap cleanup EXIT
+cd "$stage"
+test ! -L "$dest"
+if [ ! -e "$dest" ]; then
+    # Embedded XZ archive of Go sources and required data, encoded in base85.
+    python3 -IB - <<'PY'
+import base64,hashlib,json,lzma
+from pathlib import Path
+src=lzma.decompress(base64.b85decode(b"""@@SRC@@""".replace(b"\n",b"")))
+assert hashlib.sha256(src).hexdigest()=="@@SOURCE_SHA@@"
+for name,text in json.loads(src).items():
+    f=Path(name)
+    assert not f.is_absolute() and ".." not in f.parts
+    f.parent.mkdir(parents=True,exist_ok=True)
+    with f.open("x") as out:out.write(text)
+PY
+    export GOTOOLCHAIN=go1.26.6 GOMAXPROCS=3 CGO_ENABLED=0 GOAMD64=v1
+    export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+    export GOMODCACHE="$stage/mod" GOCACHE="$stage/cache" GOPATH="$stage/gopath"
+    export GOENV=off GOWORK=off GOFLAGS='' GOPRIVATE='' GONOSUMDB='' GONOPROXY=''
+@@TOOLCHAIN@@    go version | grep -F 'go1.26.6 linux/amd64'
+    go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o fleet ./cmd/fleet
+    verify "$stage/fleet"
+    mkdir -p "$(dirname "$dest")"
+    tmp=$(mktemp "$dest.XXXXXXXX")
+    install -m 755 fleet "$tmp"
+    ln -T "$tmp" "$dest"
+fi
+test -f "$dest" && test -x "$dest"
+verify "$dest"
+echo "FLEET_INSTALLED @@VERSION@@ $digest $dest"

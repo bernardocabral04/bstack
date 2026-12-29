@@ -1,0 +1,346 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"fleet/internal/control"
+	"fleet/internal/fleet"
+	"fleet/internal/legacy"
+	"fleet/monitoring"
+)
+
+const usage = `fleet list
+fleet inspect MÁQUINA
+fleet route TAREFA [--urgent] [--pool NOME] [--prefer MÁQUINA]
+fleet pool list | pool status NOME [--json]
+fleet run --pool NOME [--prefer MÁQUINA] [--home] [--dry-run] -- COMANDO [ARG...]
+fleet run --pool cloud --enqueue --request-id ID [--wait SEGUNDOS] [--dry-run] -- git-roundtrip-v1
+fleet run --pool cloud [--request-id ID] [--wait SEGUNDOS] [--simulate|--dry-run] -- COMANDO [ARG...]
+fleet run --pool cloud --diagnostic FORNECEDOR --request-id rc68-FORNECEDOR|rc69-FORNECEDOR|rc70-openai|rc71-openai|rc71-resume-openai|rc72-openai|rc72-resume-openai|rc73-a-openai|rc73-b-openai --sha256 HEX --json
+  OpenAI: (--dry-run | --included-only --confirm DIGEST) -- git-roundtrip-v1 https://HOST
+  Anthropic: --included-only -- identity-v1 TRIGGER (token pelo stdin)
+  Consulta nos dois fornecedores: --verify-only
+
+Tarefas: normal, tests, build, audit, long, scheduled, desktop, ios
+Opções: --json, --snapshot FICHEIRO, --help
+
+fleet providers | profile show PERFIL [--file fleet.yaml]
+fleet create anthropic|openai|auto [--name NOME] [--profile PERFIL]
+fleet adapter digest CAMINHO_ABSOLUTO
+fleet discover local|ssh [UTILIZADOR@HOST] --name NOME
+fleet add local|ssh [UTILIZADOR@HOST] --name NOME
+fleet apply NOME --profile PERFIL
+fleet status | list --managed | inspect NOME --managed | doctor
+fleet doctor cloud [--file fleet.yaml] [--profile PERFIL] [--json]
+fleet verify NOME --generation N
+fleet health|wake|drain NOME
+fleet recover NOME [--generation N] (geração obrigatória na OpenAI real)
+fleet inference start|status|watch|takeover|reconcile|resume|confirm NOME --generation N --json < pedido.json
+fleet remove|destroy NOME --generation N
+fleet mesh status|reconcile|verify
+fleet mesh ready [--expect N] [--json]
+fleet operation get|resume|cancel ID
+fleet operation releases [--json]
+fleet operation record-evidence --stdin [--confirm RESUMO] [--json]
+fleet operation reconcile-release --confirm REF [--json]
+fleet operation confirm-release ID --generation N --external-id ID
+fleet inventory init FICHEIRO | status|import|verify|activate|rollback|export|backups|restore
+fleet warm status|reconcile [--simulate] [--json]
+fleet monitor [--json] [--simulate] [--state CAMINHO | --no-state] [--mesh] [--pool NOME]...
+` + continuityUsage + `
+fleet continuity reserve < pedido.json
+fleet checkpoint save|verify|restore|release --file CAMINHO
+fleet replica seed|rebuild|sync|status|health
+fleet daemon start|watch [--once] | daemon status
+  watch com protection repõe a reserva antes de retomar a fila
+fleet daemon start|watch|status --diagnostic rc69|rc70|rc71|rc72|rc73 [--once] (gestor isolado dos diagnósticos)
+fleet run --on PERFIL [--name NOME] [--wait SEGUNDOS] --request-id ID -- COMANDO [ARG...]
+fleet thread --on PERFIL [--name NOME] [--wait SEGUNDOS] --request-id ID (--stdin | -- PEDIDO)
+  --provision auto|anthropic [--file fleet.yaml] cria um destino dedicado
+fleet job status|logs|reconcile|cancel-queued|cancel-turn|collect|discard ID
+fleet transport send|status|revoke|recover|watch|list (envio único com reserva, ver docs/transport.md)
+fleet provision preflight | run|status|close RUN | job status|logs ID (exige a instalação fixada em RC34_WIRED_POLICY)
+fleet run -- COMANDO | sync | collect | finish | gc (executor nativo com inventário ativo)
+
+Usa --dry-run para planear e --simulate para testar com estado separado.
+Mutações em automação exigem --request-id ID. --enqueue aguarda pelo coordenador.`
+
+type options struct {
+	command, arg, snapshot, pool, prefer string
+	json, urgent, help                   bool
+}
+
+func parse(args []string) (options, bool) {
+	o := options{json: slices.Contains(args, "--json")}
+	var pos []string
+	for len(args) > 0 {
+		a := args[0]
+		args = args[1:]
+		switch a {
+		case "--json":
+		case "--urgent":
+			o.urgent = true
+		case "--help", "-h":
+			o.help = true
+		case "--pool", "--prefer":
+			field := &o.pool
+			if a == "--prefer" {
+				field = &o.prefer
+			}
+			if len(args) == 0 || *field != "" || args[0] == "" || strings.HasPrefix(args[0], "-") {
+				return o, false
+			}
+			*field, args = args[0], args[1:]
+		case "--snapshot":
+			if len(args) == 0 || o.snapshot != "" || args[0] == "" || strings.HasPrefix(args[0], "-") {
+				return o, false
+			}
+			o.snapshot, args = args[0], args[1:]
+		default:
+			if strings.HasPrefix(a, "-") {
+				return o, false
+			}
+			pos = append(pos, a)
+		}
+	}
+	if o.help {
+		return o, true
+	}
+	if len(pos) == 0 || len(pos) > 2 {
+		return o, false
+	}
+	o.command = pos[0]
+	if len(pos) == 2 {
+		o.arg = pos[1]
+	}
+	if (o.pool != "" || o.prefer != "") && (o.command != "route" || o.snapshot != "") {
+		return o, false
+	}
+	if o.urgent && o.command != "route" {
+		return o, false
+	}
+	switch o.command {
+	case "list":
+		return o, len(pos) == 1
+	case "inspect":
+		return o, o.arg != ""
+	case "route":
+		_, ok := fleet.PlanRoute(o.arg, "", o.urgent)
+		return o, ok
+	}
+	return o, false
+}
+
+type result struct {
+	Version int            `json:"version"`
+	Command string         `json:"command"`
+	Source  string         `json:"source"`
+	Status  string         `json:"status"`
+	At      time.Time      `json:"observedAt"`
+	Data    any            `json:"data"`
+	Reasons []fleet.Reason `json:"reasons"`
+	Next    string         `json:"nextAction,omitempty"`
+}
+
+type inspection struct {
+	Spec fleet.Machine `json:"spec"`
+	fleet.Observation
+	Age int64 `json:"ageSeconds"`
+}
+
+type route struct {
+	Pool    string             `json:"pool,omitempty"`
+	Reports []fleet.PoolReport `json:"reports,omitempty"`
+	fleet.Plan
+	fleet.Decision
+}
+
+func (r *result) fail(code, machine string, exit int) int {
+	r.Status = "error"
+	r.Reasons = []fleet.Reason{{Machine: machine, Code: code}}
+	return exit
+}
+
+func query(o options, r *result) int {
+	var s fleet.Snapshot
+	var err error
+	var home string
+	if o.snapshot != "" {
+		r.Source = "snapshot"
+		s, err = fleet.Replay(o.snapshot)
+	} else {
+		home, err = os.UserHomeDir()
+		if err == nil {
+			s.Inventory, r.Source, err = fleet.LiveWithSource(home)
+		}
+		s.Observations = make(map[string]fleet.Observation)
+	}
+	if err != nil {
+		return r.fail("invalid_inventory", "", 4)
+	}
+	observe := func(name string) fleet.Observation {
+		if _, ok := s.Machines[name]; ok && o.snapshot == "" {
+			s.Observations[name] = s.Inventory.Inspect(home, name, r.Source)
+		}
+		return s.Observations[name]
+	}
+	switch o.command {
+	case "list":
+		r.Data = s.Inventory
+	case "inspect":
+		spec, ok := s.Machines[o.arg]
+		if !ok {
+			return r.fail("unknown_machine", o.arg, 2)
+		}
+		obs := observe(o.arg)
+		now := time.Now().UTC()
+		if !obs.At.IsZero() {
+			r.At = obs.At
+		}
+		if code := s.Check(o.arg, obs, now); code != "" {
+			if code == "stale_observation" {
+				r.Next = "refresh"
+			}
+			return r.fail(code, o.arg, 3)
+		}
+		r.Data = inspection{spec, obs, int64(now.Sub(obs.At).Seconds())}
+	case "route":
+		if s.Local == "" {
+			return r.fail("unknown_origin", "", 3)
+		}
+		if o.snapshot == "" && (o.pool != "" || o.prefer != "" || o.arg != "normal" && o.arg != "desktop" && o.arg != "ios") {
+			if handled, code := poolRoute(home, s, o, r); handled {
+				return code
+			}
+		}
+		p := s.Inventory.Plan(o.arg, o.urgent)
+		if p.Task != "normal" {
+			first := observe(p.Preferred)
+			if p.Fallback != "" && (len(first.Blockers) > 0 || s.Check(p.Preferred, first, time.Now()) != "") {
+				observe(p.Fallback)
+			}
+		}
+		d := s.Decide(p, time.Now())
+		observed := p.Preferred
+		if d.Target != nil {
+			observed = *d.Target
+		}
+		if at := s.Observations[observed].At; p.Task != "normal" && !at.IsZero() {
+			r.At = at
+		}
+		r.Data = route{Plan: p, Decision: d}
+		r.Reasons = d.Reasons
+		if d.Action == "wait" {
+			r.Status = "wait"
+			r.Next = "refresh"
+		}
+	}
+	return 0
+}
+
+func run(args []string, out, errOut io.Writer) int {
+	if len(args) == 1 && args[0] == "worker" {
+		return legacy.Worker(os.Stdin, out, errOut)
+	}
+	if len(args) == 1 && args[0] == "replica-io" {
+		if control.ReplicaIO(os.Stdin, out) != nil {
+			return 5
+		}
+		return 0
+	}
+	if len(args) == 1 && args[0] == "manager-io" {
+		if control.ManagerIO(os.Stdin, out) != nil {
+			return 5
+		}
+		return 0
+	}
+	if len(args) == 3 && args[0] == "journal-io" {
+		if control.JournalIO(args[1], args[2], os.Stdin, out) != nil {
+			return 5
+		}
+		return 0
+	}
+	if len(args) > 0 && args[0] == "monitor" {
+		return monitoring.Run(args[1:], out, errOut)
+	}
+	if len(args) == 2 && args[0] == "continuity" && args[1] == "reserve" {
+		if err := control.ReserveMigration(os.Stdin, out); err != nil {
+			switch err {
+			case control.ErrBusy, control.ErrConflict, control.ErrMissing, control.ErrInput, control.ErrPolicy:
+				reason := err.Error()
+				if err == control.ErrBusy {
+					reason = "reservation_active"
+				}
+				if json.NewEncoder(out).Encode(map[string]string{"error": reason}) == nil {
+					return 3
+				}
+			}
+			return 5
+		}
+		return 0
+	}
+	if len(args) > 0 && args[0] == "continuity" {
+		return continuityCommand(args[1:], out, errOut)
+	}
+	if len(args) > 0 && args[0] == "provision" {
+		return provisionCommand(args[1:], out, errOut)
+	}
+	if len(args) > 0 && args[0] == "transport" {
+		return transportCommand(args[1:], out, errOut)
+	}
+	if len(args) > 0 && args[0] == "inventory" {
+		return fleet.InventoryCommand(args[1:], out, errOut)
+	}
+	opts, _, _ := splitCommand(args)
+	if len(opts) > 0 && (opts[0] == "pool" || opts[0] == "pool-exec" || opts[0] == "run" && slices.Contains(opts, "--pool")) {
+		return machinePoolCommand(args, os.Stdin, out, errOut)
+	}
+	if len(opts) > 0 && (opts[0] == "thread" || opts[0] == "job" || opts[0] == "run" && slices.Contains(opts, "--on")) {
+		if slices.Contains(opts, "--help") || slices.Contains(opts, "-h") {
+			fmt.Fprintln(out, usage)
+			return 0
+		}
+		return controlRun(args, out, errOut)
+	}
+	if len(args) > 0 && legacy.Handles(args[0]) && !(args[0] == "run" && (len(args) == 1 || args[1] == "--json")) {
+		return legacy.Run(args, os.Stdin, out, errOut)
+	}
+	if len(args) > 0 && !slices.Contains(args, "--help") && !slices.Contains(args, "-h") {
+		if slices.Contains(args, "--managed") || slices.Contains(args, "--simulate") || slices.Contains([]string{"warm", "checkpoint", "replica", "inference", "providers", "adapter", "discover", "profile", "create", "add", "apply", "status", "doctor", "health", "verify", "recover", "wake", "drain", "remove", "destroy", "mesh", "operation", "daemon"}, args[0]) {
+			return controlRun(args, out, errOut)
+		}
+	}
+	o, ok := parse(args)
+	r := result{Version: 1, Command: o.command, Source: "fleet", Status: "ok", At: time.Now().UTC(), Reasons: []fleet.Reason{}}
+	var code int
+	switch {
+	case !ok:
+		code = r.fail("invalid_arguments", "", 2)
+	case o.help:
+		r.Command = "help"
+		r.Data = usage
+	default:
+		code = query(o, &r)
+	}
+	if o.json {
+		if err := json.NewEncoder(out).Encode(r); err != nil {
+			return 4
+		}
+	} else if code != 0 {
+		fmt.Fprintln(errOut, describe(r.Reasons))
+		if code == 2 {
+			fmt.Fprintln(errOut, usage)
+		}
+	} else {
+		render(out, r)
+	}
+	return code
+}
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }

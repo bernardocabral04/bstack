@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "targets": {
+    "worker-03": {
+      "provider": "ssh",
+      "target": "operator@worker-03.example.net",
+      "sshPort": 22,
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyNotARealHostKey000000000000000",
+      "identityFile": "~/.ssh/fleet_ed25519",
+      "hostname": "worker-03",
+      "externalId": "h1-00000000000000000000000000000000",
+      "environmentId": "env-worker-03",
+      "workdir": "/home/operator/fleet-work",
+      "slots": 2,
+      "maxSeconds": 3600,
+      "argv": "allowlist",
+      "commands": [["/usr/bin/make", "-C", "/home/operator/fleet-work/repo", "test"]],
+      "resultsDir": "/Users/operator/fleet-results",
+      "sourceBytes": 8388608,
+      "resultBytes": 8388608,
+      "keepResults": 20,
+      "projects": {
+        "sample": {
+          "source": "/Users/operator/projects/sample",
+          "revision": "0000000000000000000000000000000000000000",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "toolPath": ["/usr/local/go/bin"],
+          "commands": [
+            {"argv": ["go", "build", "-trimpath", "-buildvcs=false", "-o", "dist/sample", "."], "artifacts": ["dist/"]},
+            {"argv": ["go", "test", "-count=1", "./..."]},
+            {"argv": ["go", "generate", "./..."], "changes": ["generated/"]}
+          ]
+        }
+      }
+    },
+    "lab-anthropic": {
+      "provider": "ssh",
+      "target": "root@lab-anthropic.example.internal",
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyNotARealHostKey111111111111111",
+      "identity": "anthropic",
+      "externalId": "ant-00000000000000000000000000000000",
+      "hostId": "h1-11111111111111111111111111111111",
+      "environmentId": "00000000-0000-4000-8000-000000000000",
+      "workdir": "/root/fleet-work",
+      "slots": 1,
+      "argv": "operator"
+    },
+    "lab-codex": {
+      "provider": "ssh",
+      "target": "fleet@lab-codex.example.internal",
+      "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyNotARealHostKey222222222222222",
+      "identity": "openai",
+      "externalId": "00000000-0000-4000-8000-000000000001",
+      "t3Base": "/tmp/fleet-lab-codex-g1-0123456789abcdef/state",
+      "environmentId": "00000000-0000-4000-8000-000000000002",
+      "workdir": "/tmp/fleet-lab-codex-g1-0123456789abcdef/work",
+      "slots": 1,
+      "argv": "allowlist",
+      "commands": [["/usr/bin/python3", "-I", "/tmp/fleet-lab-codex-g1-0123456789abcdef/work/bench.py"]]
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "local": "macbook",
+  "machines": {
+    "macbook": {
+      "host": "mac-test", "environment": "env-mac", "system": "macOS",
+      "limits": {"reserve_gib": 4, "free_disk_gib": 10, "load_per_cpu": 0.75, "jobs": 1}
+    },
+    "linux-box-1": {
+      "host": "linux-test", "environment": "env-linux", "system": "Linux",
+      "limits": {"reserve_gib": 4, "free_disk_gib": 10, "load_per_cpu": 0.9, "jobs": 3}
+    }
+  },
+  "devices": {
+    "phone": {"model": "Test phone", "type": "telemóvel", "system": "iOS", "t3Client": true, "test": "Safari"}
+  },
+  "observations": {
+    "macbook": {
+      "observedAt": "2026-01-01T00:00:00Z",
+      "machine": "macbook", "host": "mac-test", "environment": "env-mac", "environment_matches": true,
+      "cores": 8, "load": 1, "ram_gib": 16, "available_gib": 8, "disk_free_gib": 40, "heavy_jobs": 0,
+      "blockers": []
+    },
+    "linux-box-1": {
+      "observedAt": "2026-01-01T00:00:00Z",
+      "machine": "linux-box-1", "host": "linux-test", "environment": "env-linux", "environment_matches": true,
+      "cores": 16, "load": 2, "ram_gib": 32, "available_gib": 12, "disk_free_gib": 40, "heavy_jobs": 3,
+      "blockers": ["slots"]
+    }
+  }
+}

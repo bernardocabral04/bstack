@@ -1,0 +1,69 @@
+#!/usr/bin/python3 -IB
+"""Standalone example. Install beside an empty private records directory."""
+
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def run():
+    os.umask(0o077)
+    req = json.load(sys.stdin)
+    key = req["requestId"]
+    require(req["version"] == 1 and req["tool"] == "record_note")
+    require(re.fullmatch("[0-9a-f]{64}", key))
+    directory = Path(__file__).resolve().parent / "records"
+    info = directory.lstat()
+    require(
+        directory.resolve() == directory
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+    )
+    dest = directory / key
+    if req["action"] == "apply":
+        note = req["arguments"]["note"]
+        require(
+            set(req["arguments"]) == {"note"}
+            and isinstance(note, str)
+            and 0 < len(note) <= 500
+        )
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory) as tmp:
+            json.dump({"requestId": key, "note": note}, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.link(tmp.name, dest)
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    else:
+        require(req["action"] == "lookup" and "arguments" not in req)
+    require(dest.resolve() == dest and dest.is_file())
+    record = json.loads(dest.read_text())
+    require(record["requestId"] == key and isinstance(record["note"], str))
+    print(
+        json.dumps(
+            {
+                "version": 1,
+                "requestId": key,
+                "status": "applied",
+                "output": "recorded " + key,
+            }
+        )
+    )
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except (OSError, ValueError, TypeError, KeyError):
+        sys.exit(1)

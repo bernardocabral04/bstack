@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "requestId": "rc57-dia-1",
+  "mode": "day",
+  "objective": {"availability": 0.99, "maxRecoverySeconds": 600, "maxUnobservedSlots": 14},
+  "providers": {
+    "anthropic": {
+      "account": "lab-anthropic",
+      "probe": {"path": "/caminho/privado/relay_probe.py", "args": ["/caminho/privado/canal-anthropic", "SHA256_DO_CHANNEL_JSON"], "sha256": "SHA256_DO_EXECUTAVEL"},
+      "timeout": 30,
+      "workers": 1,
+      "budget": {"maxTurns": 4, "maxCostCents": 0},
+      "identities": ["/caminho/privado/canal-anthropic/launches/anthropic-1-g1/identity.json"]
+    },
+    "openai": {
+      "account": "lab-openai",
+      "probe": {"path": "/caminho/privado/relay_probe.py", "args": ["/caminho/privado/canal-openai", "SHA256_DO_CHANNEL_JSON"], "sha256": "SHA256_DO_EXECUTAVEL"},
+      "timeout": 30,
+      "workers": 1,
+      "budget": {"maxTurns": 4, "maxCostCents": 0},
+      "identities": ["/caminho/privado/canal-openai/launches/openai-1-g1/identity.json"]
+    }
+  }
+}

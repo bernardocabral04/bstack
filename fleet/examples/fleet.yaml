@@ -1,0 +1,64 @@
+# Perfis embutidos. Só a política privada pode autorizar efeitos reais.
+version: 1
+defaultProfile: default
+profiles:
+  base:
+    tools:
+      git: required
+      gh: optional
+    agentHome:
+      sync: true
+      revision: approved
+    network:
+      transport: tailscale
+    t3:
+      server: required
+      desktop: optional
+      mesh:
+        peers: approved-executors
+        scope: full-access
+    lifecycle:
+      autoRecover: true
+      replace: false
+
+  default:
+    extends: base
+    tools:
+      node: required
+      bun: required
+    agents:
+      claude: required
+      codex: optional
+    integrations:
+      cpa: work
+
+  development:
+    extends: default
+    agents:
+      codex: required
+    tools:
+      docker: optional
+
+  frontend:
+    extends: development
+    tools:
+      chromium: required
+
+  backend:
+    extends: development
+    tools:
+      docker: required
+
+  mobile:
+    extends: development
+    platform:
+      os: darwin
+    tools:
+      xcode: required
+
+  research:
+    extends: base
+    agents:
+      claude: required
+    tools:
+      python: required
