@@ -129,7 +129,7 @@ impl Deck {
             .any(|p| self.page.includes(p.tool) && p.loading);
         let stamp = source
             .and_then(|p| p.updated)
-            .map(|(_, t)| format!("Updated {:02}:{:02} UTC", t.hour(), t.minute()));
+            .map(|(_, t)| format!("Updated {}", crate::clock::Clock::local(t).time()));
         row()
             .h(px(52.))
             .flex_none()

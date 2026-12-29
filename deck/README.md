@@ -40,7 +40,9 @@ Deck checks absolute PATH entries, then the user's `.local/bin`, plus `.agents/b
 - **Machine Groups** lists Fleet pools in the sidebar section between Machines and Jobs. Select a group to inspect its strategy, task routes and members in configured order. Click a machine with an inventory entry to open its details. Groups with no members stay visible. Search by machine or task and sort by group size.
 - **Jobs → Machine activity** opens on **Running**. Each machine lists its observed executables, working directory names, root PIDs and elapsed times at the last refresh. A shell may show its current step after an arrow. Select a machine to inspect it or a managed job to see its record. Switch to **Slots** for occupancy. The two samples can differ when a job starts or finishes. Managed jobs may also occupy slots, so Deck keeps the counts separate.
 - **Search** opens with ⌘K on Mac, Ctrl+K on Windows or /. A provider name or email finds matching pools and associated alerts. Use arrows to preview results and Enter to jump to their section. Escape collapses an expanded member or leaves search.
-- **Sort** cycles through priority, name and original order. Machines favour free slots. Pools favour the lowest observed quota among their members. Reset times use UTC.
+- **Sort** cycles through priority, name and original order. Machines favour free slots. Pools favour the lowest observed quota among their members.
+
+Deck shows times in 24-hour format using the device’s time zone at the time of each event, including future quota resets. If the local offset is unavailable, Deck shows UTC and labels it explicitly.
 
 Use Tab, Shift-Tab or 1–3 to switch installed tools, and ← or → for sections. ↑ and ↓, J and K, Home and End move through lists outside text entry. Use ⌘R on Mac, Ctrl+R on Windows or Refresh to update readings. When reads have finished, manual refresh also discovers newly installed tools. The menu bar or tray offers Show Deck, Refresh and Quit Deck. Closing the window quits the app.
 

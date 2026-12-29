@@ -368,7 +368,7 @@ fn membership_without_quota_and_alert_scope() {
 }
 
 #[test]
-fn display_normalizes_fractional_timestamps_to_utc() {
+fn display_normalizes_fractional_timestamps_before_local_conversion() {
     let query = Stub(|args: &[&str]| {
         let mut data = Demo.json(args)?;
         if args[0] == "inspect" {
@@ -379,7 +379,7 @@ fn display_normalizes_fractional_timestamps_to_utc() {
     let report = collect(Tool::Fleet, &query, None).unwrap();
     assert_eq!(
         report[0].items[0].fields.last().unwrap().1,
-        "19 Mar 2026 · 23:32 UTC"
+        crate::clock::timestamp("2026-03-19T23:32:08.123456Z").unwrap()
     );
 }
 

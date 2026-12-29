@@ -7,7 +7,6 @@ use crate::{
     },
 };
 use serde_json::Value;
-use time::{UtcDateTime, format_description::well_known::Rfc3339};
 
 const INVALID: &str = "The CLI returned an unsupported data format.";
 
@@ -30,20 +29,9 @@ fn text(v: &Value) -> String {
 }
 
 fn timestamp(v: &Value) -> String {
-    let Some(at) = v
-        .as_str()
-        .and_then(|s| UtcDateTime::parse(s, &Rfc3339).ok())
-    else {
-        return "Unavailable".into();
-    };
-    format!(
-        "{} {} {} · {:02}:{:02} UTC",
-        at.day(),
-        &at.month().to_string()[..3],
-        at.year(),
-        at.hour(),
-        at.minute()
-    )
+    v.as_str()
+        .and_then(crate::clock::timestamp)
+        .unwrap_or_else(|| "Unavailable".into())
 }
 
 fn count(n: usize, noun: &str) -> String {

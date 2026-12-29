@@ -369,7 +369,7 @@ mod tests {
         );
         assert_eq!(
             field(found[0].1, "Last observed"),
-            "19 Mar 2026 · 13:05 UTC"
+            crate::clock::timestamp("2026-03-19T13:05:12Z").unwrap()
         );
     }
 
