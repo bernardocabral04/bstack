@@ -57,3 +57,9 @@ The first smoke check runs without a window. The UI check needs a desktop. It cr
 mkdir -p target/visual
 cargo run --locked --features visual-check -- --capture-demo target/visual
 ```
+
+To check discovery and response parsing against the tools installed on this computer, run the opt-in test below. It can contact your configured machines and services. It prints section counts and skips missing tools. It fails if no supported tool is present. The regular tests and CI use synthetic data only.
+
+```sh
+cargo test --locked live_installed_tools -- --ignored --nocapture
+```

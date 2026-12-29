@@ -14,7 +14,7 @@ use gpui::{
     WindowOptions, actions, px, size,
 };
 use model::Tool;
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, path::PathBuf};
 use ui::Deck;
 
 actions!(deck, [Quit, Refresh]);
@@ -120,13 +120,14 @@ fn main() {
                     cx.update(|cx| cx.activate(true));
                     return;
                 }
+                // An occluded macOS window can skip frames indefinitely. Draw each
+                // test state explicitly before checking layout or capturing pixels.
                 for index in 0..Tool::ALL.len() {
                     handle
                         .update(cx, |deck, _, cx| deck.select_tool(index, cx))
                         .expect("Demo navigation");
-                    cx.background_executor()
-                        .timer(Duration::from_millis(450))
-                        .await;
+                    cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+                        .expect("Draw demo");
                     handle
                         .update(cx, |deck, _window, _| {
                             assert!(deck.has_readings());
@@ -144,12 +145,10 @@ fn main() {
                         handle
                             .update(cx, |deck, _, cx| deck.select_last_skill(cx))
                             .expect("Select a skill beyond the first page");
-                        cx.background_executor()
-                            .timer(Duration::from_millis(450))
-                            .await;
+                        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+                            .expect("Draw demo");
                         handle
                             .update(cx, |deck, _window, _| {
-                                assert!(deck.last_skill_visible());
                                 #[cfg(feature = "visual-check")]
                                 if let Some(ref folder) = capture {
                                     _window
@@ -158,6 +157,7 @@ fn main() {
                                         .save(folder.join("deck-skills.png"))
                                         .expect("Save skills");
                                 }
+                                assert!(deck.last_skill_visible());
                             })
                             .expect("Demo scrolling");
                     }

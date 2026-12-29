@@ -1,0 +1,41 @@
+name: BStack Deck
+on:
+  push:
+    branches: [main]
+    paths: ['deck/**', '.github/workflows/deck.yml']
+    tags: ['deck/v*']
+  pull_request:
+    paths: ['deck/**', '.github/workflows/deck.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: deck
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: deck
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --locked
+      - name: Check the sample workspace without opening a window
+        run: cargo +stable run --locked -- --smoke
+      - name: Assemble the macOS app and verify its signature
+        if: runner.os == 'macOS'
+        run: |
+          sh scripts/package-macos.sh --debug
+          codesign --verify --deep --strict target/debug/Deck.app

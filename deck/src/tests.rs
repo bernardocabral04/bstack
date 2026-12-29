@@ -173,7 +173,11 @@ fn cpa_lowest_observed_quota_sets_severity() {
     let report = from_data(Tool::Cpa, data);
     assert_eq!(report[0].items[0].status, "42.1% left");
     assert_eq!(report[0].items[2].tone, Tone::Bad);
-    assert_eq!(report[1].items[0].subtitle, "1 account");
+    let pools = &report[1].items;
+    let sandbox = pools.iter().find(|p| p.title == "Sandbox").unwrap();
+    let studio = pools.iter().find(|p| p.title == "Studio").unwrap();
+    assert_eq!(sandbox.subtitle, "1 account");
+    assert_eq!(studio.subtitle, "2 accounts");
 }
 
 #[test]
@@ -197,4 +201,35 @@ fn unexpected_cli_formats_fail_closed() {
     for tool in Tool::ALL {
         assert!(collect(tool, &Stub(|_: &[&str]| Ok(json!({}))), None).is_err());
     }
+}
+
+#[test]
+#[ignore = "queries installed tools and configured services"]
+fn live_installed_tools() {
+    let workspace = std::env::current_dir().unwrap();
+    let mut found = 0;
+    for tool in Tool::ALL {
+        let Some(program) = crate::command::Program::discover(tool, workspace.clone()) else {
+            continue;
+        };
+        let report = collect(tool, &program, None)
+            .unwrap_or_else(|message| panic!("{} failed. {message}", tool.label()));
+        assert!(!report.is_empty());
+        for group in &report {
+            for item in &group.items {
+                for meter in &item.meters {
+                    assert!((0.0..=1.0).contains(&meter.fraction));
+                }
+                for field in [&item.title, &item.subtitle, &item.status] {
+                    assert!(!field.contains('@'));
+                }
+                for (key, value) in &item.fields {
+                    assert!(!key.contains('@') && !value.contains('@'));
+                }
+            }
+        }
+        println!("{} returned {} sections", tool.label(), report.len());
+        found += 1;
+    }
+    assert!(found > 0, "No supported commands found");
 }
