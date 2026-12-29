@@ -1,0 +1,10 @@
+# Produtos de build
+.build/
+.swiftpm/
+*.app/
+__pycache__/
+*.pyc
+.DS_Store
+
+# O que se captura ao diagnosticar, e a pasta do ensaio
+local/

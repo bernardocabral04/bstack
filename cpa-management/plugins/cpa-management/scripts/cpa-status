@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Read-only report of CPA and Usage Keeper, since Monday by default. Set CPA_TIMEZONE to an IANA time zone (default: UTC)."""
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import cpa_monitor as monitor
+
+INVENTORY = runpy.run_path(str(HERE / "cpa-inventory"))
+
+
+def collect(args, server, pools, identities=None):
+    now = datetime.now(monitor.UTC)
+    start = monitor.period(now, args.days)
+    report = dict(machine=server, at=monitor.stamp(now), pools={}, incomplete=[])
+    if not (args.alerts or args.request):
+        report["since"] = monitor.stamp(start)
+    if identities is None:
+        identities = {}
+    for name in [args.pool] if args.pool else pools:
+        try:
+            entry = monitor.inspect_pool(pools[name], now, start, args, identities, INVENTORY)
+        except Exception:
+            entry = {"accounts": {}, "issues": ["configuration"]}
+        if entry["issues"]:
+            report["incomplete"].append(name)
+        if "usage" in entry:
+            entry["total"] = monitor.totals(entry["usage"])
+        report["pools"][name] = entry
+    if "since" in report:
+        report["total"] = monitor.totals([p["total"] for p in report["pools"].values() if "total" in p])
+    if not args.request:
+        report["quotas"], report["alerts"] = monitor.summarize(report["pools"])
+    return report
+
+
+def remote(args, server, ssh):
+    # Quem pergunta decide o fuso. Segue como variável, já validada, e não como opção: um servidor
+    # anterior à 3.0 ignora-a, e a conferência no fim dá por isso.
+    command = [f'env CPA_TIMEZONE={monitor.zone_name()} python3 -IB "$HOME/.local/bin/cpa-status" --local --json']
+    for name in ("pool", "days", "request"):
+        if getattr(args, name):
+            command.extend(["--" + name, str(getattr(args, name))])
+    for name in ("alerts", "openrouter"):
+        if getattr(args, name):
+            command.append("--" + name)
+    proc = subprocess.run(["ssh", "-oBatchMode=yes", "-oConnectTimeout=5", "-oStrictHostKeyChecking=yes",
+                           "-oForwardAgent=no", "--", ssh, *command],
+                          capture_output=True, text=True, timeout=90)
+    if proc.returncode not in (0, 2):
+        if "CPA_TIMEZONE" in proc.stderr:
+            raise monitor.SettingError(f"The CPA server does not know the time zone {monitor.zone_name()}. Choose "
+                                       "another CPA_TIMEZONE, or install the tzdata package on the server.")
+        raise ValueError
+    report = json.loads(proc.stdout)
+    if report["machine"] != server:
+        raise ValueError
+    if any(monitor.stamp(monitor.when(report[key])) != report[key] for key in ("at", "since") if key in report):
+        raise monitor.SettingError("The CPA server answered in another time zone. Update cpa-management there "
+                                   "to 3.0.0 or later, and check that its tzdata is current.")
+    return report
+
+
+def counts(row):
+    return f'{row["events"]} executions · {row["failures"]} failures · {row["tokens"]} tokens'
+
+
+def show(report, args):
+    print("CPA ·", report["at"], "·", monitor.zone_name())
+    if report["incomplete"]:
+        print("Incomplete report for", ", ".join(report["incomplete"]))
+    if "since" in report:
+        print("Recorded usage since", report["since"], "·", counts(report["total"]))
+    for name, pool in report["pools"].items():
+        print("\n" + name, *pool["issues"])
+        if args.request:
+            for match in pool.get("matches", []):
+                print(match["at"], match["account"], match["email"] or "", match["model"], match["http"],
+                      "failed" if match["failed"] else "succeeded", match["tokens"], "tokens")
+            if pool.get("matches") == []:
+                print("No match in the available history.")
+            continue
+        for key, account in pool["accounts"].items():
+            print(key, account["email"], account["status"], "· token expired" if account["tokenExpired"] else "")
+            for cd in account["cooldowns"]:
+                print("  Paused", cd["model"], cd["http"], "until", cd["retryAt"])
+        if "openrouter" in pool:
+            budgets = pool["openrouter"]["budgets"]
+            if not budgets:
+                print("OpenRouter · no key limit reported")
+            for row in budgets:
+                print("OpenRouter · USD", row["remainingUSD"], "/", row["limitUSD"], row["resetAt"] or "")
+        if "usage" in pool:
+            rows = pool["usage"]
+            print(counts(pool["total"]))
+            for row in rows:
+                print(" ", row["provider"] if row["account"] == "unknown" else "", row["account"],
+                      row["model"], counts(row))
+    if args.request:
+        return
+    print("\nLatest observed quotas")
+    for key, item in report["quotas"].items():
+        for label, window in item["windows"].items():
+            if window["state"] == "observed":
+                if label in ("primary", "secondary"):
+                    label += f' ({window["seconds"] / 3600:g}h)'
+                print(key, label, str(window["remainingPercent"]) + "% remaining · read",
+                      window["observedAt"], "· resets", window["resetAt"])
+        if not any(w["state"] == "observed" for w in item["windows"].values()):
+            print(key, "no current reading")
+    print("Alerts", len(report["alerts"]))
+    for alert in report["alerts"]:
+        print(" ", alert["account"], alert["kind"], alert.get("level", alert.get("status", "")),
+              alert.get("pool") or ", ".join(alert["pools"]), alert.get("window", ""))
+
+
+def main():
+    server, ssh, pools = INVENTORY["settings"]()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pool", choices=list(pools), help="read only this pool")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--days", type=int, help="the last N calendar days, today included (1 to 90)")
+    mode.add_argument("--request", help="exact request, execution or trace ID in the available history")
+    mode.add_argument("--alerts", action="store_true", help="state and alerts, without adding up usage")
+    mode.add_argument("--notify", action="store_true", help="send new quota alerts through the configured channel (CPA server only)")
+    mode.add_argument("--check-notify", action="store_true", help="validate the local channel without sending or reading quotas (CPA server only)")
+    parser.add_argument("--openrouter", action="store_true", help="ask OpenRouter for the budget of its keys")
+    parser.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    args = parser.parse_args()
+    if args.days is not None and not 1 <= args.days <= 90:
+        parser.error("--days requires a value from 1 to 90")
+    if args.request is not None and (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", args.request)
+                                      or args.openrouter):
+        parser.error("--request requires a valid ID, without --openrouter")
+    # Um fuso inválido falha antes de qualquer leitura, ligação ou reserva.
+    monitor.zone()
+    if args.notify or args.check_notify:
+        if ssh or args.pool or args.openrouter or args.json or args.local:
+            parser.error("--notify and --check-notify only run on the CPA server, with no other option")
+        import cpa_notify
+        try:
+            channel, send = cpa_notify.delivery()
+        except (OSError, ValueError):
+            raise SystemExit("Invalid alert configuration. Check the channel and its private file.") from None
+        if args.check_notify:
+            print("Channel valid locally:", channel)
+            return 0
+        args.alerts = True
+        identities = {}
+        report = collect(args, server, pools, identities)
+        sent = cpa_notify.notify(report, identities, send, channel)
+        print(f"Alerts accepted by {channel} in this run:", sent)
+        if report["incomplete"]:
+            print("Incomplete report for", ", ".join(report["incomplete"]))
+            return 2
+        return 0
+    if not ssh:
+        report = collect(args, server, pools)
+    elif not args.local:
+        report = remote(args, server, ssh)
+    else:
+        raise ValueError
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        show(report, args)
+    return 2 if report["incomplete"] else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except monitor.SettingError as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit("No report. Check the machine, SSH access, and the CPA and Keeper services.")

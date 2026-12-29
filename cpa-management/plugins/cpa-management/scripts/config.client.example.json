@@ -1,0 +1,5 @@
+{
+  "server": "cpa-server",
+  "ssh": "cpa-alias",
+  "pools": ["alpha", "beta"]
+}

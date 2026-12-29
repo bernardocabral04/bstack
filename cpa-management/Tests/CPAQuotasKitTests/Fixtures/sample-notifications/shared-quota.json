@@ -1,0 +1,246 @@
+{
+  "personal": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "X-CPA-VERSION": "8.1.27"
+    },
+    "body": {
+      "files": [
+        {
+          "id": "claude-maria@example.org",
+          "name": "claude-maria@example.org",
+          "provider": "claude",
+          "email": "maria@example.org",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+8h}}",
+          "priority": 1,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "Anthropic-Ratelimit-Unified-Status": "allowed",
+              "Anthropic-Ratelimit-Unified-5h-Utilization": "0.38",
+              "Anthropic-Ratelimit-Unified-5h-Reset": "{{epoch+3h}}",
+              "Anthropic-Ratelimit-Unified-7d-Utilization": "0.56",
+              "Anthropic-Ratelimit-Unified-7d-Reset": "{{epoch+3d}}"
+            }
+          }
+        },
+        {
+          "id": "codex-plus-carla@example.com",
+          "name": "codex-plus-carla@example.com",
+          "provider": "codex",
+          "email": "carla@example.com",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+4d}}",
+          "priority": 0,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "X-Codex-Plan-Type": "plus",
+              "X-Codex-Primary-Used-Percent": "82",
+              "X-Codex-Primary-Reset-At": "{{epoch+8057m}}",
+              "X-Codex-Primary-Window-Minutes": "10080"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "work": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "X-CPA-VERSION": "8.1.27"
+    },
+    "body": {
+      "files": [
+        {
+          "id": "claude-walter@example.com",
+          "name": "claude-walter@example.com",
+          "provider": "claude",
+          "email": "walter@example.com",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+8h}}",
+          "priority": 2,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "Anthropic-Ratelimit-Unified-Status": "allowed",
+              "Anthropic-Ratelimit-Unified-5h-Utilization": "0.21",
+              "Anthropic-Ratelimit-Unified-5h-Reset": "{{epoch+3h}}",
+              "Anthropic-Ratelimit-Unified-7d-Utilization": "0.56",
+              "Anthropic-Ratelimit-Unified-7d-Reset": "{{epoch+2267m}}"
+            }
+          }
+        },
+        {
+          "id": "claude-dora@example.org",
+          "name": "claude-dora@example.org",
+          "provider": "claude",
+          "email": "dora@example.org",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+8h}}",
+          "priority": 1,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "Anthropic-Ratelimit-Unified-Status": "allowed",
+              "Anthropic-Ratelimit-Unified-5h-Utilization": "0.40",
+              "Anthropic-Ratelimit-Unified-5h-Reset": "{{epoch+3h}}",
+              "Anthropic-Ratelimit-Unified-7d-Utilization": "0.59",
+              "Anthropic-Ratelimit-Unified-7d-Reset": "{{epoch+3d}}"
+            }
+          }
+        },
+        {
+          "id": "codex-plus-rui@example.org",
+          "name": "codex-plus-rui@example.org",
+          "provider": "codex",
+          "email": "rui@example.org",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+4d}}",
+          "priority": 1,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "X-Codex-Plan-Type": "plus",
+              "X-Codex-Primary-Used-Percent": "40",
+              "X-Codex-Primary-Reset-At": "{{epoch+4d}}",
+              "X-Codex-Primary-Window-Minutes": "10080"
+            }
+          }
+        },
+        {
+          "id": "codex-plus-carla@example.com",
+          "name": "codex-plus-carla@example.com",
+          "provider": "codex",
+          "email": "carla@example.com",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+4d}}",
+          "priority": 0,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "X-Codex-Plan-Type": "plus",
+              "X-Codex-Primary-Used-Percent": "82",
+              "X-Codex-Primary-Reset-At": "{{epoch+8057m}}",
+              "X-Codex-Primary-Window-Minutes": "10080"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "studio": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "X-CPA-VERSION": "8.1.27"
+    },
+    "body": {
+      "files": [
+        {
+          "id": "claude-kai@studio.test",
+          "name": "claude-kai@studio.test",
+          "provider": "claude",
+          "email": "kai@studio.test",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+8h}}",
+          "priority": 0,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "Anthropic-Ratelimit-Unified-Status": "allowed",
+              "Anthropic-Ratelimit-Unified-5h-Utilization": "0.10",
+              "Anthropic-Ratelimit-Unified-5h-Reset": "{{epoch+3h}}",
+              "Anthropic-Ratelimit-Unified-7d-Utilization": "0.30",
+              "Anthropic-Ratelimit-Unified-7d-Reset": "{{epoch+3d}}"
+            }
+          }
+        },
+        {
+          "id": "codex-plus-tiago@example.org",
+          "name": "codex-plus-tiago@example.org",
+          "provider": "codex",
+          "email": "tiago@example.org",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+4d}}",
+          "priority": 1,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "X-Codex-Plan-Type": "plus",
+              "X-Codex-Primary-Used-Percent": "25",
+              "X-Codex-Primary-Reset-At": "{{epoch+4d}}",
+              "X-Codex-Primary-Window-Minutes": "10080"
+            }
+          }
+        },
+        {
+          "id": "codex-plus-carla@example.com",
+          "name": "codex-plus-carla@example.com",
+          "provider": "codex",
+          "email": "carla@example.com",
+          "status": "active",
+          "disabled": false,
+          "unavailable": false,
+          "requires_sign_in": false,
+          "renewal_state": "renewal_verified",
+          "access_token_expires_at": "{{iso+4d}}",
+          "priority": 0,
+          "cooldowns": [],
+          "quota": {
+            "observed_at": "{{iso-5m}}",
+            "signals": {
+              "X-Codex-Plan-Type": "plus",
+              "X-Codex-Primary-Used-Percent": "82",
+              "X-Codex-Primary-Reset-At": "{{epoch+8057m}}",
+              "X-Codex-Primary-Window-Minutes": "10080"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

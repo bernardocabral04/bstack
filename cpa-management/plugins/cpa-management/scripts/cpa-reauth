@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Private JSON protocol to sign an existing OAuth account in again, in the same pool."""
+import argparse
+from datetime import datetime
+from functools import partial
+import json
+from pathlib import Path
+import re
+import runpy
+import select
+import subprocess
+import sys
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import cpa_monitor as monitor
+
+INVENTORY = runpy.run_path(str(HERE / "cpa-inventory"))
+PROVIDERS = {
+    "claude": ("https://claude.ai/oauth/authorize", "http://localhost:54545/callback"),
+    "codex": ("https://auth.openai.com/oauth/authorize", "http://localhost:1455/auth/callback"),
+}
+
+
+def resolve(pool, target, folder, api):
+    now = datetime.now(monitor.UTC)
+    files = api()["files"]
+    for path in folder.glob("*.json"):
+        record = INVENTORY["read"](path)
+        if monitor.target_id(pool, path.name, record) != target:
+            continue
+        provider, info = INVENTORY["identity"](record, False, {})
+        item, = (f for f in files if f["name"] == path.name and f["provider"] == provider)
+        if (item["id"] != path.name or item["email"].casefold() != record["email"].casefold()
+                or info["disabled"] or item["disabled"] or "requires_sign_in" not in item):
+            raise ValueError
+        state = monitor.runtime(item, now)
+        allowed = state.get("tokenExpired") is True or state["status"] == "reauth-required"
+        return path.name, dict(pool=pool, provider=provider, email=info["email"], eligible=allowed)
+    raise ValueError
+
+
+def receive():
+    if not select.select([sys.stdin], [], [], 280)[0]:
+        return None
+    line = sys.stdin.readline(16384)
+    if not line:
+        return None
+    return json.loads(line).get("redirect")
+
+
+def emit(data):
+    print(json.dumps(data, ensure_ascii=False), flush=True)
+
+
+def renew(api, filename, provider, confirm, send=emit, read=receive):
+    authorize, callback = PROVIDERS[provider]
+    start = api("oauth/auth-url?provider=" + provider, "POST", {"name": filename, "verify": False})
+    state = start["state"]
+    if not state:
+        raise ValueError
+    query = "?" + urlencode({"state": state})
+    done = False
+    try:
+        url = urlsplit(start["url"])
+        args = parse_qs(url.query, keep_blank_values=True)
+        if (start.get("target_auth_id") != filename or start["status"] != "ok"
+                or url._replace(query="").geturl() != authorize or args.get("state") != [state]
+                or args.get("redirect_uri") != [callback]):
+            raise ValueError
+        send({"status": "authorize", "url": start["url"]})
+        redirect = read()
+        if not redirect:
+            return {"status": "cancelled"}
+        url = urlsplit(redirect)
+        args = parse_qs(url.query, keep_blank_values=True)
+        if (url._replace(query="").geturl() != callback or args.get("state") != [state]
+                or "error" in args or len(args.get("code", [])) != 1 or not args["code"][0]):
+            raise ValueError
+        confirm()
+        api("oauth/callback", "POST", {"provider": provider, "state": state, "code": args["code"][0]})
+        for _ in range(60):
+            result = api("oauth/status" + query)
+            if result["status"] != "wait":
+                if (result["status"] != "ok" or result.get("auth_id") != filename
+                        or result.get("saved") is not True or result.get("adopted") is not True
+                        or result.get("requires_sign_in") is not False):
+                    raise ValueError
+                done = True
+                return {"status": "adopted"}
+            time.sleep(1)
+        raise TimeoutError
+    finally:
+        if not done:
+            api("oauth/session" + query, "DELETE")
+
+
+def main():
+    _, ssh, pools = INVENTORY["settings"]()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pool", required=True, choices=list(pools), help="the pool that holds the account")
+    parser.add_argument("--target", required=True, help="the account's target, from cpa-status --json")
+    parser.add_argument("--start", action="store_true", help="start the sign-in; input and output must be pipes or files, not a terminal")
+    parser.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not re.fullmatch("[a-f0-9]{64}", args.target) or not re.fullmatch("[a-z][a-z0-9-]*", args.pool):
+        raise ValueError
+    if args.start and (sys.stdin.isatty() or sys.stdout.isatty()):
+        raise ValueError
+    if ssh:
+        if args.local:
+            raise ValueError
+        cmd = ['python3 -IB "$HOME/.local/bin/cpa-reauth" --local --pool', args.pool, "--target", args.target]
+        if args.start:
+            cmd.append("--start")
+        return subprocess.call(["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                                "-oForwardAgent=no", "-oConnectTimeout=5", "--", ssh, *cmd])
+    keeper, folder, host, port, _ = monitor.pool_config(pools[args.pool])
+    api = partial(monitor.management, keeper, host, port)
+    lookup = partial(resolve, args.pool, args.target, folder, api)
+    filename, info = lookup()
+    if not args.start:
+        emit(info)
+        return 0
+    if not info["eligible"]:
+        raise ValueError
+
+    def confirm():
+        if lookup() != (filename, info):
+            raise ValueError
+
+    emit(renew(api, filename, info["provider"], confirm))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except monitor.SettingError as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit("The account or its sign-in could not be confirmed. Refresh the report before trying again.")
