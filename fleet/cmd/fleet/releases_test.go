@@ -45,6 +45,22 @@ func TestReleaseReviewCLI(t *testing.T) {
 		len(item["journalRef"].(string)) != 64 || item["journalRef"] == item["ref"] {
 		t.Fatal(item)
 	}
+	totals := r.Data.(map[string]any)
+	if item["state"] != "archived_unverified" || totals["archivedUnverified"] != float64(1) || totals["cleanupActive"] != float64(0) || totals["cleanupPending"] != float64(1) {
+		t.Fatal(totals)
+	}
+	for _, args := range [][]string{{"status", "--simulate"}, {"list", "--managed", "--simulate"}, {"inspect", "test", "--managed", "--simulate"}} {
+		view := command(t, 0, args...).Data.(map[string]any)
+		if args[0] == "status" {
+			view = view["machines"].(map[string]any)
+		}
+		if args[0] != "inspect" {
+			view = view["test"].(map[string]any)
+		}
+		if view["phase"] != "cleanup_pending" || view["reason"] != "archived" || view["releaseState"] != item["state"] || view["releaseBlocker"] != item["blocker"] {
+			t.Fatal(args, view)
+		}
+	}
 	command(t, 2, "operation", "reconcile-release", "--confirm", item["journalRef"].(string), "--simulate")
 	command(t, 2, "operation", "reconcile-release", "--confirm", item["retirementRef"].(string), "--simulate")
 	r = command(t, 5, "operation", "reconcile-release", "--confirm", item["ref"].(string), "--simulate")

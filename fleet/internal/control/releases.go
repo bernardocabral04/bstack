@@ -12,6 +12,7 @@ import (
 // ReleaseCase deliberately omits machine names, operation IDs and provider
 // locators. A reference identifies a review, never proof of release or cost.
 type ReleaseCase struct {
+	State          string    `json:"state"`
 	Generation     int       `json:"generation"`
 	Currency       string    `json:"currency,omitempty"`
 	BillingRef     string    `json:"billingRef,omitempty"`
@@ -30,9 +31,11 @@ type ReleaseCase struct {
 }
 
 type ReleaseReport struct {
-	Pending int           `json:"cleanupPending"`
-	Cases   []ReleaseCase `json:"cases"`
-	Settled []Settlement  `json:"settled"`
+	ArchivedUnverified int           `json:"archivedUnverified"`
+	CleanupActive      int           `json:"cleanupActive"`
+	Pending            int           `json:"cleanupPending"`
+	Cases              []ReleaseCase `json:"cases"`
+	Settled            []Settlement  `json:"settled"`
 }
 
 // Settlement identifies the event that removed a reservation. The event time
@@ -114,7 +117,42 @@ func (e *Engine) releaseCase(s *State, m *Machine, o *Operation) ReleaseCase {
 	case e.now().Before(c.NextCheck):
 		c.Blocker = "check_not_due"
 	}
+	// Keep the original blocker and reservation. Incomplete identity is checked
+	// first above, so it can also mask work, a live link or a duplicate resource.
+	c.State = "cleanup_pending"
+	if c.Archived && m.Managed && m.Reason == "archived" &&
+		(c.Blocker == "release_proof_missing" || c.Blocker == "identity_incomplete" &&
+			!s.busy(m.Name) && !hasRelatedLink(s, m.Name) && !duplicateResource(s, m)) {
+		c.State = "archived_unverified"
+	}
 	return c
+}
+
+// MachineView adds release information to read responses only. Machine and
+// Operation keep their original phases for accounting, replay and reconciliation.
+type MachineView struct {
+	*Machine
+	ReleaseState   string `json:"releaseState,omitempty"`
+	ReleaseBlocker string `json:"releaseBlocker,omitempty"`
+}
+
+func (e *Engine) MachineView(s *State, m *Machine) MachineView {
+	view := MachineView{Machine: m}
+	if m.Phase == "cleanup_pending" && (m.Provider == "anthropic" || m.Provider == "openai") {
+		if o := retirement(s, m); o != nil {
+			c := e.releaseCase(s, m, o)
+			view.ReleaseState, view.ReleaseBlocker = c.State, c.Blocker
+		}
+	}
+	return view
+}
+
+func (e *Engine) MachineViews(s *State) map[string]MachineView {
+	views := make(map[string]MachineView, len(s.Machines))
+	for name, m := range s.Machines {
+		views[name] = e.MachineView(s, m)
+	}
+	return views
 }
 
 func duplicateResource(s *State, m *Machine) bool {
@@ -196,7 +234,11 @@ func (e *Engine) releaseReport(s *State) (ReleaseReport, error) {
 		if o == nil || m.Provider != "anthropic" && m.Provider != "openai" {
 			return ReleaseReport{}, ErrState
 		}
-		r.Cases = append(r.Cases, e.releaseCase(s, m, o))
+		c := e.releaseCase(s, m, o)
+		if c.State == "archived_unverified" {
+			r.ArchivedUnverified++
+		}
+		r.Cases = append(r.Cases, c)
 	}
 	slices.SortFunc(r.Cases, func(a, b ReleaseCase) int {
 		if cmp := a.NextCheck.Compare(b.NextCheck); cmp != 0 {
@@ -205,6 +247,7 @@ func (e *Engine) releaseReport(s *State) (ReleaseReport, error) {
 		return strings.Compare(a.Ref, b.Ref)
 	})
 	r.Pending = len(r.Cases)
+	r.CleanupActive = r.Pending - r.ArchivedUnverified
 	return r, nil
 }
 
@@ -241,7 +284,9 @@ func (e *Engine) ReconcileRelease(ctx context.Context, ref string) (ReleaseCase,
 			return ReleaseCase{}, err
 		}
 		c.Released = done.Status == "completed" && done.Reason == "provider_confirmed_release"
-		if !c.Released {
+		if c.Released {
+			c.State = "released"
+		} else {
 			c.Blocker = "release_unconfirmed"
 			c.NextCheck = warmCheckDue(done)
 		}

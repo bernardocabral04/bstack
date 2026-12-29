@@ -332,10 +332,10 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 			if m == nil {
 				return nil, control.ErrMissing
 			}
-			return m, nil
+			return e.MachineView(s, m), nil
 		}
 		if a[0] == "list" {
-			return s.Machines, nil
+			return e.MachineViews(s), nil
 		}
 		if a[0] == "doctor" {
 			return map[string]any{"providers": e.Providers(), "state": "ok", "policyVersion": e.Policy.Version, "mesh": e.Mesh(s)}, nil
@@ -350,7 +350,7 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 		for id, j := range s.Jobs {
 			jobs[id] = map[string]any{"name": j.Name, "generation": j.Generation, "mode": j.Mode, "status": j.Status, "updatedAt": j.Updated}
 		}
-		answer := map[string]any{"machines": s.Machines, "jobs": jobs, "operations": pending, "mesh": e.Mesh(s)}
+		answer := map[string]any{"machines": e.MachineViews(s), "jobs": jobs, "operations": pending, "mesh": e.Mesh(s)}
 		moves := map[string]any{}
 		for id, lease := range s.Migrations {
 			if lease.State == "held" || lease.State == "committed" {
@@ -658,7 +658,7 @@ func controlRun(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(out, "Comprovativo do operador · %s · %s\n", r.Status, d.Kind)
 		_ = json.NewEncoder(out).Encode(d)
 	case control.ReleaseReport:
-		fmt.Fprintf(out, "Fechos pendentes %d\n", d.Pending)
+		fmt.Fprintf(out, "Limpezas ativas %d · arquivos sem confirmação %d\n", d.CleanupActive, d.ArchivedUnverified)
 		amount := func(cents *int, currency string) string {
 			if cents == nil {
 				return "faturação desconhecida"
@@ -670,7 +670,7 @@ func controlRun(args []string, out, errOut io.Writer) int {
 			if reason == "" {
 				reason = "check_available"
 			}
-			fmt.Fprintf(out, "%s · %s · %s · %s\n", c.Ref, c.Provider, reason, amount(c.Billed, c.Currency))
+			fmt.Fprintf(out, "%s · %s · %s · %s · %s\n", c.Ref, c.Provider, c.State, reason, amount(c.Billed, c.Currency))
 		}
 		for _, c := range d.Settled {
 			fmt.Fprintf(out, "%s · %s · %s · %s\n", c.RetirementRef, c.Provider, c.Reason, amount(c.Billed, c.Currency))

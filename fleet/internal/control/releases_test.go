@@ -60,7 +60,7 @@ func TestReleaseReviewBothProviders(t *testing.T) {
 			}
 			enableProof(e, provider)
 			report, err = e.Releases()
-			if err != nil || report.Cases[0].Blocker != "" {
+			if err != nil || report.Cases[0].Blocker != "" || report.Cases[0].State != "cleanup_pending" || report.CleanupActive != 1 || report.ArchivedUnverified != 0 {
 				t.Fatal(report, err)
 			}
 			ref = report.Cases[0].Ref
@@ -73,7 +73,7 @@ func TestReleaseReviewBothProviders(t *testing.T) {
 				return gone(c)
 			}
 			c, err := e.ReconcileRelease(ctx, ref)
-			if err != nil || !c.Released || c.Billed != nil || reads != 1 {
+			if err != nil || !c.Released || c.State != "released" || c.Billed != nil || reads != 1 {
 				t.Fatal(c, err)
 			}
 			if _, err := e.ReconcileRelease(ctx, ref); !errors.Is(err, ErrConflict) || reads != 1 {
@@ -426,5 +426,58 @@ func TestReleaseReviewJournalRef(t *testing.T) {
 	op.ID += "-other"
 	if releaseJournalRef(m, op) == ref {
 		t.Fatal("different retirements must not share a journal reference")
+	}
+}
+
+func TestArchivedUnverifiedRequiresUnambiguousIdleRetirement(t *testing.T) {
+	e := lab(t)
+	archivedRequest(t, e, "openai", "test")
+	archivedRequest(t, e, "anthropic", "other")
+	enableProof(e, "anthropic")
+	for _, tc := range []struct {
+		name   string
+		modify func(*State, *Machine)
+	}{
+		{"incomplete", nil},
+		{"busy", func(s *State, m *Machine) {
+			j := Job{}
+			j.Name, j.Status = m.Name, "running"
+			s.Jobs = map[string]Job{"running": j}
+		}},
+		{"linked", func(s *State, m *Machine) {
+			s.Links = map[string]Link{"edge": {Source: m.Endpoint}}
+		}},
+		{"ambiguous", func(s *State, m *Machine) {
+			copy := *m
+			copy.Phase = "ready"
+			copy.Name = "conflict"
+			s.Machines[copy.Name] = &copy
+		}},
+		{"manual", func(s *State, m *Machine) {
+			s.Operations["archive-test"].Reason = "archive_manual"
+			m.Reason = "archive_manual"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state(t, e)
+			m := s.Machines["test"]
+			m.EnvironmentID = ""
+			if tc.modify != nil {
+				tc.modify(s, m)
+			}
+			before := hash(s)
+			report, err := e.releaseReport(s)
+			view := e.MachineView(s, m)
+			if err != nil || report.Pending != 2 || report.CleanupActive+report.ArchivedUnverified != 2 || len(report.Settled) != 0 || hash(s) != before {
+				t.Fatal(report, err)
+			}
+			if tc.name == "incomplete" {
+				if view.ReleaseState != "archived_unverified" || view.ReleaseBlocker != "identity_incomplete" || report.ArchivedUnverified != 1 {
+					t.Fatal(view, report)
+				}
+			} else if view.ReleaseState != "cleanup_pending" || report.CleanupActive != 2 {
+				t.Fatal(view, report)
+			}
+		})
 	}
 }

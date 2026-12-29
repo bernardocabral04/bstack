@@ -226,6 +226,10 @@ Retira `drain` para voltar a encher. As criações anteriores continuam a contar
 
 ### Confirmar a libertação
 
+A CLI distingue `cleanupActive` (limpezas em aberto) de `archivedUnverified` (arquivos sem prova de libertação ou sem identidade suficiente). A soma continua em `cleanupPending`. Enquanto houver casos por confirmar, `operation releases` mantém o código 5. Cada caso indica `state` e o obstáculo em `blocker`. Em `status`, `list --managed` e `inspect NOME --managed`, consulta `releaseState` e `releaseBlocker` na máquina.
+
+O estado `archived_unverified` é calculado em cada leitura. Um trabalho ativo, ligação por fechar ou identidade ambígua mantém o caso em `cleanup_pending`. O arquivo preserva a reserva e permite reconciliar mais tarde. Só uma confirmação de libertação encerra o caso.
+
 Para consultar as pendências e as confirmações já registadas, usar `fleet operation releases --json`. A referência de retirada permite seguir a mesma geração de `data.cases` para `data.settled`, mesmo que o nome tenha sido reutilizado. O instante `recordedAt` indica quando o gestor registou a confirmação. O custo faturado permanece desconhecido até haver uma fatura individual confirmada.
 
 A operação documental da RC82 permite conferir um facto de cada vez com `fleet operation record-evidence --stdin --json`. Por omissão, só apresenta a decisão. O operador verifica a origem e o conteúdo antes de autorizar a gravação com `--confirm`. Uma fatura não liberta a vaga. Uma confirmação de libertação não fixa o custo. A primeira gravação de um comprovativo exige leitores e réplicas compatíveis com o formato 14.
