@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 — Unreleased
+## 3.0.0 — 2026-12-29
 
 - Set up a server or client through `install.py`. Preview the plan, update a versioned installation or remove managed files. The agent plugins, alert timer and Mac app are optional.
 - Configure the menu bar app with your own pool names and order. Import names from the CLI on request, choose HTTPS or HTTP for each endpoint and keep management keys in Keychain. Long lists use a menu.
