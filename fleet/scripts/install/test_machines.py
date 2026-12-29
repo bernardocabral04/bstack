@@ -60,7 +60,9 @@ class MachinesTests(tr.RolloutBase):
 
     def cli(self, *args, code=0):
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        # No Mac Intel só existe o pacote sintético que setUp criou para este ensaio.
+        with mock.patch.dict(machines.TARGETS, {"Darwin x86_64": "darwin-amd64"}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             got = machines.main([*map(str, args), "--json"])
         self.assertEqual(got, code, out.getvalue() + err.getvalue())
         return json.loads(out.getvalue()), err.getvalue()
@@ -70,6 +72,12 @@ class MachinesTests(tr.RolloutBase):
 
     def stages(self):
         return set(Path("/tmp").glob("fleet-machines-*"))
+
+    def test_unpublished_target_is_refused(self):
+        host = machines.Host("box")
+        with mock.patch.object(host, "sh", return_value=("Darwin x86_64\n", 0)):
+            with self.assertRaisesRegex(machines.Refused, "não há pacote para Darwin x86_64"):
+                host.target()
 
     def test_check_activate_and_rollback_over_ssh(self):
         stages, before = self.stages(), self.tree()
