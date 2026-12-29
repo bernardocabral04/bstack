@@ -1,6 +1,6 @@
 # Fleet
 
-O Fleet gere máquinas, distribui tarefas e monitoriza recursos. Esta pasta inclui a CLI, os adaptadores, o instalador e o serviço de métricas. As apps Apple e os relatórios históricos de laboratório continuam na origem.
+O Fleet gere máquinas, distribui tarefas e monitoriza recursos. Esta pasta inclui a CLI, os adaptadores, o instalador e o serviço de métricas. Os relatórios históricos de laboratório continuam na origem.
 
 A partir desta pasta, com Go 1.23 ou posterior, compila e consulta a frota.
 

@@ -1,10 +1,10 @@
-# Métricas do iPhone pela rede Tailscale
+# Métricas de máquinas pela rede Tailscale
 
 Esta página trata do recetor e dos emissores em Python. Os alertas para agentes a partir da CLI (`fleet monitor`, em Go na mesma pasta) estão em [Monitorização para agentes](../docs/rc56-monitoring.md).
 
-Cada computador envia uma amostra de 15 em 15 segundos para um recetor central. O iPhone lê a lista com um único pedido, mesmo quando há vários computadores. O recetor não precisa de SSH, não percorre a rede e não conhece as chaves dos pools. Um computador só aparece depois de ser registado na configuração. A indicação «Offline» significa que o emissor deixou de comunicar, mesmo que a máquina continue ligada ao Tailscale.
+Cada computador envia uma amostra de 15 em 15 segundos para um recetor central. O cliente lê a lista com um único pedido, mesmo quando há vários computadores. O recetor não precisa de SSH, não percorre a rede e não conhece as chaves dos pools. Um computador só aparece depois de ser registado na configuração. A indicação «Offline» significa que o emissor deixou de comunicar, mesmo que a máquina continue ligada ao Tailscale.
 
-O serviço e os emissores usam Python 3.9 ou posterior, só com a biblioteca padrão. São processos independentes das apps Swift. Os comandos abaixo destinam-se à ativação manual. Não há instalação, arranque automático, base de dados nem histórico.
+O serviço e os emissores usam Python 3.9 ou posterior, só com a biblioteca padrão. Os comandos abaixo destinam-se à ativação manual. Não há instalação, arranque automático, base de dados nem histórico.
 
 ## 1. Preparar os ficheiros privados
 
@@ -59,9 +59,9 @@ O emissor deteta o tipo no arranque a partir do modelo do Mac ou dos dados de ha
 
 O T3 Code não precisa de estar instalado. Atualiza primeiro o recetor, pois a versão anterior recusa campos desconhecidos. O novo recetor continua a aceitar emissores sem ícone.
 
-## 4. Ligar o iPhone
+## 4. Consultar os recursos
 
-Com o iPhone ligado ao Tailscale, abre **Resources → Machines**, introduz a mesma origem HTTPS em **Metrics URL** e guarda. O iPhone não precisa de uma credencial de envio. A última amostra vive apenas na memória do recetor. Ao reiniciar, as máquinas registadas ficam sem leitura até ao próximo envio.
+Um cliente autorizado na rede Tailscale pode consultar `GET /v1/resources` na origem HTTPS do recetor. A leitura dispensa a credencial de envio. A última amostra vive apenas na memória do recetor. Ao reiniciar, as máquinas registadas ficam sem leitura até ao próximo envio.
 
 ## O que se mede
 
@@ -87,7 +87,7 @@ Os campos opcionais `cpuPressureEstimate` e `diskPressureEstimate` aceitam `norm
 A capacidade de disco usa o par `freeDiskBytes` e `totalDiskBytes`. As velocidades usam `diskReadBytesPerSecond` e `diskWriteBytesPerSecond`. Todos estes dados são opcionais. A Fleet mostra «No reading» onde faltam medições, incluindo as de emissores anteriores.
 
 - **POST /v1/sample** aceita JSON até 4096 bytes e a credencial do emissor em `Authorization: Bearer …`. A máquina é identificada pela credencial. O corpo contém pelo menos uma medição e pode incluir `icon`. O nome, o identificador e a hora ficam de fora. Uma amostra aceite substitui a anterior e devolve 204.
-- **GET /v1/resources** devolve 200 e um objeto `machines` conforme a amostra do iPhone. Cada entrada contém `id`, `name` e, depois de receber uma amostra, `ageSeconds`. A idade é calculada pelo relógio monotónico do recetor. O ícone da última amostra, quando presente, continua visível mesmo depois de as medições expirarem aos 45 segundos. Um valor ausente e uma medição de zero têm significados distintos.
+- **GET /v1/resources** devolve 200 e um objeto `machines` conforme o [exemplo de resposta](tests/sample-resources.json). Cada entrada contém `id`, `name` e, depois de receber uma amostra, `ageSeconds`. A idade é calculada pelo relógio monotónico do recetor. O ícone da última amostra, quando presente, continua visível mesmo depois de as medições expirarem aos 45 segundos. Um valor ausente e uma medição de zero têm significados distintos.
 - Uma identidade ou credencial recusada recebe 403. Uma amostra inválida recebe 400, demasiado grande recebe 413 e um tipo de conteúdo incorreto recebe 415. A resposta não inclui credenciais nem detalhes do erro.
 
 Os testes usam relógio, respostas HTTP, contadores e configurações fictícios. Não contactam a rede nem consultam recursos reais.
