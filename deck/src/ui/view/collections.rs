@@ -48,6 +48,8 @@ impl Deck {
             "No entries in the available data"
         } else if self.page == Page::Section(Tool::Fleet, 0) && self.available_only {
             "No confirmed free slots"
+        } else if self.page == Page::Section(Tool::Fleet, 1) {
+            "No machine groups configured"
         } else if self.page == Page::Attention {
             "Nothing needs attention"
         } else if self.page == Page::Search {
@@ -251,6 +253,8 @@ impl Deck {
         let summary = if page == Page::Section(Tool::Fleet, 0) {
             let available = entries.iter().filter_map(|(_, i)| free(i)).sum::<u64>();
             format!("{count} machines · {available} confirmed free slots")
+        } else if page == Page::Section(Tool::Fleet, 1) {
+            format!("{count} group{}", if count == 1 { "" } else { "s" })
         } else {
             format!("{count} item{}", if count == 1 { "" } else { "s" })
         };

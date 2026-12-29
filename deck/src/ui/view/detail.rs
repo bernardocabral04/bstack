@@ -154,6 +154,59 @@ impl Deck {
         }
         account
     }
+    fn machine_members(&self, group: &Item, cx: &mut Context<Self>) -> Div {
+        if group.machine_keys.is_empty() {
+            return txt("No machines assigned to this group.", 13., SUB);
+        }
+        let mut list = col().child(title("Machines", 13.).pb(px(6.)));
+        for (index, key) in group.machine_keys.iter().enumerate() {
+            let target = Row {
+                tool: Tool::Fleet,
+                group: 0,
+                key: key.clone(),
+            };
+            let machine = self.item(&target);
+            let symbol = if machine.is_some_and(|m| m.subtitle.contains("Linux")) {
+                "server"
+            } else {
+                "Machines"
+            };
+            let mut line = row()
+                .gap(px(10.))
+                .py(px(12.))
+                .px(px(6.))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(icon(symbol, 18., TEXT))
+                .child(
+                    col()
+                        .flex_1()
+                        .gap(px(3.))
+                        .child(title(key, 13.5))
+                        .when_some(machine, |d, m| d.child(short(&m.subtitle, 12., SUB))),
+                );
+            if let Some(machine) = machine {
+                let mut reading = col().items_end().gap(px(3.)).child(state(machine));
+                if let (Some(n), Some((_, total))) = (free(machine), machine.slots) {
+                    reading = reading.child(short(format!("{n} of {total} slots free"), 12., SUB));
+                }
+                list = list.child(
+                    line.child(reading)
+                        .child(icon("next", 15., SUB))
+                        .id(("machine", index))
+                        .role(Role::Button)
+                        .aria_label(format!("Open {key} · {}", machine.status))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(ACTIVE)))
+                        .on_click(cx.listener(move |d, _, _, cx| d.follow(target.clone(), cx))),
+                );
+            } else {
+                line = line.child(short("No reading", 12., SUB));
+                list = list.child(line);
+            }
+        }
+        list
+    }
     fn jump(
         &self,
         target: Row,
@@ -176,6 +229,7 @@ impl Deck {
             .on_click(cx.listener(move |d, _, _, cx| d.follow(target.clone(), cx)))
     }
     pub(super) fn inspector(&self, r: &Row, item: &Item, cx: &mut Context<Self>) -> Div {
+        let machine_group = r.page() == Page::Section(Tool::Fleet, 1);
         let pool = r.page() == Page::Section(Tool::Cpa, 0);
         let alert = r.page() == Page::Section(Tool::Cpa, 1);
         let mut heading = col().gap(px(7.)).child(
@@ -185,7 +239,7 @@ impl Deck {
                     item,
                     26.,
                     r.page().name(),
-                    if pool { BLUE } else { TEXT },
+                    if pool || machine_group { BLUE } else { TEXT },
                 ))
                 .child(
                     txt(item.display_name(), if alert { 18. } else { 23. }, FG)
@@ -193,7 +247,13 @@ impl Deck {
                         .min_w_0(),
                 ),
         );
-        if pool {
+        if machine_group {
+            heading = heading.child(txt(
+                format!("{} · {} strategy", item.subtitle, item.status),
+                13.,
+                SUB,
+            ));
+        } else if pool {
             heading = heading.child(
                 row()
                     .gap(px(10.))
@@ -260,7 +320,12 @@ impl Deck {
             if !item.meters.is_empty() {
                 body = body.child(meters(item));
             }
-            body = body.child(fields(item));
+            if !item.fields.is_empty() {
+                body = body.child(fields(item));
+            }
+            if machine_group {
+                body = body.child(self.machine_members(item, cx));
+            }
         }
         col().flex_1().min_h_0().child(
             col()

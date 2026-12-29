@@ -26,7 +26,7 @@ Use `sh scripts/package-macos.sh --debug` for a faster development build under `
 
 | Area | Command interface | Readings |
 | --- | --- | --- |
-| Fleet | `fleet list --json`, `fleet status --json`, `fleet inspect NAME --json` | Machines, load, memory, job slots, disk, capacity limits, managed machine phases and jobs |
+| Fleet | `fleet list --json`, `fleet pool list --json`, `fleet status --json`, `fleet inspect NAME --json` | Machines, load, memory, job slots, disk, capacity limits, managed machine phases, machine groups and jobs |
 | Agent Home | `agent-home capabilities` with optional `--context NAME`. Retries `capabilities resolve` on an argument error | Plugins, individual skills, enabling context and setup counts |
 | CPA Management | `cpa-status --alerts --json`, `cpa-inventory --pool NAME --accounts` | Account emails, shared quotas, reset times, pool health and alerts |
 
@@ -37,6 +37,7 @@ Deck checks absolute PATH entries, then the user's `.local/bin`, plus `.agents/b
 - **Pools** opens with ⌘⇧P on Mac or Ctrl+Shift+P on Windows. Select a pool to see ChatGPT and Claude accounts by email. Expand an account to see its quota reset times and unavailable readings. The account's health belongs to that pool. Shared memberships appear with the other pool names. An account with no reading still belongs to the pool. A quota record alone cannot create a membership.
 - **Alerts** and **Needs attention** show the affected pools for each account alert. Select a pool name to reveal the corresponding member when present. If the report omits the scope, Deck looks up current memberships. If no pool can be identified, the alert says “Pool unknown”.
 - **Machines** shows available slots for machines with verified readings and known limits. Choose **Available** to restrict the list to machines with free slots. The CPU gauge shows load divided by core count. Fleet still makes the admission decision when you submit work.
+- **Machine Groups** lists Fleet pools in the sidebar section between Machines and Jobs. Select a group to inspect its strategy, task routes and members in configured order. Click a machine with an inventory entry to open its details. Groups with no members stay visible. Search by machine or task and sort by group size.
 - **Search** opens with ⌘K on Mac, Ctrl+K on Windows or /. A provider name or email finds matching pools and associated alerts. Use arrows to preview results and Enter to jump to their section. Escape collapses an expanded member or leaves search.
 - **Sort** cycles through priority, name and original order. Machines favour free slots. Pools favour the lowest observed quota among their members. Reset times use UTC.
 
@@ -62,7 +63,7 @@ cargo run --locked -- --smoke
 cargo run --locked -- --smoke-ui
 ```
 
-The first smoke check runs without a window. The UI check needs a desktop. It creates the tray, checks the capacity filter and attention list, searches by keyboard, checks pool isolation and alert navigation, visits all three demo areas, scrolls the skills list and exits. For a visual check, render only the synthetic GPUI window into an existing directory.
+The first smoke check runs without a window. The UI check needs a desktop. It creates the tray, checks the capacity filter, group and job navigation and attention list, searches by keyboard, checks pool isolation and alert navigation, visits all three demo areas, scrolls the skills list and exits. For a visual check, render only the synthetic GPUI window into an existing directory.
 
 ```sh
 mkdir -p target/visual

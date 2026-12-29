@@ -437,8 +437,38 @@ impl Deck {
                         .all(|(_, i)| workspace::free(i).unwrap() > 0)
                 );
             }
+            "groups" => {
+                self.go(Page::Section(Tool::Fleet, 1), cx);
+                let idx = self
+                    .entries(self.page)
+                    .iter()
+                    .position(|(_, i)| i.key == "Linux")
+                    .unwrap();
+                self.focus_row(idx, cx);
+                let group = self.item(&self.selected().unwrap()).unwrap();
+                assert_eq!(group.machine_keys, ["Boreal", "Cirrus", "Ember"]);
+            }
+            "group-member" => {
+                let group = self.item(&self.selected().unwrap()).unwrap();
+                self.follow(
+                    Row {
+                        tool: Tool::Fleet,
+                        group: 0,
+                        key: group.machine_keys[0].clone(),
+                    },
+                    cx,
+                );
+                assert!(!self.available_only);
+                assert_eq!(self.selected().unwrap().key, "Boreal");
+            }
+            "jobs" => {
+                self.go(Page::Section(Tool::Fleet, 2), cx);
+                assert_eq!(
+                    self.related(&self.selected().unwrap()).unwrap().key,
+                    "Cirrus"
+                );
+            }
             "attention" => {
-                self.toggle_available(cx);
                 self.go(Page::Attention, cx);
                 assert_eq!(self.entries(self.page).len(), 3);
             }

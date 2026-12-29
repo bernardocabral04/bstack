@@ -98,6 +98,8 @@ pub struct Item {
     pub account: Option<Account>,
     pub members: Vec<Item>,
     pub pools: Vec<String>,
+    // Fleet group membership references the Machines section, even without a reading.
+    pub machine_keys: Vec<String>,
     pub slots: Option<(u64, u64)>,
     pub meters: Vec<Gauge>,
     pub fields: Vec<(String, String)>,
@@ -129,6 +131,7 @@ impl Item {
             account: None,
             members: vec![],
             pools: vec![],
+            machine_keys: vec![],
             slots: None,
             meters: vec![],
             fields: vec![],

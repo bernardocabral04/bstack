@@ -24,7 +24,7 @@ impl Page {
 }
 pub(super) fn sections(tool: Tool) -> &'static [&'static str] {
     match tool {
-        Tool::Fleet => &["Machines", "Jobs"],
+        Tool::Fleet => &["Machines", "Machine Groups", "Jobs"],
         Tool::Home => &["Plugins", "Skills", "Setup"],
         Tool::Cpa => &["Pools", "Alerts"],
     }
@@ -49,6 +49,7 @@ impl Sort {
             Self::Name => "Name",
             Self::Priority => match page {
                 Page::Section(Tool::Fleet, 0) => "Free slots",
+                Page::Section(Tool::Fleet, 1) => "Size",
                 Page::Section(Tool::Cpa, 0) => "Lowest quota",
                 _ => "Priority",
             },
@@ -105,7 +106,7 @@ fn needs_attention(row: &Row, item: &Item) -> bool {
             item.status.as_str(),
             "Offline" | "Incomplete" | "Unverified" | "failed" | "error" | "blocked"
         ),
-        (Tool::Fleet, 1) => matches!(
+        (Tool::Fleet, 2) => matches!(
             item.status.as_str(),
             "failed" | "blocked" | "error" | "uncertain"
         ),
@@ -137,7 +138,7 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
             member.status
         ));
     }
-    for pool in &item.pools {
+    for pool in item.pools.iter().chain(&item.machine_keys) {
         text.push_str(&format!(" {pool}"));
     }
     let text = text.to_lowercase();
@@ -183,6 +184,9 @@ pub(super) fn rows<'a>(
         Sort::Name => result.sort_by_cached_key(|(_, i)| i.display_name().to_lowercase()),
         Sort::Priority if page == Page::Section(Tool::Fleet, 0) => {
             result.sort_by_key(|(_, i)| std::cmp::Reverse(free(i)))
+        }
+        Sort::Priority if page == Page::Section(Tool::Fleet, 1) => {
+            result.sort_by_key(|(_, i)| std::cmp::Reverse(i.machine_keys.len()))
         }
         Sort::Priority if page == Page::Section(Tool::Cpa, 0) => {
             result.sort_by(|(_, a), (_, b)| {
@@ -233,7 +237,7 @@ impl Deck {
     pub(super) fn related(&self, row: &Row) -> Option<Row> {
         let item = self.item(row)?;
         let (group, name) = match (row.tool, row.group) {
-            (Tool::Fleet, 1) | (Tool::Home, 1) => (0, &item.subtitle),
+            (Tool::Fleet, 2) | (Tool::Home, 1) => (0, &item.subtitle),
             (Tool::Cpa, 1) if item.pools.len() == 1 => (0, &item.pools[0]),
             _ => return None,
         };
@@ -292,6 +296,24 @@ mod tests {
         assert_eq!(data.iter().filter_map(free).sum::<u64>(), 6);
         assert_eq!(free(&data[3]), None);
         assert_eq!(free(&data[1]), Some(0));
+    }
+    #[test]
+    fn fleet_section_order_search_and_job_attention() {
+        let mut p = panels();
+        let fleet = &mut p[0];
+        let labels: Vec<_> = fleet.groups.iter().map(|g| g.label).collect();
+        assert_eq!(labels, sections(Tool::Fleet));
+        fleet.groups[2].items[0].status = "failed".into();
+        let groups = rows(&p, Page::Section(Tool::Fleet, 1), "", Sort::Priority);
+        assert_eq!(groups[0].0.key, "Local");
+        let matches = rows(&p, Page::Search, "Boreal audit", Sort::Default);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0.key, "Linux");
+        assert!(
+            rows(&p, Page::Attention, "", Sort::Default)
+                .iter()
+                .any(|(r, _)| r.page().name() == "Jobs" && r.key == "integration")
+        );
     }
     #[test]
     fn triage_deduplicates_quota_alerts() {

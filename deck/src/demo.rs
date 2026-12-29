@@ -20,6 +20,15 @@ impl Query for Demo {
 
     fn json(&self, args: &[&str]) -> Result<Value, Error> {
         Ok(match args {
+            ["pool", "list", "--json"] => json!({"version":1,"status":"ok","data":{
+                "pools":{
+                    "Apple":{"strategy":"priority","members":["Aurora"]},
+                    "Cloud":{"strategy":"capacity","members":[]},
+                    "Linux":{"strategy":"capacity","members":["Boreal","Cirrus","Ember"]},
+                    "Local":{"strategy":"affinity","members":["Aurora","Boreal","Cirrus","Drift","Ember"]}
+                },
+                "routes":{"build":["Linux"],"tests":["Linux"],"desktop":["Apple"],"audit":["Linux"]}
+            }}),
             ["list", "--json"] => json!({"version":1,"status":"ok","data":{"machines":{
                 "Aurora":{"system":"macOS 26 · Apple silicon","limits":{"jobs":4}},
                 "Boreal":{"system":"Linux · x86_64","limits":{"jobs":3}},

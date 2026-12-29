@@ -35,7 +35,53 @@ fn fleet_load_and_job_order() {
     assert_eq!(machines[3].status, "Offline");
     assert!(machines[3].meters.is_empty());
     assert_eq!(machines[0].meters[1].fraction, 19.5 / 32.);
-    assert_eq!(groups[1].items[0].title, "integration");
+    assert_eq!(groups[2].items[0].title, "integration");
+}
+
+#[test]
+fn fleet_groups_show_ordered_members_and_task_routes_even_without_readings() {
+    let groups = collect(Tool::Fleet, &Demo, None).unwrap();
+    let pools = &groups[1];
+    assert_eq!(pools.label, "Machine Groups");
+    assert!(pools.note.is_none());
+    let linux = pools.items.iter().find(|i| i.key == "Linux").unwrap();
+    assert_eq!(linux.machine_keys, ["Boreal", "Cirrus", "Ember"]);
+    assert_eq!(linux.status, "Capacity");
+    assert_eq!(linux.fields[0].1, "audit, build, tests");
+    assert!(
+        pools
+            .items
+            .iter()
+            .any(|i| i.key == "Cloud" && i.machine_keys.is_empty())
+    );
+    assert!(
+        pools
+            .items
+            .iter()
+            .any(|i| i.key == "Local" && i.machine_keys.iter().any(|name| name == "Drift"))
+    );
+}
+
+#[test]
+fn fleet_groups_fail_independently_of_machine_and_job_reads() {
+    let q = Stub(|args: &[&str]| match args {
+        ["pool", "list", "--json"] => Err(Error::Arguments),
+        _ => Demo.json(args),
+    });
+    let groups = collect(Tool::Fleet, &q, None).unwrap();
+    assert!(groups[1].note.is_some() && groups[1].items.is_empty());
+    assert_eq!(groups[0].items.len(), 5);
+    assert_eq!(groups[2].items.len(), 3);
+    let q = Stub(|args: &[&str]| match args {
+        ["pool", "list", "--json"] => Ok(json!({"version":1,"status":"ok","data":{"pools":{
+            "bad":{"members":[1]}, "good":{"members":["unobserved"],"strategy":"priority"}
+        }}})),
+        _ => Err(Error::Unavailable),
+    });
+    let groups = collect(Tool::Fleet, &q, None).unwrap();
+    assert!(groups[1].note.is_some());
+    assert_eq!(groups[1].items.len(), 1);
+    assert_eq!(groups[1].items[0].machine_keys, ["unobserved"]);
 }
 
 #[test]
@@ -70,6 +116,7 @@ fn fleet_keeps_managed_phase_when_inventory_fails() {
         ["status", "--json"] => Ok(json!({"version":1,"status":"partial","data":{
             "machines":{"worker":{"phase":"running","provider":"test"}},"jobs":{}
         }})),
+        ["pool", "list", "--json"] => Err(Error::Arguments),
         _ => panic!("Unexpected command"),
     });
     let groups = collect(Tool::Fleet, &q, None).unwrap();
@@ -94,7 +141,7 @@ fn machine_names_cannot_inject_options_or_commands() {
     let result = collect(Tool::Fleet, &query, None).unwrap();
     assert_eq!(probes.load(Ordering::SeqCst), 1);
     assert_eq!(result[0].items.len(), 4);
-    assert!(result[1].note.is_some());
+    assert!(result[2].note.is_some());
 }
 
 #[test]
@@ -276,6 +323,9 @@ fn live_installed_tools() {
         let report = collect(tool, &program, None)
             .unwrap_or_else(|message| panic!("{} failed. {message}", tool.label()));
         assert!(!report.is_empty());
+        if tool == Tool::Fleet {
+            println!("Machine groups reported: {}", report[1].items.len());
+        }
         if tool == Tool::Cpa {
             let accounts = report[0]
                 .items

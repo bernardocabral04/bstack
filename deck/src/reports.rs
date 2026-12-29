@@ -232,9 +232,66 @@ fn machine(name: &str, spec: &Value, report: Option<&Value>) -> Item {
     row
 }
 
+fn machine_groups(q: &dyn Query) -> Group {
+    let mut groups = Group::new("Machine Groups");
+    let response = q.json(&["pool", "list", "--json"]).ok();
+    let Some((data, pools)) = response
+        .as_ref()
+        .filter(|v| v["version"] == 1)
+        .and_then(|v| Some((v, v["data"]["pools"].as_object()?)))
+    else {
+        groups.note = Some("Machine groups are unavailable.");
+        return groups;
+    };
+    if data["status"] != "ok" {
+        groups.note = Some("The machine group list is incomplete.");
+    }
+    let routes = data["data"]["routes"].as_object();
+    for (name, spec) in pools {
+        let Some(members) = spec["members"]
+            .as_array()
+            .filter(|list| list.iter().all(Value::is_string))
+        else {
+            groups.note = Some("The machine group list is incomplete.");
+            continue;
+        };
+        let strategy = match spec["strategy"].as_str() {
+            Some("affinity") => "Affinity".into(),
+            Some("capacity") => "Capacity".into(),
+            Some("priority") => "Priority".into(),
+            _ => text(&spec["strategy"]),
+        };
+        let mut item = Item::new(
+            label(name),
+            count(members.len(), "machine"),
+            strategy,
+            Neutral,
+        );
+        item.machine_keys = members.iter().map(text).collect();
+        if let Some(routes) = routes {
+            let mut tasks = routes
+                .iter()
+                .filter(|(_, pools)| {
+                    pools
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(name)))
+                })
+                .map(|(task, _)| label(task))
+                .collect::<Vec<_>>();
+            tasks.sort_unstable();
+            if !tasks.is_empty() {
+                item.field("Task routes", tasks.join(", "));
+            }
+        }
+        groups.items.push(item);
+    }
+    groups
+}
+
 fn fleet(q: &dyn Query) -> Report {
     let mut machines = Group::new("Machines");
     let mut jobs = Group::new("Jobs");
+    let groups = machine_groups(q);
     let inventory = q.json(&["list", "--json"]);
     let status_report = q.json(&["status", "--json"]);
     if let Ok(ref response) = inventory
@@ -310,7 +367,11 @@ fn fleet(q: &dyn Query) -> Report {
         }
     } else {
         jobs.note = Some("The Fleet manager is unavailable.");
-        if machines.note.is_some() && machines.items.is_empty() {
+        if machines.note.is_some()
+            && machines.items.is_empty()
+            && groups.items.is_empty()
+            && groups.note.is_some()
+        {
             return Err(inventory
                 .err()
                 .or(status_report.err())
@@ -318,7 +379,7 @@ fn fleet(q: &dyn Query) -> Report {
                 .unwrap_or(INVALID));
         }
     }
-    Ok(vec![machines, jobs])
+    Ok(vec![machines, groups, jobs])
 }
 
 fn health(info: &Value) -> String {
