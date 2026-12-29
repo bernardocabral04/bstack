@@ -10,6 +10,22 @@ import Testing
 private let statusPath = "/v8/management/credentials/status"
 private let fieldsPath = "/v8/management/credentials/fields"
 
+/// Retém o resultado antes de chegar à loja, já fora do prazo dos pedidos HTTP.
+private struct GatedReader: PoolReader {
+    let reader: ManagementReader
+    let beforeDelivery: @MainActor @Sendable () async -> Void
+
+    func refresh(at now: Date) async -> Refresh {
+        let result = await reader.refresh(at: now)
+        await beforeDelivery()
+        return result
+    }
+
+    func read(_ pool: Pool, at now: Date) async -> PoolReadAttempt {
+        await reader.read(pool, at: now)
+    }
+}
+
 @MainActor
 @Suite("O caminho comum: do gesto à verificação")
 struct CommonPathTests {
@@ -39,23 +55,29 @@ struct CommonPathTests {
 
     @Test("A leitura do gesto espera pela consulta em curso e não segue a regra dos 10 s")
     func theGestureReadWaitsForARefreshAndIgnoresTheTenSeconds() async throws {
-        let bench = DriverBench()
+        var release: CheckedContinuation<Void, Never>?
+        var deliveries = 0
+        let bench = DriverBench { reader in
+            GatedReader(reader: reader) {
+                deliveries += 1
+                if deliveries == 1 { await withCheckedContinuation { release = $0 } }
+            }
+        }
         let account = try await bench.account()
-        // Uma consulta do botão fica em curso, sem resposta.
-        bench.api.hold { $0.isListing }
         #expect(bench.store.refreshNow() == .started)
-        await eventually("a consulta do botão pediu os três pools") { bench.api.listingReads() == 3 }
+        await eventually("a consulta do botão leu os três pools") { release != nil }
 
-        bench.driver.start(.disable, on: account)
+        #expect(bench.driver.start(.disable, on: account))
         await settle()
-        // Enquanto ela corre, a leitura da ação não começa: nunca duas ao mesmo tempo.
         #expect(bench.api.listingReads() == 3)
-        bench.api.release()
+        #expect(bench.store.refreshNow() == .alreadyRunning)
+        release?.resume()
         _ = await bench.confirmation()
 
         // A da ação corre logo a seguir, dentro dos 10 s em que o botão não lança outra.
+        #expect(deliveries == 2)
         #expect(bench.api.listingReads() == 6)
-        #expect(bench.store.refreshNow() != .started)
+        #expect(bench.store.refreshNow() == .withinInterval(until: bench.clock.now.addingTimeInterval(10)))
     }
 
     @Test("Imediatamente antes de escrever volta a ler só o pool alvo; depois de escrever, os três")

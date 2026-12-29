@@ -239,13 +239,17 @@ struct DriverBench {
         .studio: [FakeCredential("kim@example.org")],
     ]
 
-    init(_ pools: [Pool: [FakeCredential]] = DriverBench.pools, keychain: FakeKeychain = FakeKeychain()) {
+    init(
+        _ pools: [Pool: [FakeCredential]] = DriverBench.pools,
+        keychain: FakeKeychain = FakeKeychain(),
+        storeReader: (ManagementReader) -> any PoolReader = { $0 }
+    ) {
         api = ManagementAPIFake(pools)
         initial = pools
         self.keychain = keychain
         clock = FakeClock()
         reader = ManagementReader(transport: api, keychain: keychain)
-        store = StateStore(reader: reader, clock: clock)
+        store = StateStore(reader: storeReader(reader), clock: clock)
         log = FakeChangeLog()
         listener = FakeLoopbackListener()
         slot = ProbeSlot()
