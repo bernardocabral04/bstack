@@ -47,6 +47,7 @@ func (e *Executor) PoolCheckout(dir string) (PoolCheckout, error) {
 }
 
 type PoolRequest struct {
+	Direct      bool          `json:"direct,omitempty"`
 	Pool        string        `json:"pool"`
 	Source      string        `json:"source"`
 	Target      string        `json:"target"`

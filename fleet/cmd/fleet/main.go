@@ -19,6 +19,7 @@ const usage = `fleet list
 fleet inspect MÁQUINA
 fleet route TAREFA [--urgent] [--pool NOME] [--prefer MÁQUINA]
 fleet pool list | pool status NOME [--json]
+fleet run --machine NOME [--home] [--dry-run] -- COMANDO [ARG...]
 fleet run --pool NOME [--prefer MÁQUINA] [--home] [--dry-run] -- COMANDO [ARG...]
 fleet run --pool cloud --enqueue --request-id ID [--wait SEGUNDOS] [--dry-run] -- git-roundtrip-v1
 fleet run --pool cloud [--request-id ID] [--wait SEGUNDOS] [--simulate|--dry-run] -- COMANDO [ARG...]
@@ -298,7 +299,7 @@ func run(args []string, out, errOut io.Writer) int {
 		return fleet.InventoryCommand(args[1:], out, errOut)
 	}
 	opts, _, _ := splitCommand(args)
-	if len(opts) > 0 && (opts[0] == "pool" || opts[0] == "pool-exec" || opts[0] == "run" && slices.Contains(opts, "--pool")) {
+	if len(opts) > 0 && (opts[0] == "pool" || opts[0] == "pool-exec" || opts[0] == "run" && (slices.Contains(opts, "--pool") || slices.Contains(opts, "--machine"))) {
 		return machinePoolCommand(args, os.Stdin, out, errOut)
 	}
 	if len(opts) > 0 && (opts[0] == "thread" || opts[0] == "job" || opts[0] == "run" && slices.Contains(opts, "--on")) {

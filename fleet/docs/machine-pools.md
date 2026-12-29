@@ -13,6 +13,10 @@ Usa um [inventário nativo](inventory.md) ativo. Guarda a [definição de exempl
 
 ## Escolha e execução
 
+Quando o destino é obrigatório, usa `fleet run --machine linux-box-1 --home --dry-run -- /usr/bin/hostname`. Confirma o campo `target` antes de retirar `--dry-run`. Basta a máquina constar do inventário e cumprir as regras de acesso e capacidade. Pode estar fora de todos os pools. Se estiver bloqueada, o plano fica sem destino e a execução termina com código 3. O Fleet nunca tenta outra máquina.
+
+Para escolha automática, usa `--pool`. A opção `--prefer` dá preferência a um membro. Ambas são incompatíveis com `--machine`.
+
 ```sh
 fleet pool list
 fleet pool status linux-boxes --json

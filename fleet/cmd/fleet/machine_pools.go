@@ -115,6 +115,9 @@ func machinePoolCommand(args []string, in io.Reader, out, errOut io.Writer) int 
 		return receivePoolRun(home, s, c, in, out, errOut)
 	}
 	if opts[0] == "run" {
+		if slices.Contains(opts, "--machine") && (slices.Contains(opts, "--pool") || slices.Contains(opts, "--diagnostic")) {
+			return bad()
+		}
 		if slices.Contains(opts, "--diagnostic") {
 			cloud, ok := c.Pools["cloud"]
 			return diagnosticCommand(home, args, ok && len(cloud.Members) == 0, in, out)

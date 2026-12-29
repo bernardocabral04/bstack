@@ -17,8 +17,8 @@ Se um comando desta skill devolver `invalid_arguments` ou «Argumentos inválido
 
 Segue a política local de admissão e encaminhamento. Respeita o destino indicado pelo utilizador e os requisitos do trabalho. Se faltar capacidade, verifica a fila e as alternativas permitidas antes de pedir cloud. Um lugar ocupado ou um erro de ligação não autorizam uma criação.
 
-1. Lista os pools com `fleet pool list --json`. Para um pool autorizado e compatível com o trabalho, consulta `fleet pool status NOME --json`. O destino está em `data.target`. Sem destino, segue [Falta de capacidade](#falta-de-capacidade).
-2. Planeia `fleet run --pool NOME --home --dry-run -- COMANDO` e confirma o destino. A resposta já vem em JSON e este percurso recusa `--json`. Um comando de projeto dispensa `--home` e, num destino remoto, exige um checkout limpo, na mesma pasta e revisão das duas máquinas.
+1. Para uma máquina obrigatória usa `fleet run --machine NOME --home --dry-run -- COMANDO`. Se estiver indisponível, espera por ela. Para escolha automática, consulta `fleet pool list --json` e `fleet pool status NOME --json` e planeia com `fleet run --pool NOME --home --dry-run -- COMANDO`.
+2. Confirma no plano que `target` corresponde ao destino autorizado, com `canRun: true` e sem bloqueios. Sem destino, segue [Falta de capacidade](#falta-de-capacidade). A resposta já vem em JSON e este percurso recusa `--json`. Um comando de projeto dispensa `--home` e, num destino remoto, exige um checkout limpo, na mesma pasta e revisão das duas máquinas.
 3. Retira `--dry-run` para executar. O cliente espera pelo fim e não há ID para retomar. Guarda o stdout, o stderr e o código de saída. A linha `Fleet · NOME → DESTINO` no stderr assinala um envio remoto. O código devolvido é o do comando, exceto quando o stderr traz uma recusa do Fleet.
 4. Confirma o resultado por uma prova do próprio trabalho, como um resumo recalculado. Termina quando `fleet inspect DESTINO --json` mostrar a vaga livre em `data.heavy_jobs` e os temporários do comando tiverem desaparecido.
 

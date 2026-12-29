@@ -162,16 +162,33 @@ func poolBlockers(inv Inventory, name string, o Observation, now time.Time) []st
 	return b
 }
 
+func (s Snapshot) member(c MachinePools, name string, now time.Time, run bool) PoolMember {
+	m := PoolMember{Name: name, Blockers: poolBlockers(s.Inventory, name, s.Observations[name], now),
+		CanRun: name == s.Local || slices.Contains(c.RunFrom[name], s.Local)}
+	if run && !m.CanRun {
+		m.Blockers = append(m.Blockers, "remote_run_disabled")
+	}
+	return m
+}
+
+// DirectRun checks only the requested inventory machine. It never ranks
+// alternatives, consults a route or advances a pool cursor.
+func (s Snapshot) DirectRun(c MachinePools, name string, now time.Time) PoolReport {
+	m := s.member(c, name, now, true)
+	report := PoolReport{Strategy: "machine", Members: []PoolMember{m}}
+	if len(m.Blockers) == 0 {
+		report.Target = name
+	}
+	return report
+}
+
 func (s Snapshot) RankPool(c MachinePools, name, prefer string, now time.Time, run bool, offset int) PoolReport {
 	p := c.Pools[name]
 	r := PoolReport{Pool: name, Strategy: p.Strategy, Members: []PoolMember{}}
 	best := math.Inf(-1)
 	for idx, n := range p.Members {
 		o := s.Observations[n]
-		m := PoolMember{Name: n, Blockers: poolBlockers(s.Inventory, n, o, now), CanRun: n == s.Local || slices.Contains(c.RunFrom[n], s.Local)}
-		if run && !m.CanRun {
-			m.Blockers = append(m.Blockers, "remote_run_disabled")
-		}
+		m := s.member(c, n, now, run)
 		if len(m.Blockers) == 0 {
 			l := s.Machines[n].Limits
 			free := float64(l.Jobs-o.Jobs) / float64(l.Jobs)

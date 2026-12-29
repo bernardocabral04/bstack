@@ -108,3 +108,22 @@ func TestPoolRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectRunPermissionsAndIdentity(t *testing.T) {
+	s, c := poolsFixture(t)
+	const target = "linux-box-1"
+	if r := s.DirectRun(c, target, time.Now()); r.Target != "" || r.Members[0].CanRun || len(r.Members[0].Blockers) == 0 {
+		t.Fatal(r)
+	}
+	c.RunFrom = map[string][]string{target: {s.Local}}
+	c.Pools = nil
+	if r := s.DirectRun(c, target, time.Now()); r.Target != target {
+		t.Fatal(r)
+	}
+	o := s.Observations[target]
+	o.Matches = false
+	s.Observations[target] = o
+	if r := s.DirectRun(c, target, time.Now()); r.Target != "" {
+		t.Fatal(r)
+	}
+}
