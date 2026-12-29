@@ -40,7 +40,7 @@ O plano mostra os bloqueios reais sem fazer alterações. Os outros quatro coman
 Os testes Go usam pastas temporárias privadas. O verificador precisa do Go 1.26.6 e dos módulos na cache local.
 
 ```sh
-(umask 077 && go test ./...)
+(umask 077 && go test -timeout 25m ./...)
 python3 -B -m unittest discover -s monitoring/tests
 python3 -B scripts/install/build_release.py check --committed
 ```

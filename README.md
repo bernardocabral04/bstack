@@ -5,7 +5,7 @@ BStack brings three tools into one repository. Pick the one you need and run its
 | Tool | Purpose | First local check |
 | --- | --- | --- |
 | [Agent Home](agent-home/) | Manage instructions, skills and project context for coding agents. | `python3 -B -m unittest discover -s tests` |
-| [Fleet](fleet/) | Manage machines, check resources and route work. | `(umask 077 && go test ./...)` |
+| [Fleet](fleet/) | Manage machines, check resources and route work. | `(umask 077 && go test -timeout 25m ./...)` |
 | [CPA Management](cpa-management/) | Inspect CLIProxyAPI pools, quota and alerts. | `python3 -B scripts/smoke.py` |
 
 ## Work on one tool
