@@ -54,6 +54,8 @@ Use the printed paths in your [T3 provider settings](docs/t3.md) to enable proje
 
 ## Manage a workspace
 
+- Run `agent-home overview` for a read-only JSON inventory of contexts, project folders, selections and their origins. Use `--context NAME` to choose the initial context. The inventory includes plugin metadata and change counts from matching saved discovery reports. It omits connector settings and instruction bodies.
+- Use `agent-home overview --instructions NAME` for the private rule chain or `agent-home overview --context NAME --agent ID` for a selected profile. Keep this output private. Use `agent-home overview --check` to verify local integrations without installing anything.
 - Run `agent-home capabilities` to inspect the effective selection and its origins.
 - Run `agent-home plugins resolve --context team/site` to inspect the plugin list.
 - Run `agent-home run claude` from the workspace for a local session with the selected plugins.

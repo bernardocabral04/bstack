@@ -15,6 +15,7 @@ import plugins
 from context_paths import resolve_path
 import installation
 import plugin_admin
+import overview
 import skill_sources
 
 ROOT = Path(os.environ.get("AGENT_HOME_DIR") or Path.home().resolve() / ".agents")
@@ -208,6 +209,7 @@ def initialize(active):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    overview.add_command(commands)
     parser.add_argument("--version", action="version", version="agent-home 0.1.0")
     init = commands.add_parser("init", help="Create a new private configuration")
     init.add_argument("--harness", choices=HARNESSES, action="append", help="Repeat to select more than one")
@@ -259,7 +261,10 @@ def main():
         return
     with (ROOT / "config.json").open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if args.command == "context":
+        if args.command == "overview":
+            groups = catalog()
+            overview.show(args, groups, resolve, groups.capabilities, linked_version)
+        elif args.command == "context":
             context(args.name)
         elif args.command == "plugins":
             plugin_action(args)
