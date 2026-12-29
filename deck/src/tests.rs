@@ -70,7 +70,7 @@ fn fleet_groups_fail_independently_of_machine_and_job_reads() {
     });
     let groups = collect(Tool::Fleet, &q, None).unwrap();
     assert!(groups[1].note.is_some() && groups[1].items.is_empty());
-    assert_eq!(groups[0].items.len(), 5);
+    assert_eq!(groups[0].items.len(), 7);
     assert_eq!(groups[2].items.len(), 3);
     let q = Stub(|args: &[&str]| match args {
         ["pool", "list", "--json"] => Ok(json!({"version":1,"status":"ok","data":{"pools":{
@@ -154,6 +154,38 @@ fn fleet_requires_identity_and_complete_data() {
             assert!(row.meters.is_empty());
         }
     }
+}
+
+#[test]
+fn managed_history_survives_missing_jobs_and_skips_zero_dates() {
+    let q = Stub(|args: &[&str]| match args {
+        ["status", "--json"] => Ok(json!({"version":1,"status":"partial","data":{
+            "machines":{
+                "Aurora":{"phase":"cleanup_pending"},
+                "pending":{"phase":"cleanup_pending","observedAt":"0001-01-01T00:00:00Z"},
+                "retired":{"reason":"archived"},
+                "draining":{"phase":"draining"},
+                "worker":{"phase":"ready"}
+            }
+        }})),
+        _ => Demo.json(args),
+    });
+    let groups = collect(Tool::Fleet, &q, None).unwrap();
+    let machines = &groups[0].items;
+    assert_eq!(machines.len(), 9);
+    assert_eq!(machines[0].status, "Ready");
+    let archived: Vec<_> = machines.iter().filter(|i| i.archived).collect();
+    assert_eq!(archived.len(), 2);
+    assert_eq!(archived[0].key, "pending");
+    assert_eq!(archived[1].key, "retired");
+    assert!(
+        !archived[0]
+            .fields
+            .iter()
+            .any(|(key, _)| key == "Last observed")
+    );
+    assert!(groups[2].note.is_some());
+    assert_eq!(groups[2].overview.as_ref().unwrap().machine_keys.len(), 5);
 }
 
 #[test]

@@ -29,6 +29,29 @@ pub(super) fn sections(tool: Tool) -> &'static [&'static str] {
         Tool::Cpa => &["Pools", "Alerts"],
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum MachineTab {
+    Active,
+    Available,
+    Archived,
+}
+
+impl MachineTab {
+    pub const TABS: [(Self, &'static str); 3] = [
+        (Self::Active, "Active"),
+        (Self::Available, "Available"),
+        (Self::Archived, "Archived"),
+    ];
+
+    fn includes(self, item: &Item) -> bool {
+        match self {
+            Self::Active => !item.archived,
+            Self::Available => !item.archived && free(item).is_some_and(|n| n > 0),
+            Self::Archived => item.archived,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sort {
     Default,
@@ -129,6 +152,10 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
         item.status,
         item.provider_name()
     );
+    if item.archived {
+        text.push_str(" archived");
+        text.push_str(&format!(" {}", item.status.replace(' ', "_")));
+    }
     for (k, v) in &item.fields {
         text.push_str(&format!(" {k} {v}"));
     }
@@ -248,8 +275,8 @@ impl Deck {
                 Sort::Default
             },
         );
-        if self.available_only && page == Page::Section(Tool::Fleet, 0) {
-            entries.retain(|(_, i)| free(i).is_some_and(|n| n > 0));
+        if page == Page::Section(Tool::Fleet, 0) {
+            entries.retain(|(_, i)| self.machine_tab.includes(i));
         }
         entries
     }
@@ -314,6 +341,32 @@ mod tests {
         panels[1].groups[1].items.retain(|i| i.key != r.key);
         assert!(r.lookup(&panels).is_none());
     }
+    #[test]
+    fn machine_tabs_separate_history_from_active_capacity() {
+        let p = panels();
+        let data = &p[0].groups[0].items;
+        let names = |tab: MachineTab| {
+            data.iter()
+                .filter(|item| tab.includes(item))
+                .map(|item| item.key.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(MachineTab::Active),
+            ["Aurora", "Boreal", "Cirrus", "Drift", "Ember"]
+        );
+        assert_eq!(names(MachineTab::Available), ["Aurora", "Cirrus", "Ember"]);
+        assert_eq!(names(MachineTab::Archived), ["Nimbus", "Stratus"]);
+        let found = rows(&p, Page::Search, "cleanup_pending", Sort::Default);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.key, "Nimbus");
+        assert_eq!(field(found[0].1, "Provider release"), "Unconfirmed");
+        assert_eq!(
+            field(found[0].1, "Last observed"),
+            "19 Mar 2026 · 13:05 UTC"
+        );
+    }
+
     #[test]
     fn overview_excludes_unavailable_capacity() {
         let machines = reports::collect(Tool::Fleet, &Demo, None).unwrap();

@@ -71,7 +71,10 @@ impl Query for Demo {
                 };
                 json!({"version":1,"status":"ok","data":{"machine":name,"cores":cores,"load":load,"ram_gib":total,"available_gib":free,"disk_free_gib":disk,"heavy_jobs":jobs,"blockers":limits,"observedAt":"2026-03-20T14:32:08Z","environment_matches":true}})
             }
-            ["status", "--json"] => json!({"version":1,"status":"ok","data":{"machines":{},"jobs":{
+            ["status", "--json"] => json!({"version":1,"status":"ok","data":{"machines":{
+                "Nimbus":{"generation":1,"phase":"cleanup_pending","reason":"archived","provider":"anthropic","observedAt":"2026-03-19T13:05:12Z"},
+                "Stratus":{"generation":2,"phase":"archived","provider":"openai","observedAt":"2026-03-18T09:10:00Z"}
+            },"jobs":{
                 "build-linux":{"name":"Boreal","mode":"project","status":"running","updatedAt":"2026-03-20T14:31:25Z"},
                 "smoke-tests":{"name":"Aurora","mode":"project","status":"succeeded","updatedAt":"2026-03-20T14:26:10Z"},
                 "integration":{"name":"Cirrus","mode":"project","status":"queued","updatedAt":"2026-03-20T14:32:08Z"}

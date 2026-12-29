@@ -1,3 +1,4 @@
+use super::super::MachineTab;
 use super::*;
 
 fn condensed(r: &Row, i: &Item) -> (String, String) {
@@ -49,8 +50,12 @@ impl Deck {
             "Reading status…"
         } else if panels.any(|p| p.error.is_some() || p.groups.iter().any(|g| g.note.is_some())) {
             "No entries in the available data"
-        } else if self.page == Page::Section(Tool::Fleet, 0) && self.available_only {
-            "No confirmed free slots"
+        } else if self.page == Page::Section(Tool::Fleet, 0) {
+            match self.machine_tab {
+                MachineTab::Active => "No active machines",
+                MachineTab::Available => "No confirmed free slots",
+                MachineTab::Archived => "No archived machines",
+            }
         } else if self.page == Page::Section(Tool::Fleet, 1) {
             "No machine groups configured"
         } else if self.page == Page::Section(Tool::Fleet, 2) {
@@ -133,7 +138,7 @@ impl Deck {
                                             SUB
                                         },
                                     )
-                                    .max_w(relative(0.52)),
+                                    .max_w(relative(if item.archived { 0.62 } else { 0.52 })),
                                 )
                             }),
                     ),
@@ -254,42 +259,45 @@ impl Deck {
             );
         }
         if page == Page::Section(Tool::Fleet, 0) {
-            body =
-                body.child(
-                    row()
-                        .mx(px(11.))
-                        .mb(px(10.))
-                        .p(px(2.))
-                        .rounded(px(7.))
-                        .flex_none()
-                        .bg(rgb(0x323234))
-                        .children(["All", "Available"].into_iter().enumerate().map(
-                            |(index, name)| {
-                                let active = self.available_only == (index == 1);
-                                row()
-                                    .id(("filter", index))
-                                    .role(Role::Button)
-                                    .aria_label(name)
-                                    .aria_selected(active)
-                                    .justify_center()
-                                    .flex_1()
-                                    .h(px(23.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .when(active, |d| d.bg(rgb(0x555559)))
-                                    .child(short(name, 12., FG))
-                                    .on_click(cx.listener(move |d, _, _, cx| {
-                                        if !active {
-                                            d.toggle_available(cx)
-                                        }
-                                    }))
-                            },
-                        )),
-                );
+            body = body.child(
+                row()
+                    .mx(px(11.))
+                    .mb(px(10.))
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .bg(rgb(0x323234))
+                    .children(MachineTab::TABS.into_iter().enumerate().map(
+                        |(index, (tab, name))| {
+                            let active = self.machine_tab == tab;
+                            row()
+                                .id(("filter", index))
+                                .role(Role::Button)
+                                .aria_label(name)
+                                .aria_selected(active)
+                                .justify_center()
+                                .flex_1()
+                                .h(px(23.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .when(active, |d| d.bg(rgb(0x555559)))
+                                .child(short(name, 12., FG))
+                                .on_click(
+                                    cx.listener(move |d, _, _, cx| d.select_machine_tab(tab, cx)),
+                                )
+                        },
+                    )),
+            );
         }
         let summary = if page == Page::Section(Tool::Fleet, 0) {
-            let available = entries.iter().filter_map(|(_, i)| free(i)).sum::<u64>();
-            format!("{count} machines · {available} confirmed free slots")
+            let suffix = if count == 1 { "" } else { "s" };
+            if self.machine_tab == MachineTab::Archived {
+                format!("{count} archived machine{suffix}")
+            } else {
+                let available = entries.iter().filter_map(|(_, i)| free(i)).sum::<u64>();
+                let slots = if available == 1 { "slot" } else { "slots" };
+                format!("{count} machine{suffix} · {available} confirmed free {slots}")
+            }
         } else if let Some(group) = jobs {
             let n = group.items.len();
             if n == 0 && group.note.is_some() {

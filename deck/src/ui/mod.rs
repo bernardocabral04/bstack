@@ -1,6 +1,6 @@
 mod view;
 mod workspace;
-use workspace::{Page, Row, Sort};
+use workspace::{MachineTab, Page, Row, Sort};
 
 use crate::{
     Options,
@@ -55,7 +55,7 @@ pub struct Deck {
     sort: Sort,
     cursor: Option<Row>,
     expanded: Option<String>,
-    available_only: bool,
+    machine_tab: MachineTab,
     show_slots: bool,
     copied: bool,
     nav: ScrollHandle,
@@ -78,7 +78,7 @@ impl Deck {
             sort: Sort::Default,
             cursor: None,
             expanded: None,
-            available_only: false,
+            machine_tab: MachineTab::Active,
             show_slots: false,
             copied: false,
             nav: ScrollHandle::new(),
@@ -349,7 +349,11 @@ impl Deck {
             None
         };
         if row.page() == Page::Section(Tool::Fleet, 0) {
-            self.available_only = false;
+            self.machine_tab = if self.item(&row).is_some_and(|item| item.archived) {
+                MachineTab::Archived
+            } else {
+                MachineTab::Active
+            };
         }
         self.go(row.page(), cx);
         if let Some(index) = self.entries(self.page).iter().position(|(r, _)| r == &row) {
@@ -413,17 +417,23 @@ impl Deck {
         self.detail = ScrollHandle::new();
         cx.notify();
     }
-    fn toggle_available(&mut self, cx: &mut Context<Self>) {
-        self.available_only = !self.available_only;
-        self.cursor = None;
-        self.expanded = None;
-        self.copied = false;
-        self.detail = ScrollHandle::new();
-        self.list.set_offset(Default::default());
-        cx.notify();
+    fn select_machine_tab(&mut self, tab: MachineTab, cx: &mut Context<Self>) {
+        if self.machine_tab != tab {
+            self.machine_tab = tab;
+            if self.sort == Sort::Priority && tab == MachineTab::Archived {
+                self.sort = Sort::Default;
+            }
+            self.reset_list(cx);
+        }
     }
     fn sort_next(&mut self, cx: &mut Context<Self>) {
-        self.sort = self.sort.next();
+        self.sort = match (self.page, self.machine_tab, self.sort.next()) {
+            (Page::Section(Tool::Fleet, 0), MachineTab::Archived, Sort::Priority) => Sort::Name,
+            (_, _, sort) => sort,
+        };
+        self.reset_list(cx);
+    }
+    fn reset_list(&mut self, cx: &mut Context<Self>) {
         self.cursor = None;
         self.expanded = None;
         self.copied = false;
@@ -443,9 +453,22 @@ impl Deck {
     }
     pub fn demo_page(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match name {
-            "machines" => self.select_tool(0, cx),
+            "machines" => {
+                self.select_tool(0, cx);
+                assert_eq!(self.machine_tab, MachineTab::Active);
+                assert_eq!(self.entries(self.page).len(), 5);
+            }
+            "archived" => {
+                self.select_machine_tab(MachineTab::Archived, cx);
+                assert_eq!(self.entries(self.page).len(), 2);
+                self.go(Page::Search, cx);
+                self.change_query("Nimbus", cx);
+                self.follow(self.selected().unwrap(), cx);
+                assert_eq!(self.machine_tab, MachineTab::Archived);
+                assert_eq!(self.selected().unwrap().key, "Nimbus");
+            }
             "available" => {
-                self.toggle_available(cx);
+                self.select_machine_tab(MachineTab::Available, cx);
                 let machines = self.entries(Page::Section(Tool::Fleet, 0));
                 assert_eq!(machines.len(), 3);
                 assert!(
@@ -475,7 +498,7 @@ impl Deck {
                     },
                     cx,
                 );
-                assert!(!self.available_only);
+                assert_eq!(self.machine_tab, MachineTab::Active);
                 assert_eq!(self.selected().unwrap().key, "Boreal");
             }
             "jobs" => {

@@ -146,6 +146,41 @@ fn home(q: &dyn Query, context: Option<&str>) -> Report {
     Ok(vec![plugins, individual, setup])
 }
 
+fn managed_machine(name: &str, spec: &Value) -> Item {
+    let phase = text(&spec["phase"]);
+    let pending = phase == "cleanup_pending";
+    let archived = pending || phase == "archived" || spec["reason"] == "archived";
+    let provider = match spec["provider"].as_str() {
+        Some("openai") => "OpenAI".into(),
+        Some("anthropic") => "Anthropic".into(),
+        _ => text(&spec["provider"]),
+    };
+    let mut row = if pending {
+        Item::new(label(name), &provider, "Cleanup pending", Alert)
+    } else if archived {
+        Item::new(label(name), &provider, "Archived", Neutral)
+    } else {
+        Item::new(label(name), "Managed", &phase, status(&phase))
+    };
+    row.archived = archived;
+    if archived {
+        if let Some(generation) = spec["generation"].as_u64() {
+            row.field("Generation", generation.to_string());
+        }
+        if pending {
+            row.field("Provider release", "Unconfirmed");
+        }
+        if let Some(at) = spec["observedAt"].as_str()
+            && !at.starts_with("0001-01-01")
+        {
+            row.field("Last observed", timestamp(&spec["observedAt"]));
+        }
+    } else {
+        row.field("Provider", provider);
+    }
+    row
+}
+
 fn machine(name: &str, spec: &Value, report: Option<&Value>) -> Item {
     let mut row = Item::new(label(name), text(&spec["system"]), "Offline", Neutral);
     let Some(reading) = report.filter(|v| v["version"] == 1 && v["data"]["machine"] == name) else {
@@ -416,12 +451,13 @@ fn fleet(q: &dyn Query) -> Report {
     }
     if let Ok(ref response) = status_report
         && response["version"] == 1
-        && let Some(map) = response["data"]["jobs"].as_object()
+        && response["data"].is_object()
     {
-        if response["status"] != "ok" {
+        let job_map = response["data"]["jobs"].as_object();
+        if response["status"] != "ok" || job_map.is_none() {
             jobs.note = Some("The Fleet manager returned a partial report.");
         }
-        let mut records: Vec<_> = map.iter().collect();
+        let mut records: Vec<_> = job_map.into_iter().flatten().collect();
         records.sort_by(|a, b| b.1["updatedAt"].as_str().cmp(&a.1["updatedAt"].as_str()));
         for (id, task) in records {
             let state = text(&task["status"]);
@@ -441,10 +477,7 @@ fn fleet(q: &dyn Query) -> Report {
                 if machines.items.iter().any(|m| m.title == *name) {
                     continue;
                 }
-                let state = text(&spec["phase"]);
-                let mut row = Item::new(label(name), "Managed", state.clone(), status(&state));
-                row.field("Provider", text(&spec["provider"]));
-                machines.items.push(row);
+                machines.items.push(managed_machine(name, spec));
             }
         }
     } else {

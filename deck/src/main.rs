@@ -157,6 +157,7 @@ fn main() {
                 for name in [
                     "machines",
                     "available",
+                    "archived",
                     "groups",
                     "group-member",
                     "jobs",
