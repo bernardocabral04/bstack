@@ -154,7 +154,7 @@ impl Deck {
         }
         account
     }
-    fn machine_members(&self, group: &Item, cx: &mut Context<Self>) -> Div {
+    fn machine_members(&self, group: &Item, activity: bool, cx: &mut Context<Self>) -> Div {
         if group.machine_keys.is_empty() {
             return txt("No machines assigned to this group.", 13., SUB);
         }
@@ -187,7 +187,14 @@ impl Deck {
                 );
             if let Some(machine) = machine {
                 let mut reading = col().items_end().gap(px(3.)).child(state(machine));
-                if let (Some(n), Some((_, total))) = (free(machine), machine.slots) {
+                if activity {
+                    let usage = match (machine.occupied, machine.slots) {
+                        (Some(n), Some((_, total))) => format!("{n} of {total} slots in use"),
+                        (Some(n), None) => format!("{n} in use"),
+                        _ => "Activity unknown".into(),
+                    };
+                    reading = reading.child(short(usage, 12., SUB));
+                } else if let (Some(n), Some((_, total))) = (free(machine), machine.slots) {
                     reading = reading.child(short(format!("{n} of {total} slots free"), 12., SUB));
                 }
                 list = list.child(
@@ -239,7 +246,11 @@ impl Deck {
                     item,
                     26.,
                     r.page().name(),
-                    if pool || machine_group { BLUE } else { TEXT },
+                    if pool || machine_group || r.is_activity() {
+                        BLUE
+                    } else {
+                        TEXT
+                    },
                 ))
                 .child(
                     txt(item.display_name(), if alert { 18. } else { 23. }, FG)
@@ -247,7 +258,13 @@ impl Deck {
                         .min_w_0(),
                 ),
         );
-        if machine_group {
+        if r.is_activity() {
+            heading = heading.child(txt(
+                format!("{} · {}", item.subtitle, item.status),
+                13.,
+                SUB,
+            ));
+        } else if machine_group {
             heading = heading.child(txt(
                 format!("{} · {} strategy", item.subtitle, item.status),
                 13.,
@@ -323,8 +340,11 @@ impl Deck {
             if !item.fields.is_empty() {
                 body = body.child(fields(item));
             }
-            if machine_group {
-                body = body.child(self.machine_members(item, cx));
+            if machine_group || r.is_activity() {
+                body = body.child(self.machine_members(item, r.is_activity(), cx));
+            }
+            if r.is_activity() {
+                body = body.child(txt("Fleet reports occupied slots by machine. Only managed jobs have individual IDs and details.", 12., SUB));
             }
         }
         col().flex_1().min_h_0().child(

@@ -143,13 +143,16 @@ impl Deck {
                 )),
             ))
             .when(
-                selected.as_ref().is_some_and(|r| {
-                    r.page() != Page::Section(Tool::Cpa, 1)
-                        || self
-                            .item(r)
-                            .and_then(|i| i.account.as_ref()?.address.as_ref())
-                            .is_some()
-                }),
+                selected
+                    .as_ref()
+                    .filter(|r| !r.is_activity())
+                    .is_some_and(|r| {
+                        r.page() != Page::Section(Tool::Cpa, 1)
+                            || self
+                                .item(r)
+                                .and_then(|i| i.account.as_ref()?.address.as_ref())
+                                .is_some()
+                    }),
                 |d| {
                     d.child(
                         action(

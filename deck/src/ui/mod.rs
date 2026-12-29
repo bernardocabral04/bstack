@@ -380,6 +380,7 @@ impl Deck {
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(r) = &self.selected()
+            && !r.is_activity()
             && let Some(item) = self.item(r)
         {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -463,10 +464,22 @@ impl Deck {
             }
             "jobs" => {
                 self.go(Page::Section(Tool::Fleet, 2), cx);
+                assert!(self.selected().unwrap().is_activity());
+            }
+            "managed-job" => {
+                self.focus_row(1, cx);
                 assert_eq!(
                     self.related(&self.selected().unwrap()).unwrap().key,
                     "Cirrus"
                 );
+            }
+            "jobs-empty" => {
+                self.panels[0].groups[2].items.clear();
+                self.reconcile();
+                let selected = self.selected().unwrap();
+                assert!(selected.is_activity());
+                assert_eq!(self.item(&selected).unwrap().machine_keys.len(), 5);
+                assert!(self.related(&selected).is_none());
             }
             "attention" => {
                 self.go(Page::Attention, cx);

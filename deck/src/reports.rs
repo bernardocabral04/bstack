@@ -202,6 +202,9 @@ fn machine(name: &str, spec: &Value, report: Option<&Value>) -> Item {
         row.field("Available memory", format!("{free:.1} GiB"));
     }
     if let Some(jobs) = v["heavy_jobs"].as_u64() {
+        if complete {
+            row.occupied = Some(jobs);
+        }
         if let Some(slots) = spec["limits"]["jobs"].as_u64().filter(|s| *s > 0) {
             if complete {
                 row.slots = Some((jobs, slots));
@@ -288,6 +291,33 @@ fn machine_groups(q: &dyn Query) -> Group {
     groups
 }
 
+// Inventory executors expose occupancy, not job IDs. Keep this snapshot
+// separate from manager records, which may describe the same work.
+fn machine_activity(machines: &[Item]) -> Item {
+    let mut ranked: Vec<_> = machines.iter().collect();
+    ranked.sort_by_key(|m| std::cmp::Reverse(m.occupied));
+    let reporting = ranked.iter().filter(|m| m.occupied.is_some()).count();
+    let used: u128 = ranked
+        .iter()
+        .filter_map(|m| m.occupied)
+        .map(u128::from)
+        .sum();
+    let summary = if reporting == 0 {
+        "No verified readings".into()
+    } else {
+        format!("{used} slot{} in use", if used == 1 { "" } else { "s" })
+    };
+    let mut activity = Item::new(
+        "Machine activity",
+        summary,
+        format!("{reporting} of {} reporting", machines.len()),
+        Neutral,
+    );
+    activity.key = Item::ACTIVITY_KEY.into();
+    activity.machine_keys = ranked.iter().map(|m| m.key.clone()).collect();
+    activity
+}
+
 fn fleet(q: &dyn Query) -> Report {
     let mut machines = Group::new("Machines");
     let mut jobs = Group::new("Jobs");
@@ -331,6 +361,9 @@ fn fleet(q: &dyn Query) -> Report {
         }
     } else {
         machines.note = Some("The local inventory is unavailable.");
+    }
+    if !machines.items.is_empty() {
+        jobs.overview = Some(Box::new(machine_activity(&machines.items)));
     }
     if let Ok(ref response) = status_report
         && response["version"] == 1

@@ -69,9 +69,11 @@ impl Row {
             .find(|p| p.tool == self.tool)?
             .groups
             .get(self.group)?
-            .items
-            .iter()
+            .records()
             .find(|item| item.key == self.key)
+    }
+    pub fn is_activity(&self) -> bool {
+        self.page() == Page::Section(Tool::Fleet, 2) && self.key == Item::ACTIVITY_KEY
     }
     pub fn page(&self) -> Page {
         Page::Section(self.tool, self.group)
@@ -211,6 +213,26 @@ pub(super) fn rows<'a>(
         }
         _ => {}
     }
+    // Only the section itself has an overview. Search and triage list real records.
+    if let Page::Section(tool, group) = page
+        && let Some(item) = panels
+            .iter()
+            .find(|p| p.tool == tool)
+            .and_then(|p| p.groups.get(group))
+            .and_then(|g| g.overview.as_deref())
+    {
+        result.insert(
+            0,
+            (
+                Row {
+                    tool,
+                    group,
+                    key: item.key.clone(),
+                },
+                item,
+            ),
+        );
+    }
     result
 }
 
@@ -235,6 +257,9 @@ impl Deck {
         r.lookup(&self.panels)
     }
     pub(super) fn related(&self, row: &Row) -> Option<Row> {
+        if row.is_activity() {
+            return None;
+        }
         let item = self.item(row)?;
         let (group, name) = match (row.tool, row.group) {
             (Tool::Fleet, 2) | (Tool::Home, 1) => (0, &item.subtitle),

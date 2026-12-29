@@ -85,6 +85,53 @@ fn fleet_groups_fail_independently_of_machine_and_job_reads() {
 }
 
 #[test]
+fn jobs_show_executor_activity_when_the_manager_is_empty_or_offline() {
+    for offline in [false, true] {
+        let q = Stub(|args: &[&str]| match args {
+            ["status", "--json"] if offline => Err(Error::Unavailable),
+            ["status", "--json"] => Ok(json!({"version":1,"status":"ok","data":{"jobs":{}}})),
+            _ => Demo.json(args),
+        });
+        let groups = collect(Tool::Fleet, &q, None).unwrap();
+        let jobs = &groups[2];
+        assert_eq!(jobs.note.is_some(), offline);
+        assert!(jobs.items.is_empty());
+        let activity = jobs.overview.as_ref().unwrap();
+        assert_eq!(activity.subtitle, "9 slots in use");
+        assert_eq!(activity.status, "4 of 5 reporting");
+        assert_eq!(
+            activity.machine_keys,
+            ["Ember", "Boreal", "Aurora", "Cirrus", "Drift"]
+        );
+    }
+}
+
+#[test]
+fn jobs_distinguish_zero_from_missing_readings() {
+    for verified in [true, false] {
+        let q = Stub(|args: &[&str]| {
+            let mut answer = Demo.json(args)?;
+            if args[0] == "inspect" {
+                answer["data"]["environment_matches"] = json!(verified);
+                answer["data"]["heavy_jobs"] = if verified { json!(0) } else { json!(9) };
+            }
+            Ok(answer)
+        });
+        let groups = collect(Tool::Fleet, &q, None).unwrap();
+        let jobs = &groups[2];
+        assert_eq!(jobs.items.len(), 3);
+        assert_eq!(
+            jobs.overview.as_ref().unwrap().subtitle,
+            if verified {
+                "0 slots in use"
+            } else {
+                "No verified readings"
+            }
+        );
+    }
+}
+
+#[test]
 fn fleet_requires_identity_and_complete_data() {
     for (field, value, status) in [
         ("environment_matches", json!(false), "Unverified"),
@@ -325,6 +372,14 @@ fn live_installed_tools() {
         assert!(!report.is_empty());
         if tool == Tool::Fleet {
             println!("Machine groups reported: {}", report[1].items.len());
+            if let Some(activity) = &report[2].overview {
+                println!(
+                    "Jobs: {} · {} · {} managed",
+                    activity.subtitle,
+                    activity.status,
+                    report[2].items.len()
+                );
+            }
         }
         if tool == Tool::Cpa {
             let accounts = report[0]

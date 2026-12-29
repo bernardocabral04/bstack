@@ -98,14 +98,17 @@ pub struct Item {
     pub account: Option<Account>,
     pub members: Vec<Item>,
     pub pools: Vec<String>,
-    // Fleet group membership references the Machines section, even without a reading.
+    // Group membership and executor activity reference the Machines section.
     pub machine_keys: Vec<String>,
+    pub occupied: Option<u64>,
     pub slots: Option<(u64, u64)>,
     pub meters: Vec<Gauge>,
     pub fields: Vec<(String, String)>,
 }
 
 impl Item {
+    // Sanitized CLI identifiers cannot contain a control character.
+    pub const ACTIVITY_KEY: &'static str = "\0activity";
     pub fn display_name(&self) -> &str {
         match &self.account {
             Some(a) => a.address.as_deref().unwrap_or("Email unavailable"),
@@ -132,6 +135,7 @@ impl Item {
             members: vec![],
             pools: vec![],
             machine_keys: vec![],
+            occupied: None,
             slots: None,
             meters: vec![],
             fields: vec![],
@@ -159,14 +163,19 @@ impl Item {
 #[derive(Debug)]
 pub struct Group {
     pub label: &'static str,
+    pub overview: Option<Box<Item>>,
     pub items: Vec<Item>,
     pub note: Option<&'static str>,
 }
 
 impl Group {
+    pub fn records(&self) -> impl Iterator<Item = &Item> {
+        self.overview.as_deref().into_iter().chain(&self.items)
+    }
     pub fn new(label: &'static str) -> Self {
         Self {
             label,
+            overview: None,
             items: vec![],
             note: None,
         }

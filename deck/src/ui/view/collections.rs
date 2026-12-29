@@ -1,6 +1,9 @@
 use super::*;
 
 fn condensed(r: &Row, i: &Item) -> (String, String) {
+    if r.is_activity() {
+        return (i.subtitle.clone(), String::new());
+    }
     match r.page() {
         Page::Section(Tool::Cpa, 0) => {
             let warnings = i
@@ -50,6 +53,8 @@ impl Deck {
             "No confirmed free slots"
         } else if self.page == Page::Section(Tool::Fleet, 1) {
             "No machine groups configured"
+        } else if self.page == Page::Section(Tool::Fleet, 2) {
+            "No managed jobs or inventory machines reported"
         } else if self.page == Page::Attention {
             "Nothing needs attention"
         } else if self.page == Page::Search {
@@ -148,8 +153,40 @@ impl Deck {
             .pb(px(10.))
             .gap(px(2.))
             .overflow_y_scroll();
+        let jobs = (page == Page::Section(Tool::Fleet, 2))
+            .then(|| {
+                self.panels
+                    .iter()
+                    .find(|p| p.tool == Tool::Fleet)?
+                    .groups
+                    .get(2)
+            })
+            .flatten();
         for (index, (r, i)) in entries.iter().enumerate() {
-            list = list.child(self.record(index, r, i, selected.as_ref() == Some(r), cx));
+            let record = self.record(index, r, i, selected.as_ref() == Some(r), cx);
+            if r.is_activity() {
+                // Keep one scroll child per selectable row for keyboard navigation.
+                let mut header = col().flex_none().child(record).child(
+                    txt("Managed jobs", 12., SUB)
+                        .font_weight(FontWeight::MEDIUM)
+                        .px(px(11.))
+                        .pt(px(20.))
+                        .pb(px(6.)),
+                );
+                if let Some(group) = jobs
+                    && group.items.is_empty()
+                {
+                    let message = if group.note.is_some() {
+                        "Job list unavailable"
+                    } else {
+                        "No managed jobs reported"
+                    };
+                    header = header.child(txt(message, 13., TEXT).px(px(11.)).py(px(6.)));
+                }
+                list = list.child(header);
+            } else {
+                list = list.child(record);
+            }
         }
         let count = entries.len();
         let mut body = col()
@@ -253,6 +290,13 @@ impl Deck {
         let summary = if page == Page::Section(Tool::Fleet, 0) {
             let available = entries.iter().filter_map(|(_, i)| free(i)).sum::<u64>();
             format!("{count} machines · {available} confirmed free slots")
+        } else if let Some(group) = jobs {
+            let n = group.items.len();
+            if n == 0 && group.note.is_some() {
+                "Managed jobs unavailable".into()
+            } else {
+                format!("{n} managed job{}", if n == 1 { "" } else { "s" })
+            }
         } else if page == Page::Section(Tool::Fleet, 1) {
             format!("{count} group{}", if count == 1 { "" } else { "s" })
         } else {

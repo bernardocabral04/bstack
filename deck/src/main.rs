@@ -160,6 +160,8 @@ fn main() {
                     "groups",
                     "group-member",
                     "jobs",
+                    "managed-job",
+                    "jobs-empty",
                     "attention",
                     "search",
                     "detail",
