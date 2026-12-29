@@ -6,7 +6,7 @@ Use a three-column desktop window. The sidebar selects a section, the middle lis
 
 Start with Machines when Fleet is installed, otherwise use the first available tool. Preserve selections by tool, section and record key. Each list and its inspector scroll independently.
 
-In CPA Management, the pool owns the account list and local health. The same account can share quota readings across pools. Surface that relationship by name. Search resolves account names to pools and scoped alerts. Keep the pool heading visible during account inspection. An alert can link to several pools. Following a link selects the specified pool and expands the affected account if it still belongs to that pool.
+In CPA Management, the pool owns the account list and local health. The same account can share quota readings across pools. Surface that relationship by name. Use the ChatGPT and Claude marks alongside email addresses. Keep transient account IDs internal. Search resolves provider names and emails to pools and scoped alerts. Keep the pool heading visible during account inspection. An alert can link to several pools. Following a link selects the specified pool and expands the affected account if it still belongs to that pool.
 
 Keep unavailable capacity distinct from zero free slots. Never infer availability from an unknown machine identity or missing capacity. Show units alongside gauges and text alongside status colours.
 

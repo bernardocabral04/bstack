@@ -69,12 +69,21 @@ impl Deck {
                     .gap(px(9.))
                     .cursor_pointer()
                     .role(Role::Button)
-                    .aria_label(format!("{} · {}", member.title, member.status))
+                    .aria_label(format!(
+                        "{} · {} · {}",
+                        member.provider_name(),
+                        member.display_name(),
+                        member.status
+                    ))
                     .rounded(px(6.))
                     .py(px(4.))
                     .hover(|d| d.bg(rgb(ACTIVE)))
-                    .child(icon("Accounts", 19., SUB))
-                    .child(title(&member.title, 15.))
+                    .child(account_icon(member, 21., "Accounts", SUB))
+                    .child(
+                        txt(member.display_name(), 14., FG)
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
                     .child(spacer())
                     .child(
                         row()
@@ -172,9 +181,14 @@ impl Deck {
         let mut heading = col().gap(px(7.)).child(
             row()
                 .gap(px(12.))
-                .child(icon(r.page().name(), 26., if pool { BLUE } else { TEXT }))
+                .child(account_icon(
+                    item,
+                    26.,
+                    r.page().name(),
+                    if pool { BLUE } else { TEXT },
+                ))
                 .child(
-                    txt(&item.title, 23., FG)
+                    txt(item.display_name(), if alert { 18. } else { 23. }, FG)
                         .font_weight(FontWeight::SEMIBOLD)
                         .min_w_0(),
                 ),

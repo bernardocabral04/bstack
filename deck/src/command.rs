@@ -13,6 +13,10 @@ use std::{
 };
 
 pub trait Query: Sync {
+    fn inventory(&self, _pool: &str) -> Option<Value> {
+        None
+    }
+
     fn json(&self, args: &[&str]) -> Result<Value, Error>;
 }
 
@@ -113,8 +117,27 @@ impl Program {
 const CAP: u64 = 4 * 1024 * 1024;
 
 impl Query for Program {
+    fn inventory(&self, pool: &str) -> Option<Value> {
+        if self.tool != Tool::Cpa
+            || !pool.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || !pool
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return None;
+        }
+        let path = self
+            .path
+            .with_file_name(format!("cpa-inventory{}", env::consts::EXE_SUFFIX));
+        self.run(&path, &["--pool", pool, "--accounts"]).ok()
+    }
     fn json(&self, args: &[&str]) -> Result<Value, Error> {
-        let mut cmd = Command::new(&self.path);
+        self.run(&self.path, args)
+    }
+}
+impl Program {
+    fn run(&self, path: &Path, args: &[&str]) -> Result<Value, Error> {
+        let mut cmd = Command::new(path);
         let cwd = if self.tool == Tool::Home {
             self.workspace.clone()
         } else {

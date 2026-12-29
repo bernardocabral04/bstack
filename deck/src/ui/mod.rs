@@ -328,7 +328,9 @@ impl Deck {
                         Some(m.title.as_str()) == account
                             || (self.page == Page::Search
                                 && !self.query.is_empty()
-                                && m.title.to_lowercase().contains(&self.query.to_lowercase()))
+                                && m.display_name()
+                                    .to_lowercase()
+                                    .contains(&self.query.to_lowercase()))
                     })
                 })
                 .map(|m| m.key.clone())
@@ -382,7 +384,10 @@ impl Deck {
         {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                 if r.page() == Page::Section(Tool::Cpa, 1) {
-                    item.title.clone()
+                    let Some(name) = item.account.as_ref().and_then(|a| a.address.clone()) else {
+                        return;
+                    };
+                    name
                 } else {
                     item.key.clone()
                 },

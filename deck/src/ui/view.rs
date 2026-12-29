@@ -60,6 +60,25 @@ fn tint(i: &Item) -> u32 {
         Tone::Neutral => SUB,
     }
 }
+fn account_icon(item: &Item, size: f32, fallback: &str, color: u32) -> impl IntoElement {
+    use crate::model::Provider;
+    let Some(account) = &item.account else {
+        return icon(fallback, size, color).into_any_element();
+    };
+    let (data, tint): (&'static [u8], u32) = match account.provider {
+        Provider::ChatGpt => (include_bytes!("../../assets/providers/openai.svg"), FG),
+        Provider::Claude => (
+            include_bytes!("../../assets/providers/claude.svg"),
+            0xe48560,
+        ),
+    };
+    svg()
+        .data(data)
+        .size(px(size))
+        .text_color(rgb(tint))
+        .flex_none()
+        .into_any_element()
+}
 fn icon(name: &str, size: f32, c: u32) -> impl IntoElement {
     let path = match name {
         "Search" => r#"<circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>"#,

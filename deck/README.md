@@ -28,16 +28,16 @@ Use `sh scripts/package-macos.sh --debug` for a faster development build under `
 | --- | --- | --- |
 | Fleet | `fleet list --json`, `fleet status --json`, `fleet inspect NAME --json` | Machines, load, memory, job slots, disk, capacity limits, managed machine phases and jobs |
 | Agent Home | `agent-home capabilities` with optional `--context NAME`. Retries `capabilities resolve` on an argument error | Plugins, individual skills, enabling context and setup counts |
-| CPA Management | `cpa-status --alerts --json` | Shared quotas by account, reset times, pool health and alerts |
+| CPA Management | `cpa-status --alerts --json`, `cpa-inventory --pool NAME --accounts` | Account emails, shared quotas, reset times, pool health and alerts |
 
 Deck checks absolute PATH entries, then the user's `.local/bin`, plus `.agents/bin` for Agent Home. On macOS it also checks `/opt/homebrew/bin` and `/usr/local/bin`. With a system-only PATH, those user and Homebrew locations take priority so script interpreters work when launched from Finder. On Windows the commands must be available as `.exe` files. Only put trusted binaries in these directories.
 
 ## Find and inspect work
 
-- **Pools** opens with ⌘⇧P on Mac or Ctrl+Shift+P on Windows. Select a pool, then expand an account to see its quota reset times and unavailable readings. The account's health belongs to that pool. Shared memberships appear with the other pool names. An account with no reading still belongs to the pool. A quota record alone cannot create a membership.
+- **Pools** opens with ⌘⇧P on Mac or Ctrl+Shift+P on Windows. Select a pool to see ChatGPT and Claude accounts by email. Expand an account to see its quota reset times and unavailable readings. The account's health belongs to that pool. Shared memberships appear with the other pool names. An account with no reading still belongs to the pool. A quota record alone cannot create a membership.
 - **Alerts** and **Needs attention** show the affected pools for each account alert. Select a pool name to reveal the corresponding member when present. If the report omits the scope, Deck looks up current memberships. If no pool can be identified, the alert says “Pool unknown”.
 - **Machines** shows available slots for machines with verified readings and known limits. Choose **Available** to restrict the list to machines with free slots. The CPU gauge shows load divided by core count. Fleet still makes the admission decision when you submit work.
-- **Search** opens with ⌘K on Mac, Ctrl+K on Windows or /. An account name finds matching pools and associated alerts. Use arrows to preview results and Enter to jump to their section. Escape collapses an expanded member or leaves search.
+- **Search** opens with ⌘K on Mac, Ctrl+K on Windows or /. A provider name or email finds matching pools and associated alerts. Use arrows to preview results and Enter to jump to their section. Escape collapses an expanded member or leaves search.
 - **Sort** cycles through priority, name and original order. Machines favour free slots. Pools favour the lowest observed quota among their members. Reset times use UTC.
 
 Use Tab, Shift-Tab or 1–3 to switch installed tools, and ← or → for sections. ↑ and ↓, J and K, Home and End move through lists outside text entry. Use ⌘R on Mac, Ctrl+R on Windows or Refresh to update readings. When reads have finished, manual refresh also discovers newly installed tools. The menu bar or tray offers Show Deck, Refresh and Quit Deck. Closing the window quits the app.
@@ -48,7 +48,10 @@ Use Tab, Shift-Tab or 1–3 to switch installed tools, and ← or → for sectio
 - Fleet inspection can contact configured machines. To limit network traffic, each cycle probes at most the first 12 inventory entries in batches of four. Managed machines may also appear with their manager-reported phase. An offline or unverified reading is never shown as spare capacity.
 - CPA can contact its configured services. Deck uses quota records already deduplicated by CPA. It shows gauges only for observed readings. The lowest observed percentage drives quota warnings, with warnings at 20% and critical status at 5%. An account health warning takes precedence. Partial reports remain labelled.
 - Deck never submits jobs, changes configuration, or requests credentials. It invokes existing commands with closed standard input, respects their own authentication and discards error output. Individual reads allow 10 seconds for Fleet and Agent Home, 30 seconds for CPA, and up to 4 MiB of JSON. Generic errors replace failed readings. There is no local report cache on disk.
-- Tool identifiers and context names may reveal private details. Deck excludes raw command diagnostics, account addresses and target identifiers from its display model. Use **Demo** for screenshots.
+- Live views display account email addresses. When status masks addresses, Deck requests the pool inventory from the sibling CPA executable. Only one match by pool, provider and masked email can supply the full address. An ambiguous match or failed inventory leaves the address masked. Missing addresses appear as “Email unavailable”. Report-local numbers are never used to join separate command responses.
+- Deck keeps addresses in memory and excludes them from diagnostics. Copy email on an alert writes the displayed address to the system clipboard. Use **Demo** for screenshots and screen sharing. Its email addresses are fictional.
+
+The ChatGPT and Claude marks are bundled locally. See [provider icon credits](assets/providers/README.md).
 
 ## Verify
 

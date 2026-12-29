@@ -1,7 +1,7 @@
 use crate::{
     command::{Error, Query},
     model::{
-        Group, Item, Report,
+        Account, Group, Item, Provider, Report,
         Tone::{self, *},
         Tool,
     },
@@ -11,8 +11,7 @@ use time::{UtcDateTime, format_description::well_known::Rfc3339};
 
 const INVALID: &str = "The CLI returned an unsupported data format.";
 
-// Only short CLI identifiers and explicitly public measurements enter the model.
-// In particular an account's address, target ID and raw CLI diagnostics stay out.
+// General labels never accept addresses. CPA display names use a separate validated field.
 fn label(value: &str) -> String {
     if value.contains('@')
         || value.contains("://")
@@ -77,7 +76,7 @@ pub fn collect(tool: Tool, q: &dyn Query, context: Option<&str>) -> Report {
     match tool {
         Tool::Home => home(q, context),
         Tool::Fleet => fleet(q),
-        Tool::Cpa => cpa(&q.json(&["--alerts", "--json"]).map_err(Error::message)?),
+        Tool::Cpa => cpa(&q.json(&["--alerts", "--json"]).map_err(Error::message)?, q),
     }
 }
 
@@ -367,7 +366,65 @@ fn pool_member(id: &str, info: &Value, quota: Option<&Value>) -> Result<Item, &'
     Ok(item)
 }
 
-fn cpa(report: &Value) -> Report {
+// The two commands assign different transient numbers. Join only a unique
+// provider + masked address inside the same pool, never by ordinal or position.
+fn email_parts(address: &str) -> Option<(&str, &str)> {
+    let (local, domain) = address.split_once('@')?;
+    if address.len() > 254
+        || local.is_empty()
+        || local.len() > 64
+        || !domain.contains('.')
+        || !domain.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return None;
+    }
+    let valid = |c: u8| c.is_ascii_alphanumeric() || b"._%+-".contains(&c);
+    if local.bytes().all(valid)
+        || local
+            .strip_suffix('…')
+            .is_some_and(|s| s.len() == 1 && valid(s.as_bytes()[0]))
+    {
+        Some((local, domain))
+    } else {
+        None
+    }
+}
+
+fn display_account(
+    id: &str,
+    info: &Value,
+    pool: &str,
+    inventory: Option<&Value>,
+) -> Option<Account> {
+    let provider = Provider::from_id(id)?;
+    let address = info["email"].as_str().and_then(|email| {
+        let (local, domain) = email_parts(email)?;
+        if !local.ends_with('…') {
+            return Some(email.to_owned());
+        }
+        let mut matches = inventory
+            .and_then(|v| v["pools"][pool]["providers"][provider.key()].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|account| account["email"].as_str())
+            .filter(|candidate| {
+                email_parts(candidate).is_some_and(|(name, host)| {
+                    !name.contains('…')
+                        && name.as_bytes()[0] == local.as_bytes()[0]
+                        && host.eq_ignore_ascii_case(domain)
+                })
+            });
+        match (matches.next(), matches.next()) {
+            (Some(full), None) => Some(full.to_owned()),
+            _ => Some(email.to_owned()),
+        }
+    });
+    Some(Account { provider, address })
+}
+
+fn cpa(report: &Value, q: &dyn Query) -> Report {
     let mut pools = Group::new("Pools");
     let mut alerts = Group::new("Alerts");
     let pool_map = report["pools"].as_object().ok_or(INVALID)?;
@@ -390,8 +447,19 @@ fn cpa(report: &Value) -> Report {
             if partial { "Partial" } else { "Reported" },
             if partial { Alert } else { Neutral },
         );
+        let inventory = members
+            .values()
+            .any(|info| info["email"].as_str().is_some_and(|v| v.contains('…')))
+            .then(|| q.inventory(name))
+            .flatten();
         for (id, info) in members {
             let mut member = pool_member(id, info, quotas.get(id))?;
+            let unique = members.iter().all(|(other, entry)| {
+                other == id
+                    || Provider::from_id(other) != Provider::from_id(id)
+                    || entry["email"] != info["email"]
+            });
+            member.account = display_account(id, info, name, inventory.as_ref().filter(|_| unique));
             member.pools = pool_map
                 .iter()
                 .filter(|(other, data)| *other != name && data["accounts"].get(id).is_some())
@@ -492,6 +560,37 @@ fn cpa(report: &Value) -> Report {
             issue.key = format!("local:{:?}", (&issue.title, &issue.pools));
             alerts.items.push(issue);
         }
+    }
+    for issue in &mut alerts.items {
+        let Some(provider) = Provider::from_id(&issue.title) else {
+            continue;
+        };
+        let mut names = pools
+            .items
+            .iter()
+            .filter(|pool| issue.pools.contains(&pool.title))
+            .flat_map(|pool| &pool.members)
+            .filter(|m| m.title == issue.title)
+            .filter_map(|m| m.account.as_ref()?.address.as_ref())
+            .filter(|s| !s.contains('…'));
+        let address = names
+            .next()
+            .filter(|first| names.all(|next| next == *first))
+            .cloned()
+            .or_else(|| {
+                pools
+                    .items
+                    .iter()
+                    .filter(|pool| issue.pools.contains(&pool.title))
+                    .flat_map(|pool| &pool.members)
+                    .find(|m| m.title == issue.title)?
+                    .account
+                    .as_ref()?
+                    .address
+                    .clone()
+                    .filter(|s| s.contains('…'))
+            });
+        issue.account = Some(Account { provider, address });
     }
     Ok(vec![pools, alerts])
 }

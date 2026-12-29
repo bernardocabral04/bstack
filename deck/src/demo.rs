@@ -5,6 +5,19 @@ use serde_json::{Value, json};
 pub struct Demo;
 
 impl Query for Demo {
+    fn inventory(&self, pool: &str) -> Option<Value> {
+        let providers = match pool {
+            "Studio" => {
+                json!({"codex":[{"email":"alex@example.com"}],"claude":[{"email":"jules@example.org"}]})
+            }
+            "Sandbox" => {
+                json!({"codex":[{"email":"mia@example.net"},{"email":"alex@example.com"}]})
+            }
+            _ => return None,
+        };
+        Some(json!({"pools":{(pool):{"providers":providers}}}))
+    }
+
     fn json(&self, args: &[&str]) -> Result<Value, Error> {
         Ok(match args {
             ["list", "--json"] => json!({"version":1,"status":"ok","data":{"machines":{
@@ -38,8 +51,8 @@ impl Query for Demo {
                 "agents":{"engineering:reviewer":"studio","research:scout":"global"},
                 "mcps":{"docs":"global"}},"excluded":{"skills":{"notes:publish":"studio"}}}),
             ["--alerts", "--json"] => json!({
-                "pools":{"Studio":{"accounts":{"codex-1":{"status":"active"},"claude-1":{"status":"active"}},"issues":[]},
-                         "Sandbox":{"accounts":{"codex-1":{"status":"active"},"codex-2":{"status":"active"}},"issues":[]}},
+                "pools":{"Studio":{"accounts":{"codex-1":{"status":"active","email":"a…@example.com"},"claude-1":{"status":"active","email":"j…@example.org"}},"issues":[]},
+                         "Sandbox":{"accounts":{"codex-1":{"status":"active","email":"a…@example.com"},"codex-2":{"status":"active","email":"m…@example.net"}},"issues":[]}},
                 "quotas":{
                     "claude-1":{"pools":["Studio"],"windows":{"Weekly":{"remainingPercent":65.2,"state":"observed","resetAt":"2026-03-23T00:00:00Z"},"Session":{"remainingPercent":42.1,"state":"observed","resetAt":"2026-03-20T18:00:00Z"}}},
                     "codex-1":{"pools":["Studio","Sandbox"],"windows":{"Weekly":{"remainingPercent":18.8,"state":"observed","resetAt":"2026-03-23T00:00:00Z"}}},

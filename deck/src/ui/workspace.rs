@@ -120,13 +120,22 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
     }
     let mut text = format!(
         "{} {} {} {} {}",
-        category, item.title, item.subtitle, item.status, item.key
+        category,
+        item.display_name(),
+        item.subtitle,
+        item.status,
+        item.provider_name()
     );
     for (k, v) in &item.fields {
         text.push_str(&format!(" {k} {v}"));
     }
     for member in &item.members {
-        text.push_str(&format!(" {} {}", member.title, member.status));
+        text.push_str(&format!(
+            " {} {} {}",
+            member.provider_name(),
+            member.display_name(),
+            member.status
+        ));
     }
     for pool in &item.pools {
         text.push_str(&format!(" {pool}"));
@@ -171,7 +180,7 @@ pub(super) fn rows<'a>(
         }
     }
     match sort {
-        Sort::Name => result.sort_by_cached_key(|(_, i)| i.title.to_lowercase()),
+        Sort::Name => result.sort_by_cached_key(|(_, i)| i.display_name().to_lowercase()),
         Sort::Priority if page == Page::Section(Tool::Fleet, 0) => {
             result.sort_by_key(|(_, i)| std::cmp::Reverse(free(i)))
         }
@@ -190,7 +199,11 @@ pub(super) fn rows<'a>(
         Sort::Priority => result.sort_by_key(|(_, i)| severity(i)),
         Sort::Default if page == Page::Attention => result.sort_by_key(|(_, i)| severity(i)),
         Sort::Default if page == Page::Search && !query.is_empty() => {
-            result.sort_by_key(|(_, i)| !i.title.to_lowercase().contains(&query.to_lowercase()))
+            result.sort_by_key(|(_, i)| {
+                !i.display_name()
+                    .to_lowercase()
+                    .contains(&query.to_lowercase())
+            })
         }
         _ => {}
     }
@@ -292,7 +305,7 @@ mod tests {
     #[test]
     fn account_search_finds_its_pools_not_an_account_directory() {
         let panels = panels();
-        let hits = rows(&panels, Page::Search, "codex-1", Sort::Default);
+        let hits = rows(&panels, Page::Search, "alex@example.com", Sort::Default);
         assert_eq!(
             hits.iter()
                 .filter(|(r, _)| r.tool == Tool::Cpa && r.group == 0)

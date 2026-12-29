@@ -276,6 +276,18 @@ fn live_installed_tools() {
         let report = collect(tool, &program, None)
             .unwrap_or_else(|message| panic!("{} failed. {message}", tool.label()));
         assert!(!report.is_empty());
+        if tool == Tool::Cpa {
+            let accounts = report[0]
+                .items
+                .iter()
+                .flat_map(|p| &p.members)
+                .collect::<Vec<_>>();
+            let resolved = accounts
+                .iter()
+                .filter(|m| m.display_name().contains('@') && !m.display_name().contains('…'))
+                .count();
+            println!("Full email matches {resolved}/{}", accounts.len());
+        }
         for group in &report {
             for item in group
                 .items
@@ -298,4 +310,57 @@ fn live_installed_tools() {
         found += 1;
     }
     assert!(found > 0, "No supported commands found");
+}
+
+#[test]
+fn cpa_icons_addresses_and_alerts_use_the_same_membership() {
+    let groups = collect(Tool::Cpa, &Demo, None).unwrap();
+    let pool = groups[0]
+        .items
+        .iter()
+        .find(|p| p.title == "Studio")
+        .unwrap();
+    let claude = pool.members.iter().find(|m| m.key == "claude-1").unwrap();
+    assert_eq!(claude.provider_name(), "Claude");
+    assert_eq!(claude.display_name(), "jules@example.org");
+    let shared = groups[1]
+        .items
+        .iter()
+        .find(|m| m.title == "codex-1")
+        .unwrap();
+    assert_eq!(shared.provider_name(), "ChatGPT");
+    assert_eq!(shared.display_name(), "alex@example.com");
+    assert!(!format!("{groups:?}").contains('@'));
+}
+
+#[test]
+fn ambiguous_inventory_never_guesses_an_address_by_number() {
+    struct Ambiguous;
+    impl Query for Ambiguous {
+        fn json(&self, args: &[&str]) -> Result<Value, Error> {
+            Demo.json(args)
+        }
+        fn inventory(&self, pool: &str) -> Option<Value> {
+            if pool != "Studio" {
+                return None;
+            }
+            Some(json!({"pools":{"Studio":{"providers":{
+                "codex":[{"identity":1,"email":"avery@example.com"},{"identity":2,"email":"alex@example.com"}],
+                "claude":[{"email":"jules@example.org\nsecret"}]}}}}))
+        }
+    }
+    let report = collect(Tool::Cpa, &Ambiguous, None).unwrap();
+    assert!(
+        report[0]
+            .items
+            .iter()
+            .flat_map(|p| &p.members)
+            .all(|m| m.display_name().contains('…'))
+    );
+    assert!(
+        report[1]
+            .items
+            .iter()
+            .all(|i| i.display_name().contains('…'))
+    );
 }

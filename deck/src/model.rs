@@ -42,6 +42,51 @@ pub struct Gauge {
     pub tone: Tone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    ChatGpt,
+    Claude,
+}
+impl Provider {
+    pub fn from_id(id: &str) -> Option<Self> {
+        let (prefix, n) = id.split_once('-')?;
+        if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        match prefix {
+            "codex" => Some(Self::ChatGpt),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "codex",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+// Keep addresses out of diagnostics and UI identity keys.
+#[derive(Clone)]
+pub struct Account {
+    pub provider: Provider,
+    pub address: Option<String>,
+}
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct Item {
     pub key: String,
@@ -50,6 +95,7 @@ pub struct Item {
     pub status: String,
     pub tone: Tone,
     // Membership is owned by a pool. Keep other memberships and alert scopes explicit.
+    pub account: Option<Account>,
     pub members: Vec<Item>,
     pub pools: Vec<String>,
     pub slots: Option<(u64, u64)>,
@@ -58,6 +104,15 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn display_name(&self) -> &str {
+        match &self.account {
+            Some(a) => a.address.as_deref().unwrap_or("Email unavailable"),
+            None => &self.title,
+        }
+    }
+    pub fn provider_name(&self) -> &str {
+        self.account.as_ref().map_or("", |a| a.provider.label())
+    }
     pub fn new(
         title: impl Into<String>,
         subtitle: impl Into<String>,
@@ -71,6 +126,7 @@ impl Item {
             subtitle: subtitle.into(),
             status: status.into(),
             tone,
+            account: None,
             members: vec![],
             pools: vec![],
             slots: None,

@@ -13,6 +13,7 @@ work=$(mktemp -d "$out/.deck-bundle.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 contents="$work/Deck.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$work/Deck.iconset"
+cp assets/providers/LICENSE "$contents/Resources/LobeIcons-LICENSE.txt"
 cp "$out/deck" "$contents/MacOS/deck"
 for n in 16 32 128 256 512; do
     sips -z "$n" "$n" assets/Deck.png --out "$work/Deck.iconset/icon_${n}x${n}.png" >/dev/null

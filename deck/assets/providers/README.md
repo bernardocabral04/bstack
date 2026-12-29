@@ -1,0 +1,1 @@
+The OpenAI blossom and Claude mark are from [Lobe Icons](https://github.com/lobehub/lobe-icons), package `@lobehub/icons-static-svg` 1.107.0, under the adjacent MIT license. The viewport dimensions use 24 pixels in place of 1em for GPUI. The respective brands retain their trademarks.

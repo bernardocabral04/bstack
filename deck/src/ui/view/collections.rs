@@ -78,7 +78,11 @@ impl Deck {
             .id(("item", index))
             .role(Role::Button)
             .aria_selected(selected)
-            .aria_label(format!("{} {sub} {status}", item.title))
+            .aria_label(format!(
+                "{} {} {sub} {status}",
+                item.provider_name(),
+                item.display_name()
+            ))
             .px(px(11.))
             .gap(px(10.))
             .h(px(59.))
@@ -87,9 +91,10 @@ impl Deck {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(0x0866d4)))
             .when(!selected, |d| d.hover(|h| h.bg(rgb(0x303033))))
-            .child(icon(
-                label,
+            .child(account_icon(
+                item,
                 18.,
+                label,
                 if selected {
                     FG
                 } else if alarm {
@@ -102,7 +107,7 @@ impl Deck {
                 col()
                     .flex_1()
                     .gap(px(3.))
-                    .child(short(&item.title, 13.5, FG).font_weight(FontWeight::SEMIBOLD))
+                    .child(short(item.display_name(), 13.5, FG).font_weight(FontWeight::SEMIBOLD))
                     .child(
                         row()
                             .gap(px(5.))

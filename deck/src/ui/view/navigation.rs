@@ -142,29 +142,38 @@ impl Deck {
                     SUB,
                 )),
             ))
-            .when(selected.is_some(), |d| {
-                d.child(
-                    action(
-                        "copy",
-                        if self.copied {
-                            "Copied"
-                        } else if matches!(
-                            selected.as_ref().map(Row::page),
-                            Some(Page::Section(Tool::Cpa, 1))
-                        ) {
-                            "Copy account"
-                        } else {
-                            "Copy ID"
-                        },
+            .when(
+                selected.as_ref().is_some_and(|r| {
+                    r.page() != Page::Section(Tool::Cpa, 1)
+                        || self
+                            .item(r)
+                            .and_then(|i| i.account.as_ref()?.address.as_ref())
+                            .is_some()
+                }),
+                |d| {
+                    d.child(
+                        action(
+                            "copy",
+                            if self.copied {
+                                "Copied"
+                            } else if matches!(
+                                selected.as_ref().map(Row::page),
+                                Some(Page::Section(Tool::Cpa, 1))
+                            ) {
+                                "Copy email"
+                            } else {
+                                "Copy ID"
+                            },
+                        )
+                        .id("copy")
+                        .role(Role::Button)
+                        .aria_label("Copy identifier")
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(ACTIVE)))
+                        .on_click(cx.listener(|d, _, _, cx| d.copy(cx))),
                     )
-                    .id("copy")
-                    .role(Role::Button)
-                    .aria_label("Copy identifier")
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(ACTIVE)))
-                    .on_click(cx.listener(|d, _, _, cx| d.copy(cx))),
-                )
-            })
+                },
+            )
             .child(
                 action("refresh", if loading { "Reading…" } else { "" })
                     .id("refresh")
