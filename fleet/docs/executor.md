@@ -21,6 +21,21 @@ FLEET_EXECUTOR=native FLEET_EXECUTOR_INVENTORY=/caminho/inventario.json fleet gc
 
 A recusa por `AGENT_HOME_FLEET_BRIDGE` mantém-se nos dois modos.
 
+## Consultar trabalhos em curso
+
+O utilitário opcional [fleet-jobs](../scripts/fleet-jobs) lista os trabalhos do utilizador atual numa máquina do inventário. Instala-o apenas na máquina de consulta, ao lado de `~/.local/bin/fleet`. Requer Python 3 e o Fleet neste caminho em cada máquina.
+
+```sh
+install -m 700 scripts/fleet-jobs ~/.local/bin/fleet-jobs
+fleet-jobs NOME --json
+```
+
+Em macOS usa `ps` e `lsof`. Em Linux consulta os descritores do executor em `/proc` e os grupos `heavy-*.scope` ativos no systemd do utilizador. O acesso remoto envia a consulta por stdin ao Python com SSH sem interação, verificação de chave e sem encaminhamento do agente. A consulta verifica o nome, o ambiente e o anfitrião devolvidos pelo inventário de destino. Não requer serviços novos nem guarda histórico.
+
+A resposta de versão 1 contém `machine`, `host`, `environment` e até 64 entradas em `jobs`. Cada entrada indica o PID e tempo decorrido do processo principal, executável, origem, último nome da pasta e, quando identificáveis, o passo atual e uma ação de uma lista fixa. O formato de tempo segue `ps etime`. Os argumentos completos, o ambiente do processo e os caminhos completos ficam fora da resposta. O nome da pasta e os executáveis podem identificar o projeto.
+
+Esta leitura pode perder trabalhos breves ou sem prova de associação ao executor. Compara-a com `fleet inspect` e mantém os registos de `fleet status` separados. A contagem de vagas e a lista de processos são recolhidas em momentos diferentes.
+
 ## API Go
 
 A API de `internal/legacy` mantém-se: `Run(args, in, out, errOut) int`, `Handles`, `Commands`, `BridgeEnv` e `Executable`. Acrescenta:

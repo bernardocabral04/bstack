@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Read the current user's Fleet executor jobs. No changes or stored job history."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HOME = Path.home()
+FLEET = HOME / ".local/bin/fleet"
+SLOTS = [HOME / ".local/state" / base for base in ("fleet/executor", "agent-home")]
+SSH = ["/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=4",
+       "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes",
+       "-oControlMaster=no", "-oControlPath=none", "-oControlPersist=no"]
+LIMIT = 64
+
+
+def output(*args, data=b"", timeout=3):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=timeout).stdout.decode(errors="replace")
+
+
+def safe(value):
+    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,62}", value) and not value.startswith("sk-"):
+        return value
+    return None
+
+
+def processes():
+    # comm is the executable name, never the command line.
+    table = {}
+    raw = output("/bin/ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,etime=,comm=")
+    for line in raw.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit():
+            pid, parent, elapsed, program = fields
+            if re.fullmatch(r"(?:[0-9]+-)?(?:[0-9]+:)?[0-9]+:[0-9]+", elapsed):
+                table[int(pid)] = (int(parent), elapsed, Path(program).name)
+    return table
+
+
+def slot_owners(table, holders):
+    # A nested CLI (even "fleet inspect") can inherit its ancestor's descriptor.
+    # Only the outermost holder of each particular slot owns that job.
+    for pids in holders.values():
+        roots = set(pids)
+        for pid in pids:
+            ancestor = table[pid][0]
+            seen = set()
+            while ancestor in table and ancestor not in seen:
+                if ancestor in pids:
+                    roots.discard(pid)
+                    break
+                seen.add(ancestor)
+                ancestor = table[ancestor][0]
+        if len(roots) == 1:
+            yield roots.pop()
+
+
+def slot_parents(table):
+    candidates = {pid for pid, (_, _, name) in table.items() if name == "fleet"}
+    if not candidates:
+        return set()
+    paths = {str(f) for base in SLOTS for f in base.glob("slot-*")
+             if re.fullmatch("slot-[0-9]+", f.name)}
+    holders = {}
+    if sys.platform == "darwin":
+        if not paths:
+            return set()
+        try:
+            raw = output("/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(map(str, candidates)),
+                         "-Fpn", *sorted(paths))
+        except subprocess.CalledProcessError as error:
+            # lsof exits 1 if even one of the requested paths has no holder.
+            if error.returncode != 1:
+                raise
+            raw = error.stdout.decode(errors="replace")
+        pid = None
+        for line in raw.splitlines():
+            if re.fullmatch("p[0-9]+", line):
+                pid = int(line[1:])
+            if pid in candidates and line.startswith("n") and line[1:] in paths:
+                holders.setdefault(line[1:], set()).add(pid)
+    else:
+        for pid in candidates:
+            try:
+                for fd in Path(f"/proc/{pid}/fd").iterdir():
+                    try:
+                        path = os.readlink(fd)
+                    except OSError:
+                        continue
+                    if path in paths:
+                        holders.setdefault(path, set()).add(pid)
+            except OSError:
+                continue
+    return set(slot_owners(table, holders))
+
+
+def scopes(table):
+    # One row per systemd scope, even if a test runner has many children.
+    if not sys.platform.startswith("linux") or not Path("/usr/bin/systemctl").exists():
+        return
+    try:
+        units = output("/usr/bin/systemctl", "--user", "list-units", "--type=scope",
+                       "--state=running", "--plain", "--no-legend", "heavy-*")
+    except subprocess.CalledProcessError:
+        return
+    for line in units.splitlines()[:LIMIT]:
+        unit = line.split()[0]
+        if not re.fullmatch(r"heavy-[a-zA-Z0-9_-]+-[0-9]+\.scope", unit):
+            continue
+        try:
+            group = output("/usr/bin/systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value").strip()
+            if not group.endswith("/" + unit) or ".." in group.split("/"):
+                continue
+            members = set(map(int, (Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs").read_text().split()))
+            roots = [pid for pid in members if pid in table and table[pid][0] not in members]
+            if roots:
+                yield min(roots)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+
+
+def directory(pid):
+    try:
+        if sys.platform == "darwin":
+            lines = output("/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+            cwd = Path(next(line[1:] for line in lines.splitlines() if line.startswith("n/")))
+        else:
+            cwd = Path(os.readlink(f"/proc/{pid}/cwd"))
+        if cwd != HOME:
+            return safe(cwd.name)
+    except (OSError, StopIteration, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def describe(pid, table, source):
+    _, elapsed, name = table[pid]
+    step = pid
+    # Shell wrappers hold the slot while a step runs. Keep the root's PID and age.
+    for _ in range(4):
+        if table[step][2] not in {"sh", "bash", "zsh", "dash", "env"}:
+            break
+        children = [p for p, (parent, _, _) in table.items() if parent == step]
+        if len(children) != 1:
+            break
+        step = children[0]
+    program = safe(table[step][2]) or safe(name) or "Process"
+    action = None
+    if sys.platform.startswith("linux") and program in {"npm", "npx", "yarn", "pnpm", "bun", "bunx", "cargo", "go", "uv"}:
+        # Only known task verbs can leave the host. Never forward arbitrary arguments.
+        try:
+            with open(f"/proc/{step}/cmdline", "rb") as stream:
+                tokens = stream.read(192).split(b"\0")[1:-1]
+            if tokens[:1] == [b"run"]:
+                tokens = tokens[1:]
+            if tokens and tokens[0] in {b"test", b"build", b"check", b"lint", b"dev", b"start", b"clippy",
+                                         b"vitest", b"playwright", b"pytest", b"typecheck", b"tsc"}:
+                action = tokens[0].decode()
+        except OSError:
+            pass
+    return dict(pid=pid, program=safe(name) or "Process", step=program if step != pid else None,
+                action=action, directory=directory(step),
+                elapsed=elapsed, source=source)
+
+
+def running():
+    table = processes()
+    holders = slot_parents(table)
+    roots = {pid: "fleet" for pid, (parent, _, _) in table.items() if parent in holders}
+    for pid in scopes(table):
+        roots[pid] = "heavy"
+    return [describe(pid, table, roots[pid]) for pid in sorted(roots)[:LIMIT]]
+
+
+def inventory():
+    report = json.loads(output(FLEET, "list", "--json"))
+    if report["version"] != 1 or report["status"] != "ok":
+        raise ValueError()
+    return report["data"]
+
+
+def local(inv):
+    name = inv["local"]
+    spec = inv["machines"][name]
+    return dict(version=1, machine=name, environment=spec["environment"], host=spec["host"], jobs=running())
+
+
+def query(inv, name):
+    spec = inv["machines"][name]
+    if name == inv["local"]:
+        result = local(inv)
+    else:
+        dest = spec["ssh"]
+        if not re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*", dest):
+            raise ValueError()
+        # A fixed worker via stdin. No remote installation, shell interpolation or prompts.
+        result = json.loads(output(*SSH, "--", dest, "python3 -IB - --worker",
+                                   data=Path(__file__).read_bytes(), timeout=8))
+    if (result["version"] != 1 or result["machine"] != name or not spec["environment"]
+            or result["environment"] != spec["environment"] or result["host"] != spec["host"]):
+        raise ValueError()
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--worker"]:
+            reply = local(inventory())
+        elif len(sys.argv) == 3 and sys.argv[2] == "--json":
+            reply = query(inventory(), sys.argv[1])
+        else:
+            sys.exit("Usage: fleet-jobs MACHINE --json")
+        print(json.dumps(reply))
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        sys.exit("Fleet job details unavailable")
