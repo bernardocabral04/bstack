@@ -3,7 +3,6 @@ use crate::model::{Item, Tone, Tool};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page {
-    Overview,
     Attention,
     Search,
     Section(Tool, usize),
@@ -17,7 +16,6 @@ impl Page {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
             Self::Search => "Search",
             Self::Attention => "Needs attention",
             Self::Section(t, g) => sections(t).get(g).copied().unwrap_or(t.label()),
@@ -28,7 +26,7 @@ pub(super) fn sections(tool: Tool) -> &'static [&'static str] {
     match tool {
         Tool::Fleet => &["Machines", "Jobs"],
         Tool::Home => &["Plugins", "Skills", "Setup"],
-        Tool::Cpa => &["Accounts", "Pools", "Alerts"],
+        Tool::Cpa => &["Pools", "Alerts"],
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,8 +109,8 @@ fn needs_attention(row: &Row, item: &Item) -> bool {
             item.status.as_str(),
             "failed" | "blocked" | "error" | "uncertain"
         ),
-        (Tool::Cpa, 2) => true,
-        (Tool::Cpa, 1) => item.tone == Tone::Alert,
+        (Tool::Cpa, 1) => true,
+        (Tool::Cpa, 0) => item.tone == Tone::Alert,
         _ => false,
     }
 }
@@ -126,6 +124,12 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
     );
     for (k, v) in &item.fields {
         text.push_str(&format!(" {k} {v}"));
+    }
+    for member in &item.members {
+        text.push_str(&format!(" {} {}", member.title, member.status));
+    }
+    for pool in &item.pools {
+        text.push_str(&format!(" {pool}"));
     }
     let text = text.to_lowercase();
     query
@@ -166,29 +170,6 @@ pub(super) fn rows<'a>(
             }
         }
     }
-    if page == Page::Attention {
-        // The account and its corresponding quota alert describe one problem.
-        for p in panels.iter().filter(|p| p.tool == Tool::Cpa) {
-            if let Some(accounts) = p.groups.first() {
-                for a in &accounts.items {
-                    if severity(a) < 3
-                        && !result
-                            .iter()
-                            .any(|(r, i)| r.tool == Tool::Cpa && r.group == 2 && i.title == a.title)
-                    {
-                        result.push((
-                            Row {
-                                tool: p.tool,
-                                group: 0,
-                                key: a.key.clone(),
-                            },
-                            a,
-                        ));
-                    }
-                }
-            }
-        }
-    }
     match sort {
         Sort::Name => result.sort_by_cached_key(|(_, i)| i.title.to_lowercase()),
         Sort::Priority if page == Page::Section(Tool::Fleet, 0) => {
@@ -197,8 +178,9 @@ pub(super) fn rows<'a>(
         Sort::Priority if page == Page::Section(Tool::Cpa, 0) => {
             result.sort_by(|(_, a), (_, b)| {
                 let remaining = |i: &Item| {
-                    i.meters
+                    i.members
                         .iter()
+                        .flat_map(|m| &m.meters)
                         .map(|m| m.fraction)
                         .fold(f64::INFINITY, f64::min)
                 };
@@ -239,7 +221,7 @@ impl Deck {
         let item = self.item(row)?;
         let (group, name) = match (row.tool, row.group) {
             (Tool::Fleet, 1) | (Tool::Home, 1) => (0, &item.subtitle),
-            (Tool::Cpa, 2) => (0, &item.title),
+            (Tool::Cpa, 1) if item.pools.len() == 1 => (0, &item.pools[0]),
             _ => return None,
         };
         let row = Row {
@@ -308,6 +290,27 @@ mod tests {
         assert!(rows(&p[1..2], Page::Attention, "", Sort::Default).is_empty());
     }
     #[test]
+    fn account_search_finds_its_pools_not_an_account_directory() {
+        let panels = panels();
+        let hits = rows(&panels, Page::Search, "codex-1", Sort::Default);
+        assert_eq!(
+            hits.iter()
+                .filter(|(r, _)| r.tool == Tool::Cpa && r.group == 0)
+                .count(),
+            2
+        );
+        for page in [Page::Search, Page::Attention] {
+            for (r, i) in rows(&panels, page, "", Sort::Default) {
+                if r.tool == Tool::Cpa {
+                    assert!(
+                        r.group == 0 && !i.members.is_empty()
+                            || r.group == 1 && !i.pools.is_empty()
+                    )
+                }
+            }
+        }
+    }
+    #[test]
     fn search_and_quota_sort() {
         let p = panels();
         let list = rows(&p, Page::Search, "SKILLS engineering review", Sort::Default);
@@ -317,7 +320,7 @@ mod tests {
             rows(&p, Page::Section(Tool::Cpa, 0), "", Sort::Priority)[0]
                 .1
                 .title,
-            "codex-2"
+            "Sandbox"
         );
     }
 }

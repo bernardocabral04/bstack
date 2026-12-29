@@ -1,16 +1,18 @@
 # Deck desktop
 
-Start with the decisions that span tools. Overview compares machines, collects exceptions and shows recent jobs, account quotas and active plugins. A missing tool removes its sections. A failed read keeps its section and explains what went wrong. Sample data appears only in explicit demo modes.
+Use a three-column desktop window. The sidebar selects a section, the middle list keeps the selection visible and the inspector updates in place. On Mac the native window controls sit in the sidebar title area. Keep toolbar actions beside the selection. Only show installed tools. Sample data requires explicit demo mode.
 
 ## Interaction
 
-The sidebar always lands on a collection. A row opens its evidence, with a way back to the same collection. Search uses the same rows across tools. The identity of a selection is the tool, section and record key. A refresh can reorder a list without selecting the wrong record. A removed record closes the detail view.
+Start with Machines when Fleet is installed, otherwise use the first available tool. Preserve selections by tool, section and record key. Each list and its inspector scroll independently.
 
-Show confirmed free slots separately from CPU load and memory. Never infer a slot from an unavailable host or an unknown limit. Available only filters the machine comparison, leaving incidents and jobs visible. The table shows the lowest observed quota alongside the reset time of that window. Account health warnings take precedence.
+In CPA Management, the pool owns the account list and local health. The same account can share quota readings across pools. Surface that relationship by name. Search resolves account names to pools and scoped alerts. Keep the pool heading visible during account inspection. An alert can link to several pools. Following a link selects the specified pool and expands the affected account if it still belongs to that pool.
+
+Keep unavailable capacity distinct from zero free slots. Never infer availability from an unknown machine identity or missing capacity. Show units alongside gauges and text alongside status colours.
 
 ## Visual language
 
-A narrow graphite sidebar holds the navigation. The darker work surface uses horizontal alignment, quiet rules and system type. Short visual scales always have numeric labels. Colour communicates state, with a text equivalent. The folded D mark has one solid shape above a separate lower leaf. Use the same silhouette on the desktop, in the sidebar and in the system tray.
+Use a graphite sidebar, a system blue selection and neutral surfaces. Preserve the monochrome folded D mark in the Dock, sidebar and system tray.
 
 Edit `assets/mark.svg` and run `python3 scripts/brand.py` with librsvg's `rsvg-convert` on PATH. The bundled PNGs keep normal builds independent of graphics tools. Check the mark at menu-bar size as well as Dock size.
 

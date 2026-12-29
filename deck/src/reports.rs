@@ -331,22 +331,10 @@ fn health(info: &Value) -> String {
     }
 }
 
-fn cpa(report: &Value) -> Report {
-    let mut accounts = Group::new("Accounts");
-    let mut pools = Group::new("Pools");
-    let mut alerts = Group::new("Alerts");
-    let pool_map = report["pools"].as_object().ok_or(INVALID)?;
-    if report["incomplete"]
-        .as_array()
-        .is_some_and(|p| !p.is_empty())
-    {
-        for group in [&mut accounts, &mut pools, &mut alerts] {
-            group.note = Some("Partial report. Some pools did not return every reading.");
-        }
-    }
-    // CPA already merges shared identities by observation time. Do not sum pools.
-    for (id, account) in report["quotas"].as_object().ok_or(INVALID)? {
-        let mut item = Item::new(label(id), values(&account["pools"]), "No reading", Neutral);
+fn pool_member(id: &str, info: &Value, quota: Option<&Value>) -> Result<Item, &'static str> {
+    let state = health(info);
+    let mut item = Item::new(label(id), &state, "No reading", Neutral);
+    if let Some(account) = quota {
         let mut lowest = None::<f64>;
         for (window, measurement) in account["windows"].as_object().ok_or(INVALID)? {
             if measurement["state"] != "observed" {
@@ -371,21 +359,31 @@ fn cpa(report: &Value) -> Report {
             item.tone = quota_tone(lowest);
             item.status = format!("{lowest:.1}% left");
         }
-        for (name, pool) in pool_map {
-            if let Some(info) = pool["accounts"].get(id) {
-                let health = health(info);
-                if health != "active" {
-                    item.status = health.clone();
-                    item.tone = Alert;
-                }
-                item.field(label(name), health);
-            }
-        }
-        accounts.items.push(item);
     }
+    if state != "active" {
+        item.status = state;
+        item.tone = Alert;
+    }
+    Ok(item)
+}
+
+fn cpa(report: &Value) -> Report {
+    let mut pools = Group::new("Pools");
+    let mut alerts = Group::new("Alerts");
+    let pool_map = report["pools"].as_object().ok_or(INVALID)?;
+    let quotas = report["quotas"].as_object().ok_or(INVALID)?;
+    let incomplete = report["incomplete"].as_array();
+    if incomplete.is_some_and(|p| !p.is_empty()) {
+        for group in [&mut pools, &mut alerts] {
+            group.note = Some("Partial report. Some pools did not return every reading.");
+        }
+    }
+    // A shared quota is a single measurement, not evidence that the account
+    // belongs to a pool. The pool response owns both membership and health.
     for (name, pool) in pool_map {
         let members = pool["accounts"].as_object().ok_or(INVALID)?;
-        let partial = pool["issues"].as_array().is_some_and(|a| !a.is_empty());
+        let partial = pool["issues"].as_array().is_some_and(|v| !v.is_empty())
+            || incomplete.is_some_and(|v| v.iter().any(|id| id == name));
         let mut item = Item::new(
             label(name),
             count(members.len(), "account"),
@@ -393,7 +391,20 @@ fn cpa(report: &Value) -> Report {
             if partial { Alert } else { Neutral },
         );
         for (id, info) in members {
-            item.field(label(id), health(info));
+            let mut member = pool_member(id, info, quotas.get(id))?;
+            member.pools = pool_map
+                .iter()
+                .filter(|(other, data)| *other != name && data["accounts"].get(id).is_some())
+                .map(|(other, _)| label(other))
+                .collect();
+            if item.members.iter().any(|m| m.key == member.key) {
+                return Err(INVALID);
+            }
+            item.members.push(member);
+        }
+        // Never conflate pools whose labels would be identical after redaction.
+        if pools.items.iter().any(|other| other.key == item.key) {
+            return Err(INVALID);
         }
         pools.items.push(item);
     }
@@ -405,12 +416,27 @@ fn cpa(report: &Value) -> Report {
             label(level),
             status(level),
         );
-        if alert["pool"].is_string() {
-            item.field("Pool", text(&alert["pool"]));
+
+        let mut names = vec![];
+        if let Some(name) = alert["pool"].as_str() {
+            names.push(label(name));
         }
-        if alert["pools"].is_array() {
-            item.field("Pools", values(&alert["pools"]));
+        if let Some(list) = alert["pools"].as_array() {
+            names.extend(list.iter().filter_map(Value::as_str).map(label));
         }
+        if names.is_empty()
+            && let Some(account) = alert["account"].as_str()
+        {
+            names.extend(
+                pool_map
+                    .iter()
+                    .filter(|(_, p)| p["accounts"].get(account).is_some())
+                    .map(|(name, _)| label(name)),
+            );
+        }
+        names.sort();
+        names.dedup();
+        item.pools = names;
         for (id, key) in [
             ("window", "Window"),
             ("resetAt", "Reset"),
@@ -433,17 +459,41 @@ fn cpa(report: &Value) -> Report {
         if alert["tokenExpired"] == true {
             item.field("Access", "Expired");
         }
+
         item.key = format!(
-            "{}:{}:{}:{}:{}",
-            item.title,
-            item.subtitle,
-            text(&alert["window"]),
-            text(&alert["pool"]),
-            values(&alert["pools"])
+            "{:?}",
+            (
+                &item.title,
+                &item.subtitle,
+                text(&alert["window"]),
+                &item.pools
+            )
         );
         alerts.items.push(item);
     }
-    Ok(vec![accounts, pools, alerts])
+    // Keep warnings without a matching upstream alert scoped to their pool.
+    for pool in &pools.items {
+        for member in &pool.members {
+            if !matches!(member.tone, Alert | Bad) {
+                continue;
+            }
+            let kind = if member.subtitle == "active" {
+                "quota"
+            } else {
+                "health"
+            };
+            if alerts.items.iter().any(|a| {
+                a.title == member.title && a.subtitle == kind && a.pools.contains(&pool.title)
+            }) {
+                continue;
+            }
+            let mut issue = Item::new(&member.title, kind, &member.status, member.tone);
+            issue.pools.push(pool.title.clone());
+            issue.key = format!("local:{:?}", (&issue.title, &issue.pools));
+            alerts.items.push(issue);
+        }
+    }
+    Ok(vec![pools, alerts])
 }
 
 fn quota_tone(left: f64) -> Tone {

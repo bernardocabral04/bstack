@@ -28,7 +28,7 @@ impl Deck {
             .rounded(px(6.))
             .when(selected, |d| d.bg(rgb(ACTIVE)))
             .hover(|d| d.bg(rgb(ACTIVE)))
-            .child(icon(label, 16., if selected { FG } else { SUB }))
+            .child(icon(label, 16., if selected { FG } else { BLUE }))
             .child(
                 short(label, 13., if selected { FG } else { TEXT }).font_weight(FontWeight::MEDIUM),
             )
@@ -52,7 +52,6 @@ impl Deck {
             .pt(px(6.))
             .pb(px(if compact { 8. } else { 20. }))
             .child(self.link(Page::Search, 0, compact, cx))
-            .child(self.link(Page::Overview, 1, compact, cx))
             .child(self.link(Page::Attention, 2, compact, cx));
         for (i, p) in self.panels.iter().enumerate() {
             menu = menu.child(
@@ -80,29 +79,25 @@ impl Deck {
         };
         col()
             .bg(rgb(RAIL))
-            .w(px(208.))
+            .w(px(191.))
             .flex_none()
             .border_r_1()
             .border_color(rgb(LINE))
-            .child(
+            .child(draggable(
                 row()
-                    .id("home")
-                    .role(Role::Button)
-                    .aria_label("Deck overview")
-                    .cursor_pointer()
-                    .h(px(if compact { 52. } else { 62. }))
+                    .h(px(52.))
                     .flex_none()
-                    .px(px(19.))
-                    .gap(px(9.))
+                    .px(px(17.))
+                    .gap(px(7.))
+                    .child(spacer())
                     .child(
                         svg()
                             .data(include_bytes!("../../../assets/mark.svg"))
-                            .size(px(25.))
+                            .size(px(21.))
                             .text_color(rgb(FG)),
                     )
-                    .child(title("Deck", 18.))
-                    .on_click(cx.listener(|d, _, _, cx| d.go(Page::Overview, cx))),
-            )
+                    .child(title("Deck", 15.)),
+            ))
             .child(
                 col()
                     .id("sidebar")
@@ -124,76 +119,60 @@ impl Deck {
                     .child(short(status, 12., SUB)),
             )
     }
-    pub(super) fn bar(&self, cx: &mut Context<Self>) -> Div {
-        let page = self.page;
+    pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let selected = self.selected();
+        let tool = selected.as_ref().map(|r| r.tool);
+        let source = self.panels.iter().find(|p| Some(p.tool) == tool);
         let loading = self
             .panels
             .iter()
-            .any(|p| page.includes(p.tool) && p.loading);
-        let stamp = self
-            .panels
-            .iter()
-            .filter(|p| page.includes(p.tool))
-            .filter_map(|p| p.updated)
-            .map(|(_, t)| t)
-            .min();
-        let back = self.opened.is_some() || page == Page::Search;
+            .any(|p| self.page.includes(p.tool) && p.loading);
+        let stamp = source
+            .and_then(|p| p.updated)
+            .map(|(_, t)| format!("Updated {:02}:{:02} UTC", t.hour(), t.minute()));
         row()
             .h(px(52.))
             .flex_none()
-            .px(px(22.))
-            .gap(px(10.))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .when(back, |d| {
-                d.child(
-                    row()
-                        .id("back")
-                        .role(Role::Button)
-                        .aria_label("Go back")
-                        .cursor_pointer()
-                        .rounded(px(5.))
-                        .p(px(4.))
-                        .hover(|d| d.bg(rgb(ACTIVE)))
-                        .child(icon("back", 16., FG))
-                        .on_click(cx.listener(|d, _, _, cx| d.back(cx))),
-                )
-            })
-            .child(icon(page.name(), 16., SUB))
-            .when_some(
-                if let Page::Section(tool, _) = page {
-                    Some(tool)
-                } else {
-                    None
-                },
-                |d, tool| {
-                    d.child(short(tool.label(), 13., SUB))
-                        .child(icon("next", 12., SUB))
-                },
-            )
-            .child(title(page.name(), 13.))
-            .when_some(self.opened.as_ref().and_then(|r| self.item(r)), |d, i| {
-                d.child(icon("next", 12., SUB))
-                    .child(short(&i.title, 13., TEXT).max_w(px(190.)))
-            })
-            .child(spacer())
-            .when_some(stamp, |d, t| {
-                d.child(short(
-                    format!("Updated {:02}:{:02} UTC", t.hour(), t.minute()),
+            .px(px(15.))
+            .gap(px(7.))
+            .child(draggable(
+                row().h_full().flex_1().min_w_0().pl(px(8.)).child(short(
+                    stamp.unwrap_or_else(|| tool.map_or("Deck", Tool::label).into()),
                     12.,
                     SUB,
-                ))
-            })
-            .when(!self.options.demo, |d| {
+                )),
+            ))
+            .when(selected.is_some(), |d| {
                 d.child(
-                    button("refresh", if loading { "Refreshing" } else { "Refresh" })
-                        .id("refresh")
-                        .role(Role::Button)
-                        .aria_label("Refresh")
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(ACTIVE)))
-                        .on_click(cx.listener(|d, _, _, cx| d.reload(cx))),
+                    action(
+                        "copy",
+                        if self.copied {
+                            "Copied"
+                        } else if matches!(
+                            selected.as_ref().map(Row::page),
+                            Some(Page::Section(Tool::Cpa, 1))
+                        ) {
+                            "Copy account"
+                        } else {
+                            "Copy ID"
+                        },
+                    )
+                    .id("copy")
+                    .role(Role::Button)
+                    .aria_label("Copy identifier")
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(ACTIVE)))
+                    .on_click(cx.listener(|d, _, _, cx| d.copy(cx))),
                 )
             })
+            .child(
+                action("refresh", if loading { "Reading…" } else { "" })
+                    .id("refresh")
+                    .role(Role::Button)
+                    .aria_label("Refresh")
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(ACTIVE)))
+                    .on_click(cx.listener(|d, _, _, cx| d.reload(cx))),
+            )
     }
 }

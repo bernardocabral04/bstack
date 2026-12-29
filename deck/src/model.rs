@@ -49,6 +49,9 @@ pub struct Item {
     pub subtitle: String,
     pub status: String,
     pub tone: Tone,
+    // Membership is owned by a pool. Keep other memberships and alert scopes explicit.
+    pub members: Vec<Item>,
+    pub pools: Vec<String>,
     pub slots: Option<(u64, u64)>,
     pub meters: Vec<Gauge>,
     pub fields: Vec<(String, String)>,
@@ -68,6 +71,8 @@ impl Item {
             subtitle: subtitle.into(),
             status: status.into(),
             tone,
+            members: vec![],
+            pools: vec![],
             slots: None,
             meters: vec![],
             fields: vec![],

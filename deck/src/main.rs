@@ -17,7 +17,7 @@ use model::Tool;
 use std::{env, path::PathBuf};
 use ui::Deck;
 
-actions!(deck, [Quit, Refresh]);
+actions!(deck, [Quit, Refresh, Find, ShowPools]);
 
 #[derive(Default)]
 struct Options {
@@ -94,15 +94,37 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new(quit, Quit, None),
                 KeyBinding::new(refresh, Refresh, None),
+                KeyBinding::new(
+                    if cfg!(target_os = "macos") {
+                        "cmd-k"
+                    } else {
+                        "ctrl-k"
+                    },
+                    Find,
+                    None,
+                ),
+                KeyBinding::new(
+                    if cfg!(target_os = "macos") {
+                        "cmd-shift-p"
+                    } else {
+                        "ctrl-shift-p"
+                    },
+                    ShowPools,
+                    None,
+                ),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus([Menu::new("Deck").items([
-                MenuItem::action("Refresh", Refresh),
-                MenuItem::separator(),
-                MenuItem::action("Quit Deck", Quit),
-            ])]);
+            cx.set_menus([
+                Menu::new("Deck").items([MenuItem::action("Quit Deck", Quit)]),
+                Menu::new("View").items([
+                    MenuItem::action("Search", Find),
+                    MenuItem::action("Show Pools", ShowPools),
+                    MenuItem::separator(),
+                    MenuItem::action("Refresh", Refresh),
+                ]),
+            ]);
             let minimum = size(px(880.), px(560.));
-            let initial = size(px(1140.), px(780.));
+            let initial = size(px(1080.), px(704.));
             #[cfg(feature = "visual-check")]
             let initial = if capture.is_some() && env::var_os("DECK_CAPTURE_MINIMUM").is_some() {
                 minimum
@@ -116,7 +138,9 @@ fn main() {
                     window_min_size: Some(minimum),
                     titlebar: Some(TitlebarOptions {
                         title: Some("BStack Deck".into()),
-                        ..Default::default()
+                        appears_transparent: cfg!(target_os = "macos"),
+                        traffic_light_position: cfg!(target_os = "macos")
+                            .then_some(gpui::point(px(18.), px(19.))),
                     }),
                     ..Default::default()
                 },
@@ -131,12 +155,16 @@ fn main() {
                 // An occluded macOS window can skip frames indefinitely. Draw each
                 // test state explicitly before checking layout or capturing pixels.
                 for name in [
-                    "overview",
+                    "machines",
                     "available",
                     "attention",
                     "search",
                     "detail",
                     "return",
+                    "pool",
+                    "member",
+                    "alerts",
+                    "linked-pool",
                 ] {
                     handle
                         .update(cx, |deck, window, cx| deck.demo_page(name, window, cx))

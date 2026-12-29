@@ -1,121 +1,261 @@
 use super::*;
 
-impl Deck {
-    pub(super) fn detail_page(&self, r: &Row, item: &Item, cx: &mut Context<Self>) -> Div {
-        let mut content = col()
-            .flex_none()
-            .px(px(PAD))
-            .py(px(28.))
-            .gap(px(20.))
+fn state(item: &Item) -> Div {
+    row()
+        .gap(px(7.))
+        .child(dot(tint(item)))
+        .child(short(&item.status, 12.5, TEXT))
+}
+fn fields(i: &Item) -> Div {
+    col().children(i.fields.iter().map(|(k, v)| {
+        row()
+            .gap(px(12.))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(txt(k, 13., SUB).flex_1().min_w_0())
+            .child(txt(v, 13., FG).min_w_0().max_w(relative(0.65)).text_right())
+    }))
+}
+fn meters(i: &Item) -> Div {
+    col().gap(px(16.)).children(i.meters.iter().map(|m| {
+        let color = match m.tone {
+            Tone::Alert => WARN,
+            Tone::Bad => BAD,
+            Tone::Neutral => BLUE,
+            Tone::Good => GOOD,
+        };
+        let window = m.label.strip_suffix(" remaining");
+        let mut gauge = col()
+            .gap(px(7.))
             .child(
                 row()
-                    .gap(px(9.))
-                    .child(icon(r.page().name(), 17., SUB))
-                    .child(short(
-                        format!("{}   /   {}", r.tool.label(), r.page().name()),
-                        13.,
-                        SUB,
-                    ))
+                    .gap(px(10.))
+                    .child(short(window.unwrap_or(&m.label), 13., TEXT))
                     .child(spacer())
-                    .child(
-                        button(
-                            "copy",
-                            if self.copied {
-                                "Copied"
-                            } else if r.page() == Page::Section(Tool::Cpa, 2) {
-                                "Copy account"
-                            } else {
-                                "Copy ID"
-                            },
-                        )
-                        .id("copy")
-                        .cursor_pointer()
-                        .role(Role::Button)
-                        .aria_label("Copy identifier")
-                        .hover(|d| d.bg(rgb(ACTIVE)))
-                        .on_click(cx.listener(|d, _, _, cx| d.copy(cx))),
-                    ),
+                    .child(title(&m.value, 13.)),
             )
             .child(
-                col()
-                    .gap(px(6.))
-                    .child(txt(&item.title, 24., FG).font_weight(FontWeight::SEMIBOLD))
-                    .child(row().gap(px(16.)).child(status(item)).child(short(
-                        &item.subtitle,
-                        13.,
-                        SUB,
-                    ))),
-            );
-        if !item.meters.is_empty() {
-            let mut meters = frame()
-                .bg(rgb(SURFACE))
-                .px(px(20.))
-                .py(px(19.))
-                .gap(px(18.));
-            for m in &item.meters {
-                let color = match m.tone {
-                    Tone::Alert => WARN,
-                    Tone::Bad => BAD,
-                    Tone::Neutral => 0xb3b6c1,
-                    Tone::Good => GOOD,
-                };
-                meters = meters.child(
-                    col()
-                        .gap(px(8.))
-                        .child(
-                            row()
-                                .child(short(&m.label, 13., TEXT))
-                                .child(spacer())
-                                .child(short(&m.value, 13., FG)),
-                        )
-                        .child(
-                            div().h(px(5.)).rounded_full().bg(rgb(0x303136)).child(
-                                div()
-                                    .w(relative(m.fraction as f32))
-                                    .h_full()
-                                    .bg(rgb(color))
-                                    .rounded_full(),
-                            ),
-                        ),
-                );
-            }
-            content = content.child(meters);
-        }
-        if let Some(target) = self.related(r) {
-            let text = format!("Open {}", target.key.chars().take(40).collect::<String>());
-            content = content.child(
-                row().child(
-                    button("arrow", text)
-                        .id("related")
-                        .cursor_pointer()
-                        .role(Role::Button)
-                        .aria_label("Open related record")
-                        .hover(|d| d.bg(rgb(ACTIVE)))
-                        .on_click(cx.listener(move |d, _, _, cx| {
-                            d.go(target.page(), cx);
-                            d.open(target.clone(), cx)
-                        })),
+                div().h(px(6.)).rounded_full().bg(rgb(0x424245)).child(
+                    div()
+                        .w(relative(m.fraction as f32))
+                        .h_full()
+                        .bg(rgb(color))
+                        .rounded_full(),
                 ),
             );
+        if let Some(name) = window {
+            let reset = field(i, &format!("{name} reset"));
+            if reset != "—" && reset != "Unavailable" {
+                gauge = gauge.child(short(format!("Resets {reset}"), 11.5, SUB));
+            }
         }
-        let fields = col().children(item.fields.iter().map(|(k, v)| {
+        gauge
+    }))
+}
+impl Deck {
+    fn account(&self, index: usize, member: &Item, cx: &mut Context<Self>) -> Div {
+        let key = member.key.clone();
+        let expanded = self.expanded.as_ref() == Some(&key);
+        let mut account = col()
+            .flex_none()
+            .gap(px(14.))
+            .py(px(18.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .id(("member", index))
+                    .gap(px(9.))
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(format!("{} · {}", member.title, member.status))
+                    .rounded(px(6.))
+                    .py(px(4.))
+                    .hover(|d| d.bg(rgb(ACTIVE)))
+                    .child(icon("Accounts", 19., SUB))
+                    .child(title(&member.title, 15.))
+                    .child(spacer())
+                    .child(
+                        row()
+                            .gap(px(7.))
+                            .child(dot(if member.subtitle == "active" {
+                                GOOD
+                            } else {
+                                WARN
+                            }))
+                            .child(short(&member.subtitle, 12., TEXT)),
+                    )
+                    .child(icon(if expanded { "down" } else { "next" }, 15., SUB))
+                    .on_click(cx.listener(move |d, _, _, cx| d.toggle_member(&key, cx))),
+            );
+        if !member.pools.is_empty() {
+            account = account.child(txt(
+                format!("Shared with {}", member.pools.join(", ")),
+                12.,
+                SUB,
+            ));
+        }
+        if expanded {
+            account = account.child(meters(member));
+            if member.fields.is_empty() && member.meters.is_empty() {
+                account = account.child(txt("Quota unavailable", 12., SUB));
+            }
+            for (k, v) in member.fields.iter().filter(|(k, _)| !k.ends_with(" reset")) {
+                account = account.child(
+                    row()
+                        .gap(px(7.))
+                        .child(short(k, 12., SUB))
+                        .child(short(v, 12., TEXT)),
+                );
+            }
+        } else if !member.meters.is_empty() {
+            account = account.child(
+                row()
+                    .gap(px(22.))
+                    .children(member.meters.iter().take(2).map(|m| {
+                        let color = match m.tone {
+                            Tone::Alert => WARN,
+                            Tone::Bad => BAD,
+                            _ => GOOD,
+                        };
+                        col()
+                            .flex_1()
+                            .gap(px(6.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(short(m.label.trim_end_matches(" remaining"), 12., SUB))
+                                    .child(spacer())
+                                    .child(short(&m.value, 12., TEXT)),
+                            )
+                            .child(
+                                div().h(px(5.)).rounded_full().bg(rgb(0x414145)).child(
+                                    div()
+                                        .w(relative(m.fraction as f32))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(color)),
+                                ),
+                            )
+                    })),
+            );
+        } else {
+            account = account.child(txt("Quota unavailable", 12., SUB));
+        }
+        account
+    }
+    fn jump(
+        &self,
+        target: Row,
+        text: String,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        row()
+            .id(("jump", index))
+            .role(Role::Button)
+            .aria_label(text.clone())
+            .cursor_pointer()
+            .gap(px(8.))
+            .h(px(32.))
+            .rounded(px(6.))
+            .hover(|d| d.bg(rgb(ACTIVE)))
+            .child(icon(target.page().name(), 16., BLUE))
+            .child(short(text, 13., BLUE))
+            .child(icon("next", 14., BLUE))
+            .on_click(cx.listener(move |d, _, _, cx| d.follow(target.clone(), cx)))
+    }
+    pub(super) fn inspector(&self, r: &Row, item: &Item, cx: &mut Context<Self>) -> Div {
+        let pool = r.page() == Page::Section(Tool::Cpa, 0);
+        let alert = r.page() == Page::Section(Tool::Cpa, 1);
+        let mut heading = col().gap(px(7.)).child(
             row()
-                .gap(px(16.))
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .py(px(12.))
-                .child(txt(k, 13., SUB).flex_1().min_w_0())
-                .child(txt(v, 13., FG).min_w_0().text_right().max_w(relative(0.65)))
-        }));
-        content = content.child(fields);
-        col().flex_1().min_h_0().child(
-            col()
-                .id("details")
+                .gap(px(12.))
+                .child(icon(r.page().name(), 26., if pool { BLUE } else { TEXT }))
+                .child(
+                    txt(&item.title, 23., FG)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .min_w_0(),
+                ),
+        );
+        if pool {
+            heading = heading.child(
+                row()
+                    .gap(px(10.))
+                    .child(txt(format!("Pool · {}", item.subtitle), 13., SUB))
+                    .when(item.tone == Tone::Alert, |d| d.child(state(item))),
+            );
+        } else {
+            heading = heading.child(row().gap(px(12.)).child(state(item)).child(short(
+                &item.subtitle,
+                13.,
+                SUB,
+            )));
+        }
+        let mut body = col()
+            .px(px(PAD))
+            .pt(px(12.))
+            .pb(px(32.))
+            .flex_none()
+            .gap(px(22.))
+            .child(heading);
+        if pool {
+            let mut members = col()
+                .id("members")
+                .px(px(PAD))
+                .pb(px(32.))
+                .min_h_0()
+                .flex_1()
                 .track_scroll(&self.detail)
+                .overflow_y_scroll();
+            if item.members.is_empty() {
+                members = members.child(empty("No accounts reported for this pool."));
+            }
+            for (idx, member) in item.members.iter().enumerate() {
+                members = members.child(self.account(idx, member, cx));
+            }
+            return col()
                 .flex_1()
                 .min_h_0()
+                .child(body.pb(px(16.)))
+                .child(members);
+        }
+        {
+            if alert {
+                let mut links = col().gap(px(4.)).child(title("Affected pools", 13.));
+                if item.pools.is_empty() {
+                    links = links.child(txt("Pool unknown", 13., SUB));
+                }
+                for (idx, name) in item.pools.iter().enumerate() {
+                    let target = Row {
+                        tool: Tool::Cpa,
+                        group: 0,
+                        key: name.clone(),
+                    };
+                    if self.item(&target).is_some() {
+                        links = links.child(self.jump(target, name.clone(), idx, cx));
+                    } else {
+                        links = links.child(txt(name, 13., TEXT));
+                    }
+                }
+                body = body.child(links);
+            } else if let Some(target) = self.related(r) {
+                body = body.child(self.jump(target.clone(), format!("Open {}", target.key), 0, cx));
+            }
+            if !item.meters.is_empty() {
+                body = body.child(meters(item));
+            }
+            body = body.child(fields(item));
+        }
+        col().flex_1().min_h_0().child(
+            col()
+                .id("inspector")
+                .flex_1()
+                .min_h_0()
+                .track_scroll(&self.detail)
                 .overflow_y_scroll()
-                .child(content),
+                .child(body),
         )
     }
 }

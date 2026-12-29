@@ -54,7 +54,7 @@ pub struct Deck {
     query: String,
     sort: Sort,
     cursor: Option<Row>,
-    opened: Option<Row>,
+    expanded: Option<String>,
     available_only: bool,
     copied: bool,
     nav: ScrollHandle,
@@ -71,12 +71,12 @@ impl Deck {
         let mut deck = Self {
             options,
             panels: vec![],
-            page: Page::Overview,
-            previous: Page::Overview,
+            page: Page::Section(Tool::Fleet, 0),
+            previous: Page::Attention,
             query: String::new(),
             sort: Sort::Default,
             cursor: None,
-            opened: None,
+            expanded: None,
             available_only: false,
             copied: false,
             nav: ScrollHandle::new(),
@@ -86,6 +86,10 @@ impl Deck {
             tray: None,
         };
         deck.reload(cx);
+        // Populate the cross-tool inbox and search once at launch.
+        for index in 0..deck.panels.len() {
+            deck.read(index, cx);
+        }
         {
             let (send, events) = async_channel::bounded(8);
             deck.tray = tray::setup(send).ok();
@@ -160,12 +164,16 @@ impl Deck {
         if let Page::Section(tool, _) = self.page
             && !self.panels.iter().any(|p| p.tool == tool)
         {
-            self.go(Page::Overview, cx);
+            if self.panels.is_empty() {
+                self.page = Page::Attention;
+            } else {
+                self.select_tool(0, cx);
+            }
         }
         if let Page::Section(tool, _) = self.previous
             && !self.panels.iter().any(|p| p.tool == tool)
         {
-            self.previous = Page::Overview;
+            self.previous = Page::Attention;
         }
         self.reconcile();
         self.refresh(cx);
@@ -230,11 +238,12 @@ impl Deck {
         self.page = page;
         self.query.clear();
         self.sort = Sort::Default;
-        self.opened = None;
+        self.expanded = None;
         self.cursor = None;
         self.copied = false;
         self.list = ScrollHandle::new();
         self.detail = ScrollHandle::new();
+        self.reconcile();
         for index in 0..self.panels.len() {
             let p = &self.panels[index];
             if page.includes(p.tool)
@@ -248,13 +257,40 @@ impl Deck {
     }
 
     fn reconcile(&mut self) {
-        if self.opened.as_ref().is_some_and(|r| self.item(r).is_none()) {
-            self.opened = None;
+        let selection = self.selected();
+        if self.cursor != selection {
+            self.cursor = selection;
+            self.detail = ScrollHandle::new();
+            self.expanded = None;
         }
-        if self.cursor.as_ref().is_some_and(|r| self.item(r).is_none()) {
-            self.cursor = None;
+        if let Some(key) = &self.expanded
+            && !self
+                .cursor
+                .as_ref()
+                .and_then(|r| self.item(r))
+                .is_some_and(|p| p.members.iter().any(|m| &m.key == key))
+        {
+            self.expanded = None;
         }
         self.copied = false;
+    }
+
+    fn selected(&self) -> Option<Row> {
+        let rows = self.entries(self.page);
+        self.cursor
+            .as_ref()
+            .filter(|r| rows.iter().any(|(v, _)| v == *r))
+            .cloned()
+            .or_else(|| rows.first().map(|(r, _)| r.clone()))
+    }
+    fn toggle_member(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.cursor = self.selected();
+        self.expanded = if self.expanded.as_deref() == Some(key) {
+            None
+        } else {
+            Some(key.to_string())
+        };
+        cx.notify();
     }
 
     pub fn select_tool(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -272,26 +308,56 @@ impl Deck {
             return;
         };
         self.cursor = Some(r);
+        self.expanded = None;
+        self.copied = false;
+        self.detail = ScrollHandle::new();
         self.list.scroll_to_item(index);
         cx.notify();
     }
-
-    fn open(&mut self, row: Row, cx: &mut Context<Self>) {
-        if self.item(&row).is_none() {
-            return;
+    fn follow(&mut self, row: Row, cx: &mut Context<Self>) {
+        let member = if row.page() == Page::Section(Tool::Cpa, 0) {
+            let from = self.selected();
+            let account = from
+                .as_ref()
+                .filter(|r| r.page() == Page::Section(Tool::Cpa, 1))
+                .and_then(|r| self.item(r))
+                .map(|a| a.title.as_str());
+            self.item(&row)
+                .and_then(|pool| {
+                    pool.members.iter().find(|m| {
+                        Some(m.title.as_str()) == account
+                            || (self.page == Page::Search
+                                && !self.query.is_empty()
+                                && m.title.to_lowercase().contains(&self.query.to_lowercase()))
+                    })
+                })
+                .map(|m| m.key.clone())
+        } else {
+            None
+        };
+        if row.page() == Page::Section(Tool::Fleet, 0) {
+            self.available_only = false;
         }
-        self.opened = Some(row.clone());
-        self.cursor = Some(row);
-        self.copied = false;
-        self.detail = ScrollHandle::new();
-        cx.notify();
+        self.go(row.page(), cx);
+        if let Some(index) = self.entries(self.page).iter().position(|(r, _)| r == &row) {
+            self.focus_row(index, cx);
+            if let Some(key) = member {
+                if let Some(index) = self
+                    .item(&row)
+                    .and_then(|p| p.members.iter().position(|m| m.key == key))
+                {
+                    self.detail.scroll_to_item(index);
+                }
+                self.expanded = Some(key);
+            }
+        }
     }
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.opened.take().is_none() {
+        if self.expanded.take().is_none() {
             if self.page == Page::Search {
                 self.go(self.previous, cx)
             } else {
-                self.go(Page::Overview, cx)
+                self.select_tool(0, cx)
             }
         }
         cx.notify();
@@ -303,16 +369,19 @@ impl Deck {
                 .take(120usize.saturating_sub(self.query.chars().count())),
         );
         self.cursor = None;
+        self.expanded = None;
+        self.copied = false;
+        self.detail = ScrollHandle::new();
         self.list.set_offset(Default::default());
         self.focus_row(0, cx);
         cx.notify();
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some(r) = &self.opened
+        if let Some(r) = &self.selected()
             && let Some(item) = self.item(r)
         {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                if r.page() == Page::Section(Tool::Cpa, 2) {
+                if r.page() == Page::Section(Tool::Cpa, 1) {
                     item.title.clone()
                 } else {
                     item.key.clone()
@@ -325,12 +394,18 @@ impl Deck {
     fn toggle_available(&mut self, cx: &mut Context<Self>) {
         self.available_only = !self.available_only;
         self.cursor = None;
+        self.expanded = None;
+        self.copied = false;
+        self.detail = ScrollHandle::new();
         self.list.set_offset(Default::default());
         cx.notify();
     }
     fn sort_next(&mut self, cx: &mut Context<Self>) {
         self.sort = self.sort.next();
         self.cursor = None;
+        self.expanded = None;
+        self.copied = false;
+        self.detail = ScrollHandle::new();
         self.list.set_offset(Default::default());
         cx.notify();
     }
@@ -346,7 +421,7 @@ impl Deck {
     }
     pub fn demo_page(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match name {
-            "overview" => self.go(Page::Overview, cx),
+            "machines" => self.select_tool(0, cx),
             "available" => {
                 self.toggle_available(cx);
                 let machines = self.entries(Page::Section(Tool::Fleet, 0));
@@ -378,26 +453,43 @@ impl Deck {
                 assert!(self.cursor.is_some());
             }
             "detail" => {
-                self.key(
-                    &KeyDownEvent {
-                        keystroke: gpui::Keystroke::parse("enter").unwrap(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    },
-                    window,
-                    cx,
-                );
-                assert_eq!(
-                    self.related(self.opened.as_ref().unwrap()).unwrap().key,
-                    "engineering"
-                );
-                assert!(self.opened.is_some());
+                let r = self.selected().unwrap();
+                assert_eq!(self.related(&r).unwrap().key, "engineering");
+                assert_eq!(self.query, "review");
             }
             "return" => {
                 self.back(cx);
-                assert_eq!(self.query, "review");
-                self.back(cx);
                 assert_eq!(self.page, Page::Attention);
+            }
+            "pool" | "member" => {
+                self.select_tool(2, cx);
+                let idx = self
+                    .entries(self.page)
+                    .iter()
+                    .position(|(_, p)| p.title == "Studio")
+                    .unwrap();
+                self.focus_row(idx, cx);
+                let p = self.item(&self.selected().unwrap()).unwrap();
+                assert_eq!(p.members.len(), 2);
+                assert!(!p.members.iter().any(|m| m.title == "codex-2"));
+                if name == "member" {
+                    self.toggle_member("claude-1", cx);
+                    assert!(self.expanded.is_some());
+                }
+            }
+            "linked-pool" => {
+                let target = Row {
+                    tool: Tool::Cpa,
+                    group: 0,
+                    key: "Sandbox".into(),
+                };
+                self.follow(target, cx);
+                assert_eq!(self.expanded.as_deref(), Some("codex-1"));
+            }
+            "alerts" => {
+                self.go(Page::Section(Tool::Cpa, 1), cx);
+                self.focus_row(1, cx);
+                assert_eq!(self.item(&self.selected().unwrap()).unwrap().pools.len(), 2);
             }
             _ => unreachable!(),
         }
@@ -411,12 +503,8 @@ impl Deck {
             self.back(cx);
         } else if cmd && key == "k" || key == "/" && self.page != Page::Search {
             self.go(Page::Search, cx);
-        } else if self.opened.is_some() {
-            if cmd && key == "c" {
-                self.copy(cx)
-            } else {
-                return;
-            }
+        } else if cmd && key == "c" {
+            self.copy(cx)
         } else if self.page == Page::Search
             && !matches!(key, "up" | "down" | "enter" | "home" | "end")
         {
@@ -438,7 +526,7 @@ impl Deck {
             }
         } else if !cmd {
             match key {
-                "0" => self.go(Page::Overview, cx),
+                "0" => self.select_tool(0, cx),
                 "r" => self.reload(cx),
                 "1" | "2" | "3" => self.select_tool(key.parse::<usize>().unwrap() - 1, cx),
                 "tab" if !self.panels.is_empty() => {
@@ -472,9 +560,7 @@ impl Deck {
                         );
                     }
                 }
-                "up" | "k" | "down" | "j" | "home" | "end" | "enter"
-                    if self.page != Page::Overview =>
-                {
+                "up" | "k" | "down" | "j" | "home" | "end" | "enter" => {
                     let rows = self.entries(self.page);
                     let Some(last) = rows.len().checked_sub(1) else {
                         return;
@@ -483,13 +569,21 @@ impl Deck {
                         .iter()
                         .position(|(r, _)| Some(r) == self.cursor.as_ref());
                     if key == "enter" {
-                        self.open(rows[pos.unwrap_or(0)].0.clone(), cx)
+                        let (r, item) = &rows[pos.unwrap_or(0)];
+                        if self.page == Page::Search || self.page == Page::Attention {
+                            self.follow(r.clone(), cx);
+                        } else if let Some(member) = item.members.first() {
+                            let key = member.key.clone();
+                            self.toggle_member(&key, cx);
+                        } else if let Some(target) = self.related(r) {
+                            self.follow(target, cx)
+                        }
                     } else {
                         let index = match key {
                             "home" => 0,
                             "end" => last,
                             "up" | "k" => pos.unwrap_or(0).saturating_sub(1),
-                            _ => pos.map_or(0, |i| (i + 1).min(last)),
+                            _ => (pos.unwrap_or(0) + 1).min(last),
                         };
                         self.focus_row(index, cx);
                     }

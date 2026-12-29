@@ -135,12 +135,41 @@ fn account_health_survives_expiry_without_leaking_targets() {
     data["quotas"]["codex-2"]["windows"]["Session"]["state"] = json!("stale");
     data["alerts"][0]["account"] = json!("private@example.org");
     let report = from_data(Tool::Cpa, data);
-    assert_eq!(report[0].items.len(), 3);
-    assert_eq!(report[0].items[1].status, "active · expired");
-    assert_eq!(report[0].items[1].tone, Tone::Alert);
-    assert!(report[0].items[2].meters.is_empty());
+    let studio = report[0]
+        .items
+        .iter()
+        .find(|p| p.title == "Studio")
+        .unwrap();
+    let sandbox = report[0]
+        .items
+        .iter()
+        .find(|p| p.title == "Sandbox")
+        .unwrap();
+    let shared = studio
+        .members
+        .iter()
+        .find(|m| m.title == "codex-1")
+        .unwrap();
+    assert_eq!(shared.status, "active · expired");
+    assert_eq!(shared.tone, Tone::Alert);
+    let other = sandbox
+        .members
+        .iter()
+        .find(|m| m.title == "codex-1")
+        .unwrap();
+    assert_eq!(other.status, "18.8% left");
+    assert_eq!(other.meters[0].value, shared.meters[0].value);
+    assert!(
+        sandbox
+            .members
+            .iter()
+            .find(|m| m.title == "codex-2")
+            .unwrap()
+            .meters
+            .is_empty()
+    );
     assert!(report.iter().all(|g| g.note.is_some()));
-    assert_eq!(report[2].items[0].title, "Private");
+    assert_eq!(report[1].items[0].title, "Private");
     let printable = format!("{report:?}");
     assert!(!printable.contains("private@example.org"));
     assert!(!printable.contains("secret-id"));
@@ -154,13 +183,62 @@ fn cpa_lowest_observed_quota_sets_severity() {
         .unwrap()
         .remove("codex-1");
     let report = from_data(Tool::Cpa, data);
-    assert_eq!(report[0].items[0].status, "42.1% left");
-    assert_eq!(report[0].items[2].tone, Tone::Bad);
-    let pools = &report[1].items;
+    let pools = &report[0].items;
+    assert_eq!(report.len(), 2);
+    assert_eq!(report[0].label, "Pools");
+    assert_eq!(report[1].label, "Alerts");
     let sandbox = pools.iter().find(|p| p.title == "Sandbox").unwrap();
     let studio = pools.iter().find(|p| p.title == "Studio").unwrap();
     assert_eq!(sandbox.subtitle, "1 account");
     assert_eq!(studio.subtitle, "2 accounts");
+    assert_eq!(
+        studio
+            .members
+            .iter()
+            .find(|m| m.title == "claude-1")
+            .unwrap()
+            .status,
+        "42.1% left"
+    );
+    assert_eq!(sandbox.members[0].tone, Tone::Bad);
+    assert_eq!(sandbox.members[0].title, "codex-2");
+}
+
+#[test]
+fn membership_without_quota_and_alert_scope() {
+    let mut data = Demo.json(&["--alerts", "--json"]).unwrap();
+    data["pools"]["Sandbox"]["accounts"]["new"] = json!({"status":"active"});
+    data["pools"]["Empty"] = json!({"accounts":{}});
+    data["quotas"]["orphan"] = json!({"pools":["Sandbox"],"windows":{}});
+    data["alerts"] = json!([{"account":"codex-1","kind":"quota"},{"account":"codex-2","pool":"Sandbox","kind":"quota"},{"account":"unknown","kind":"health"}]);
+    let groups = from_data(Tool::Cpa, data);
+    let sandbox = groups[0]
+        .items
+        .iter()
+        .find(|p| p.title == "Sandbox")
+        .unwrap();
+    assert_eq!(
+        sandbox
+            .members
+            .iter()
+            .find(|m| m.title == "new")
+            .unwrap()
+            .status,
+        "No reading"
+    );
+    assert!(!sandbox.members.iter().any(|m| m.title == "orphan"));
+    assert!(
+        groups[0]
+            .items
+            .iter()
+            .find(|p| p.title == "Empty")
+            .unwrap()
+            .members
+            .is_empty()
+    );
+    assert_eq!(groups[1].items[0].pools, ["Sandbox", "Studio"]);
+    assert_eq!(groups[1].items[1].pools, ["Sandbox"]);
+    assert!(groups[1].items[2].pools.is_empty());
 }
 
 #[test]
@@ -199,7 +277,12 @@ fn live_installed_tools() {
             .unwrap_or_else(|message| panic!("{} failed. {message}", tool.label()));
         assert!(!report.is_empty());
         for group in &report {
-            for item in &group.items {
+            for item in group
+                .items
+                .iter()
+                .flat_map(|i| std::iter::once(i).chain(&i.members))
+            {
+                assert!(item.pools.iter().all(|name| !name.contains('@')));
                 for meter in &item.meters {
                     assert!((0.0..=1.0).contains(&meter.fraction));
                 }

@@ -1,6 +1,6 @@
 # BStack Deck
 
-Deck is a read-only GPUI desktop app. Open Overview to find available machines, review alerts and check recent jobs. Select a row to inspect the underlying readings. Each tool works independently. Deck discovers installed commands on this computer and never needs a checkout of any other BStack component.
+Deck is a read-only GPUI desktop app. Choose an installed tool's section in the sidebar, use the middle list to select a record and inspect it on the right. Every tool works independently.
 
 ## Run locally
 
@@ -34,19 +34,19 @@ Deck checks absolute PATH entries, then the user's `.local/bin`, plus `.agents/b
 
 ## Find and inspect work
 
-- **Overview** compares up to five machines and shows the number of confirmed free slots in the inventory read by Deck. Choose **Available only** to keep machines with a verified reading, a known job limit and room for work. **View all** opens the full collection with the same filter. The CPU gauge shows load divided by core count. Fleet still makes the admission decision when you submit work.
-- **Needs attention** collects unavailable machines, failed or blocked jobs, quota and account alerts, and pool problems. A quota alert already present in the list replaces its matching account warning. A normal busy machine stays in the capacity list.
-- **Search** opens with ⌘K on Mac, Ctrl+K on Windows or /. Type or paste words to match names, sections, identifiers and field values across tools. Use arrows and Enter to open a result. Escape returns to the list, then to the previous section. Use Backspace to remove characters or reopen Search to clear the query.
-- **Sort** cycles through the section's priority order, name and original order. Machines favour free slots. Accounts favour the lowest observed quota. Reset times use UTC.
-- **Details** link jobs to machines, alerts to accounts and skills to plugins when the destination exists. Copy ID copies the displayed identifier. On alerts, Copy account copies the account name.
+- **Pools** opens with ⌘⇧P on Mac or Ctrl+Shift+P on Windows. Select a pool, then expand an account to see its quota reset times and unavailable readings. The account's health belongs to that pool. Shared memberships appear with the other pool names. An account with no reading still belongs to the pool. A quota record alone cannot create a membership.
+- **Alerts** and **Needs attention** show the affected pools for each account alert. Select a pool name to reveal the corresponding member when present. If the report omits the scope, Deck looks up current memberships. If no pool can be identified, the alert says “Pool unknown”.
+- **Machines** shows available slots for machines with verified readings and known limits. Choose **Available** to restrict the list to machines with free slots. The CPU gauge shows load divided by core count. Fleet still makes the admission decision when you submit work.
+- **Search** opens with ⌘K on Mac, Ctrl+K on Windows or /. An account name finds matching pools and associated alerts. Use arrows to preview results and Enter to jump to their section. Escape collapses an expanded member or leaves search.
+- **Sort** cycles through priority, name and original order. Machines favour free slots. Pools favour the lowest observed quota among their members. Reset times use UTC.
 
-Use 0 for Overview, Tab, Shift-Tab or 1–3 to switch installed tools, and ← or → for sections. ↑ and ↓, J and K, Home and End move through tables. Use ⌘R on Mac, Ctrl+R on Windows or Refresh to update readings. When reads have finished, manual refresh also discovers newly installed tools. The menu bar or tray offers Show Deck, Refresh and Quit Deck. Closing the window quits the app.
+Use Tab, Shift-Tab or 1–3 to switch installed tools, and ← or → for sections. ↑ and ↓, J and K, Home and End move through lists outside text entry. Use ⌘R on Mac, Ctrl+R on Windows or Refresh to update readings. When reads have finished, manual refresh also discovers newly installed tools. The menu bar or tray offers Show Deck, Refresh and Quit Deck. Closing the window quits the app.
 
 ## Live data
 
-- Overview, Search and Needs attention read installed tools concurrently. A dedicated section reads its own tool only. Deck refreshes every 30 seconds while its window is visible and active. Reads already in progress finish in the background. Demo mode never starts a CLI.
+- Deck initially reads installed tools concurrently. Search and Needs attention also refresh across tools. A dedicated section reads its own tool only. Deck refreshes every 30 seconds while its window is visible and active. Reads already in progress finish in the background. Demo mode never starts a CLI.
 - Fleet inspection can contact configured machines. To limit network traffic, each cycle probes at most the first 12 inventory entries in batches of four. Managed machines may also appear with their manager-reported phase. An offline or unverified reading is never shown as spare capacity.
-- CPA can contact its configured services. Deck uses quota records already deduplicated by CPA. It shows gauges only for observed readings. The lowest observed percentage drives the account indicator, with warnings at 20% and critical status at 5%. An account health warning takes precedence. Partial reports remain labelled.
+- CPA can contact its configured services. Deck uses quota records already deduplicated by CPA. It shows gauges only for observed readings. The lowest observed percentage drives quota warnings, with warnings at 20% and critical status at 5%. An account health warning takes precedence. Partial reports remain labelled.
 - Deck never submits jobs, changes configuration, or requests credentials. It invokes existing commands with closed standard input, respects their own authentication and discards error output. Individual reads allow 10 seconds for Fleet and Agent Home, 30 seconds for CPA, and up to 4 MiB of JSON. Generic errors replace failed readings. There is no local report cache on disk.
 - Tool identifiers and context names may reveal private details. Deck excludes raw command diagnostics, account addresses and target identifiers from its display model. Use **Demo** for screenshots.
 
@@ -59,7 +59,7 @@ cargo run --locked -- --smoke
 cargo run --locked -- --smoke-ui
 ```
 
-The first smoke check runs without a window. The UI check needs a desktop. It creates the tray, checks the capacity filter and attention list, searches by keyboard, opens a result, returns to the list, visits all three demo areas, scrolls the skills list and exits. For a visual check, render only the synthetic GPUI window into an existing directory.
+The first smoke check runs without a window. The UI check needs a desktop. It creates the tray, checks the capacity filter and attention list, searches by keyboard, checks pool isolation and alert navigation, visits all three demo areas, scrolls the skills list and exits. For a visual check, render only the synthetic GPUI window into an existing directory.
 
 ```sh
 mkdir -p target/visual
