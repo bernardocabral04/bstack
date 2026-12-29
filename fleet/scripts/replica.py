@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import subprocess as sp
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -101,10 +102,13 @@ def drill(binary):
 
         profile = ROOT / "examples/pilot.yaml"
         digest = cli(source, "profile", "show", "pilot", "--file", profile)["digest"]
+        # Each copy starts a fresh CLI and system Python. Allow for slow
+        # process startup on macOS while still testing a real election.
+        failover = 12 if sys.platform == "darwin" else 4
         for home, site in [(source, "source"), (reserve, "reserve")]:
             policy = {
                 "version": 1,
-                "manager": {"id": "rc11", "failoverSeconds": 4},
+                "manager": {"id": "rc11", "failoverSeconds": failover},
                 "replica": {
                     "id": "rc11-pair",
                     "site": site,

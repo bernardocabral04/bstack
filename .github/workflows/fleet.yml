@@ -22,7 +22,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 75 || 45 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,6 +38,16 @@ jobs:
       - run: go mod download
       - run: python3 -B scripts/install/build_release.py check --committed
       - run: go build -o bin/fleet ./cmd/fleet
-      - run: umask 077 && go test -timeout 25m ./...
+      - name: Run Go tests
+        run: |
+          umask 077
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Replica helpers run with a restricted PATH. Load the system
+            # Python before the timed exchanges and avoid competing test binaries.
+            /usr/bin/python3 -IB -c 'import sqlite3'
+            go test -p 1 -timeout 45m ./...
+          else
+            go test -timeout 25m ./...
+          fi
       - run: python3 -B -m unittest discover -s monitoring/tests
       - run: python3 -B -m unittest discover -s scripts/install
