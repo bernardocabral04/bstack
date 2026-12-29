@@ -27,7 +27,7 @@ class ReleaseTests(unittest.TestCase):
                     (repo / "sibling").write_text("excluded")
 
                 def git(*args):
-                    subprocess.run(["git", "-c", "user.name=Tester", "-c", "user.email=t@example.invalid",
+                    subprocess.run(["git", "-c", "user.name=Tester", "-c", "user.email=t@example.test",
                                     "-c", "commit.gpgsign=false", *args], cwd=repo, check=True)
 
                 git("init", "-q")
