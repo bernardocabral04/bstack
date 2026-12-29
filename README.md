@@ -28,7 +28,9 @@ Each component owns its dependencies, tests, installation and versioning. The wo
 
 ## Releases
 
-Use tags such as `agent-home/v0.1.1`, `fleet/v1.0.0`, `cpa-management/v3.0.1` and `deck/v0.1.0`. A CPA Management tag runs the package checks and creates a draft for manual review. Its source archive contains only CPA Management. Existing upstream releases and installation paths stay in place until a separate cutover.
+Use tags such as `agent-home/v0.1.1`, `fleet/v1.0.0`, `cpa-management/v3.0.1` and `deck/v0.1.0`. A CPA Management tag runs the package checks and creates a draft for manual review. Its source archive contains only CPA Management.
+
+[Agent Home 0.1.0](https://github.com/bernardocabral04/bstack/releases/tag/agent-home/v0.1.0) and [CPA Management 3.0.0](https://github.com/bernardocabral04/bstack/releases/tag/cpa-management/v3.0.0) preserve their original commits. At these two tags, run installation commands from the repository root. The CPA Management release includes the original source archive and SHA-256 checksum.
 
 ## License
 
