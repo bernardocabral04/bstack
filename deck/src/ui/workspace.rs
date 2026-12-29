@@ -154,6 +154,9 @@ fn matches(item: &Item, query: &str, category: &str) -> bool {
     );
     if item.archived {
         text.push_str(" archived");
+        if item.release_unverified {
+            text.push_str(" archived_unverified");
+        }
         text.push_str(&format!(" {}", item.status.replace(' ', "_")));
     }
     for (k, v) in &item.fields {
@@ -357,10 +360,13 @@ mod tests {
         );
         assert_eq!(names(MachineTab::Available), ["Aurora", "Cirrus", "Ember"]);
         assert_eq!(names(MachineTab::Archived), ["Nimbus", "Stratus"]);
-        let found = rows(&p, Page::Search, "cleanup_pending", Sort::Default);
+        let found = rows(&p, Page::Search, "archived_unverified", Sort::Default);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.key, "Nimbus");
-        assert_eq!(field(found[0].1, "Provider release"), "Unconfirmed");
+        assert_eq!(
+            field(found[0].1, "Verification"),
+            "Release proof unavailable"
+        );
         assert_eq!(
             field(found[0].1, "Last observed"),
             "19 Mar 2026 · 13:05 UTC"

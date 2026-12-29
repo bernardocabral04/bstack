@@ -146,16 +146,100 @@ fn home(q: &dyn Query, context: Option<&str>) -> Report {
     Ok(vec![plugins, individual, setup])
 }
 
-fn managed_machine(name: &str, spec: &Value) -> Item {
+// Older Fleet reports redact names from release cases. Only classify the
+// whole set if every pending case is unverified and the two inventories agree.
+// Never pair records by order or infer release from the age of an archive.
+fn legacy_archives(q: &dyn Query, status: &Value) -> bool {
+    let data = &status["data"];
+    let Some(machines) = data["machines"].as_object() else {
+        return false;
+    };
+    if status["status"] != "ok"
+        || !data["jobs"].as_object().is_some_and(|v| v.is_empty())
+        || !data["mesh"]["links"]
+            .as_object()
+            .is_some_and(|v| v.is_empty())
+        || data.get("migrations").is_some()
+    {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut expected = Vec::new();
+    for m in machines.values() {
+        let Some(id) = m["externalId"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !ids.insert((m["provider"].as_str(), id)) {
+            return false;
+        }
+        if m["phase"] != "cleanup_pending" {
+            continue;
+        }
+        if m.get("releaseState").is_some() || m["managed"] != true || m["reason"] != "archived" {
+            return false;
+        }
+        let (Some(provider), Some(env)) = (m["provider"].as_str(), m["environmentId"].as_str())
+        else {
+            return false;
+        };
+        expected.push((provider, !env.is_empty()));
+    }
+    if expected.is_empty() {
+        return false;
+    }
+    let Ok(report) = q.json(&["operation", "releases", "--json"]) else {
+        return false;
+    };
+    let Some(cases) = report["data"]["cases"].as_array() else {
+        return false;
+    };
+    if report["version"] != 1
+        || report["status"] != "cleanup_pending"
+        || report["data"]["cleanupPending"] != expected.len()
+        || cases.len() != expected.len()
+    {
+        return false;
+    }
+    let mut actual = Vec::new();
+    for case in cases {
+        let (Some(provider), Some(has_env)) =
+            (case["provider"].as_str(), case["hasEnvironment"].as_bool())
+        else {
+            return false;
+        };
+        if case["archived"] != true
+            || case["released"] != false
+            || case.get("state").is_some()
+            || case["blocker"]
+                != if has_env {
+                    "release_proof_missing"
+                } else {
+                    "identity_incomplete"
+                }
+        {
+            return false;
+        }
+        actual.push((provider, has_env));
+    }
+    expected.sort_unstable();
+    actual.sort_unstable();
+    expected == actual
+}
+
+fn managed_machine(name: &str, spec: &Value, legacy: bool) -> Item {
     let phase = text(&spec["phase"]);
     let pending = phase == "cleanup_pending";
-    let archived = pending || phase == "archived" || spec["reason"] == "archived";
+    let unverified = phase == "archived_unverified"
+        || pending && (spec["releaseState"] == "archived_unverified" || legacy);
+    let archived = unverified || pending || phase == "archived" || spec["reason"] == "archived";
     let provider = match spec["provider"].as_str() {
         Some("openai") => "OpenAI".into(),
         Some("anthropic") => "Anthropic".into(),
         _ => text(&spec["provider"]),
     };
-    let mut row = if pending {
+    let mut row = if unverified {
+        Item::new(label(name), &provider, "Release unverified", Neutral)
+    } else if pending {
         Item::new(label(name), &provider, "Cleanup pending", Alert)
     } else if archived {
         Item::new(label(name), &provider, "Archived", Neutral)
@@ -163,11 +247,20 @@ fn managed_machine(name: &str, spec: &Value) -> Item {
         Item::new(label(name), "Managed", &phase, status(&phase))
     };
     row.archived = archived;
+    row.release_unverified = unverified;
     if archived {
         if let Some(generation) = spec["generation"].as_u64() {
             row.field("Generation", generation.to_string());
         }
-        if pending {
+        if unverified {
+            let reason = match spec["releaseBlocker"].as_str() {
+                Some("identity_incomplete") => "Incomplete machine identity",
+                Some("release_proof_missing") => "Release proof unavailable",
+                _ if legacy && spec["environmentId"] == "" => "Incomplete machine identity",
+                _ => "Release proof unavailable",
+            };
+            row.field("Verification", reason);
+        } else if pending {
             row.field("Provider release", "Unconfirmed");
         }
         if let Some(at) = spec["observedAt"].as_str()
@@ -423,6 +516,9 @@ fn fleet(q: &dyn Query) -> Report {
     let groups = machine_groups(q);
     let inventory = q.json(&["list", "--json"]);
     let status_report = q.json(&["status", "--json"]);
+    let legacy = status_report
+        .as_ref()
+        .is_ok_and(|r| r["version"] == 1 && legacy_archives(q, r));
     if let Ok(ref response) = inventory
         && response["version"] == 1
         && let Some(map) = response["data"]["machines"].as_object()
@@ -477,7 +573,7 @@ fn fleet(q: &dyn Query) -> Report {
                 if machines.items.iter().any(|m| m.title == *name) {
                     continue;
                 }
-                machines.items.push(managed_machine(name, spec));
+                machines.items.push(managed_machine(name, spec, legacy));
             }
         }
     } else {

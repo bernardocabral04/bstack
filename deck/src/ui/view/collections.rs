@@ -36,7 +36,12 @@ fn condensed(r: &Row, i: &Item) -> (String, String) {
                 (Some(n), Some((_, total))) => format!("{n} of {total} slots free"),
                 _ => i.subtitle.clone(),
             };
-            (detail, i.status.clone())
+            let state = if i.release_unverified {
+                "Unverified"
+            } else {
+                &i.status
+            };
+            (detail, state.to_owned())
         }
         Page::Section(Tool::Home, 0) => (i.subtitle.clone(), field(i, "Enabled by").to_string()),
         Page::Section(Tool::Home, 1) => (i.subtitle.clone(), String::new()),
@@ -292,7 +297,12 @@ impl Deck {
         let summary = if page == Page::Section(Tool::Fleet, 0) {
             let suffix = if count == 1 { "" } else { "s" };
             if self.machine_tab == MachineTab::Archived {
-                format!("{count} archived machine{suffix}")
+                let unverified = entries.iter().filter(|(_, i)| i.release_unverified).count();
+                if unverified > 0 {
+                    format!("{count} archived · {unverified} unverified")
+                } else {
+                    format!("{count} archived machine{suffix}")
+                }
             } else {
                 let available = entries.iter().filter_map(|(_, i)| free(i)).sum::<u64>();
                 let slots = if available == 1 { "slot" } else { "slots" };

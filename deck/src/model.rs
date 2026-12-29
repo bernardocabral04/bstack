@@ -109,6 +109,7 @@ pub struct Item {
     // Group membership and executor activity reference the Machines section.
     pub machine_keys: Vec<String>,
     pub archived: bool,
+    pub release_unverified: bool,
     pub occupied: Option<u64>,
     pub running: Vec<RunningJob>,
     pub slots: Option<(u64, u64)>,
@@ -146,6 +147,7 @@ impl Item {
             pools: vec![],
             machine_keys: vec![],
             archived: false,
+            release_unverified: false,
             occupied: None,
             running: vec![],
             slots: None,

@@ -541,3 +541,71 @@ fn jobs_require_matching_identity_and_never_ingest_command_lines() {
     assert!(mismatch[0].items.iter().all(|m| m.running.is_empty()));
     assert_eq!(mismatch[0].items[0].occupied, Some(2));
 }
+
+#[test]
+fn legacy_archives_require_a_matching_idle_set() {
+    let status = json!({"version":1,"status":"ok","data":{"jobs":{},"mesh":{"links":{}},"machines":{
+        "one":{"phase":"cleanup_pending","reason":"archived","managed":true,"provider":"openai","environmentId":"","externalId":"a"},
+        "two":{"phase":"cleanup_pending","reason":"archived","managed":true,"provider":"anthropic","environmentId":"env","externalId":"b"}
+    }}});
+    let report = json!({"version":1,"status":"cleanup_pending","data":{"cleanupPending":2,"cases":[
+        {"provider":"anthropic","hasEnvironment":true,"archived":true,"released":false,"blocker":"release_proof_missing"},
+        {"provider":"openai","hasEnvironment":false,"archived":true,"released":false,"blocker":"identity_incomplete"}
+    ]}});
+    let check = |snapshot: &Value, releases: &Value| {
+        let q = Stub(|args: &[&str]| match args {
+            ["status", "--json"] => Ok(snapshot.clone()),
+            ["operation", "releases", "--json"] => Ok(releases.clone()),
+            _ => Err(Error::Unavailable),
+        });
+        collect(Tool::Fleet, &q, None).unwrap()[0]
+            .items
+            .iter()
+            .filter(|i| i.release_unverified)
+            .count()
+    };
+    assert_eq!(check(&status, &report), 2);
+    for blocker in [
+        "machine_busy",
+        "links_pending",
+        "check_not_due",
+        "identity_ambiguous",
+    ] {
+        let mut mixed = report.clone();
+        mixed["data"]["cases"][0]["blocker"] = json!(blocker);
+        assert_eq!(check(&status, &mixed), 0);
+    }
+    let mut changed = status.clone();
+    changed["data"]["machines"]["one"]["externalId"] = json!("b");
+    changed["data"]["machines"]["one"]["provider"] = json!("anthropic");
+    assert_eq!(check(&changed, &report), 0);
+    let mut busy = status.clone();
+    busy["data"]["jobs"]["task"] = json!({"status":"running","name":"one"});
+    assert_eq!(check(&busy, &report), 0);
+    let mut native = status;
+    native["data"]["machines"]["two"]["releaseState"] = json!("cleanup_pending");
+    native["data"]["machines"]["one"]["releaseState"] = json!("archived_unverified");
+    native["data"]["machines"]["one"]["releaseBlocker"] = json!("identity_incomplete");
+    assert_eq!(check(&native, &report), 1);
+}
+
+#[test]
+#[ignore = "reads the installed Fleet CLI"]
+fn live_fleet_archive_summary() {
+    let program =
+        crate::command::Program::discover(Tool::Fleet, std::env::current_dir().unwrap()).unwrap();
+    let groups = collect(Tool::Fleet, &program, None).unwrap();
+    let machines = &groups[0].items;
+    let unverified = machines.iter().filter(|m| m.release_unverified).count();
+    let archived = machines.iter().filter(|m| m.archived).count();
+    assert!(
+        machines
+            .iter()
+            .filter(|m| m.release_unverified)
+            .all(|m| m.archived && m.slots.is_none())
+    );
+    println!(
+        "Fleet: {} active, {archived} archived, {unverified} unverified",
+        machines.len() - archived
+    );
+}
