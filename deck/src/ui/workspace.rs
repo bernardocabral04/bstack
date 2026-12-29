@@ -4,7 +4,6 @@ use crate::model::{Item, Tone, Tool};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page {
     Attention,
-    Search,
     Section(Tool, usize),
 }
 impl Page {
@@ -16,7 +15,6 @@ impl Page {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Search => "Search",
             Self::Attention => "Needs attention",
             Self::Section(t, g) => sections(t).get(g).copied().unwrap_or(t.label()),
         }
@@ -147,65 +145,11 @@ fn needs_attention(row: &Row, item: &Item) -> bool {
         _ => false,
     }
 }
-fn matches(item: &Item, query: &str, category: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let mut text = format!(
-        "{} {} {} {} {}",
-        category,
-        item.display_name(),
-        item.subtitle,
-        item.status,
-        item.provider_name()
-    );
-    if category.starts_with("Agent Home ") {
-        text.push_str(&format!(" {}", item.key));
-    }
-    if item.archived {
-        text.push_str(" archived");
-        if item.release_unverified {
-            text.push_str(" archived_unverified");
-        }
-        text.push_str(&format!(" {}", item.status.replace(' ', "_")));
-    }
-    for (k, v) in &item.fields {
-        text.push_str(&format!(" {k} {v}"));
-    }
-    for member in &item.members {
-        if item.account.is_none() && member.account.is_none() {
-            text.push_str(&format!(
-                " skills {} {}",
-                member.key,
-                field(member, "Description")
-            ));
-        }
-        text.push_str(&format!(
-            " {} {} {}",
-            member.provider_name(),
-            member.display_name(),
-            member.status
-        ));
-    }
-    for pool in item.pools.iter().chain(&item.machine_keys) {
-        text.push_str(&format!(" {pool}"));
-    }
-    let text = text.to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|w| text.contains(w))
-}
-
-pub(super) fn rows<'a>(
-    panels: &'a [Panel],
-    page: Page,
-    query: &str,
-    sort: Sort,
-) -> Vec<(Row, &'a Item)> {
+pub(super) fn rows(panels: &[Panel], page: Page, sort: Sort) -> Vec<(Row, &Item)> {
     let mut result = vec![];
     for p in panels.iter().filter(|p| page.includes(p.tool)) {
         for (group, g) in p.groups.iter().enumerate() {
+            debug_assert_eq!(g.label, sections(p.tool)[group]);
             if let Page::Section(_, n) = page
                 && n != group
             {
@@ -218,11 +162,6 @@ pub(super) fn rows<'a>(
                     key: item.key.clone(),
                 };
                 if page == Page::Attention && !needs_attention(&row, item) {
-                    continue;
-                }
-                if page == Page::Search
-                    && !matches(item, query, &format!("{} {}", p.tool.label(), g.label))
-                {
                     continue;
                 }
                 result.push((row, item));
@@ -251,16 +190,9 @@ pub(super) fn rows<'a>(
         }
         Sort::Priority => result.sort_by_key(|(_, i)| severity(i)),
         Sort::Default if page == Page::Attention => result.sort_by_key(|(_, i)| severity(i)),
-        Sort::Default if page == Page::Search && !query.is_empty() => {
-            result.sort_by_key(|(_, i)| {
-                !i.display_name()
-                    .to_lowercase()
-                    .contains(&query.to_lowercase())
-            })
-        }
         _ => {}
     }
-    // Only the section itself has an overview. Search and triage list real records.
+    // Only the section itself has an overview. Needs attention lists real records.
     if let Page::Section(tool, group) = page
         && let Some(item) = panels
             .iter()
@@ -288,7 +220,6 @@ impl Deck {
         let mut entries = rows(
             &self.panels,
             page,
-            &self.query,
             if self.page == page {
                 self.sort
             } else {
@@ -355,17 +286,23 @@ mod tests {
             group: 1,
             key: "engineering:build".into(),
         };
-        panels[1].groups[1].items = vec![row("other:build"), row(&r.key)];
+        let home = panels.iter().position(|p| p.tool == Tool::Home).unwrap();
+        panels[home].groups[1].items = vec![row("other:build"), row(&r.key)];
         assert_eq!(r.lookup(&panels).unwrap().key, r.key);
-        panels[1].groups[1].items.reverse();
+        panels[home].groups[1].items.reverse();
         assert_eq!(r.lookup(&panels).unwrap().key, "engineering:build");
-        panels[1].groups[1].items.retain(|i| i.key != r.key);
+        panels[home].groups[1].items.retain(|i| i.key != r.key);
         assert!(r.lookup(&panels).is_none());
     }
     #[test]
     fn machine_tabs_separate_history_from_active_capacity() {
         let p = panels();
-        let data = &p[0].groups[0].items;
+        let data = &p
+            .iter()
+            .find(|panel| panel.tool == Tool::Fleet)
+            .unwrap()
+            .groups[0]
+            .items;
         let names = |tab: MachineTab| {
             data.iter()
                 .filter(|item| tab.includes(item))
@@ -378,15 +315,15 @@ mod tests {
         );
         assert_eq!(names(MachineTab::Available), ["Aurora", "Cirrus", "Ember"]);
         assert_eq!(names(MachineTab::Archived), ["Nimbus", "Stratus"]);
-        let found = rows(&p, Page::Search, "archived_unverified", Sort::Default);
+        let found = data
+            .iter()
+            .filter(|i| i.release_unverified)
+            .collect::<Vec<_>>();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0.key, "Nimbus");
+        assert_eq!(found[0].key, "Nimbus");
+        assert_eq!(field(found[0], "Verification"), "Release proof unavailable");
         assert_eq!(
-            field(found[0].1, "Verification"),
-            "Release proof unavailable"
-        );
-        assert_eq!(
-            field(found[0].1, "Last observed"),
+            field(found[0], "Last observed"),
             crate::clock::timestamp("2026-03-19T13:05:12Z").unwrap()
         );
     }
@@ -400,19 +337,16 @@ mod tests {
         assert_eq!(free(&data[1]), Some(0));
     }
     #[test]
-    fn fleet_section_order_search_and_job_attention() {
+    fn fleet_section_order_and_job_attention() {
         let mut p = panels();
-        let fleet = &mut p[0];
+        let fleet = p.iter_mut().find(|p| p.tool == Tool::Fleet).unwrap();
         let labels: Vec<_> = fleet.groups.iter().map(|g| g.label).collect();
         assert_eq!(labels, sections(Tool::Fleet));
         fleet.groups[2].items[0].status = "failed".into();
-        let groups = rows(&p, Page::Section(Tool::Fleet, 1), "", Sort::Priority);
+        let groups = rows(&p, Page::Section(Tool::Fleet, 1), Sort::Priority);
         assert_eq!(groups[0].0.key, "Local");
-        let matches = rows(&p, Page::Search, "Boreal audit", Sort::Default);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].0.key, "Linux");
         assert!(
-            rows(&p, Page::Attention, "", Sort::Default)
+            rows(&p, Page::Attention, Sort::Default)
                 .iter()
                 .any(|(r, _)| r.page().name() == "Jobs" && r.key == "integration")
         );
@@ -420,41 +354,50 @@ mod tests {
     #[test]
     fn triage_deduplicates_quota_alerts() {
         let p = panels();
-        let list = rows(&p, Page::Attention, "", Sort::Default);
+        let list = rows(&p, Page::Attention, Sort::Default);
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].1.status, "critical");
         assert!(list.iter().any(|(_, i)| i.status == "Offline"));
-        assert!(rows(&p[1..2], Page::Attention, "", Sort::Default).is_empty());
+        assert!(list.iter().all(|(r, _)| r.tool != Tool::Home));
     }
     #[test]
-    fn account_search_finds_its_pools_not_an_account_directory() {
-        let panels = panels();
-        let hits = rows(&panels, Page::Search, "alex@example.com", Sort::Default);
+    fn installed_sections_follow_sidebar_order() {
+        let p = panels();
         assert_eq!(
-            hits.iter()
-                .filter(|(r, _)| r.tool == Tool::Cpa && r.group == 0)
+            p.iter().map(|p| p.tool).collect::<Vec<_>>(),
+            [Tool::Cpa, Tool::Fleet, Tool::Home]
+        );
+        for panel in &p {
+            assert_eq!(
+                panel.groups.iter().map(|g| g.label).collect::<Vec<_>>(),
+                sections(panel.tool)
+            );
+        }
+    }
+
+    #[test]
+    fn pools_own_shared_accounts_and_sort_by_quota() {
+        let p = panels();
+        let pools = rows(&p, Page::Section(Tool::Cpa, 0), Sort::Default);
+        assert_eq!(
+            pools
+                .iter()
+                .filter(|(_, i)| i
+                    .members
+                    .iter()
+                    .any(|m| m.display_name() == "alex@example.com"))
                 .count(),
             2
         );
-        for page in [Page::Search, Page::Attention] {
-            for (r, i) in rows(&panels, page, "", Sort::Default) {
-                if r.tool == Tool::Cpa {
-                    assert!(
-                        r.group == 0 && !i.members.is_empty()
-                            || r.group == 1 && !i.pools.is_empty()
-                    )
-                }
+        for (r, i) in rows(&p, Page::Attention, Sort::Default) {
+            if r.tool == Tool::Cpa {
+                assert!(
+                    r.group == 0 && !i.members.is_empty() || r.group == 1 && i.account.is_some()
+                );
             }
         }
-    }
-    #[test]
-    fn search_and_quota_sort() {
-        let p = panels();
-        let list = rows(&p, Page::Search, "SKILLS engineering review", Sort::Default);
-        assert!(list.iter().any(|(r, _)| r.key == "engineering"));
-        assert!(rows(&p, Page::Search, "not-found", Sort::Name).is_empty());
         assert_eq!(
-            rows(&p, Page::Section(Tool::Cpa, 0), "", Sort::Priority)[0]
+            rows(&p, Page::Section(Tool::Cpa, 0), Sort::Priority)[0]
                 .1
                 .title,
             "Sandbox"

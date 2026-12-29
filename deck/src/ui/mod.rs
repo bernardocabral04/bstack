@@ -51,8 +51,6 @@ pub struct Deck {
     options: Options,
     panels: Vec<Panel>,
     page: Page,
-    previous: Page,
-    query: String,
     sort: Sort,
     cursor: Option<Row>,
     expanded: Option<String>,
@@ -74,9 +72,7 @@ impl Deck {
         let mut deck = Self {
             options,
             panels: vec![],
-            page: Page::Section(Tool::Fleet, 0),
-            previous: Page::Attention,
-            query: String::new(),
+            page: Page::Section(Tool::ALL[0], 0),
             sort: Sort::Default,
             cursor: None,
             expanded: None,
@@ -91,7 +87,7 @@ impl Deck {
             tray: None,
         };
         deck.reload(cx);
-        // Populate the cross-tool inbox and search once at launch.
+        // Populate Needs attention once at launch.
         for index in 0..deck.panels.len() {
             deck.read(index, cx);
         }
@@ -175,11 +171,6 @@ impl Deck {
                 self.select_tool(0, cx);
             }
         }
-        if let Page::Section(tool, _) = self.previous
-            && !self.panels.iter().any(|p| p.tool == tool)
-        {
-            self.previous = Page::Attention;
-        }
         self.reconcile();
         self.refresh(cx);
     }
@@ -250,12 +241,8 @@ impl Deck {
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
-        if page == Page::Search && self.page != Page::Search {
-            self.previous = self.page;
-        }
         self.home_ui.reset();
         self.page = page;
-        self.query.clear();
         self.sort = Sort::Default;
         self.expanded = None;
         self.cursor = None;
@@ -368,14 +355,9 @@ impl Deck {
                 .map(|a| a.title.as_str());
             self.item(&row)
                 .and_then(|pool| {
-                    pool.members.iter().find(|m| {
-                        Some(m.title.as_str()) == account
-                            || (self.page == Page::Search
-                                && !self.query.is_empty()
-                                && m.display_name()
-                                    .to_lowercase()
-                                    .contains(&self.query.to_lowercase()))
-                    })
+                    pool.members
+                        .iter()
+                        .find(|m| Some(m.title.as_str()) == account)
                 })
                 .map(|m| m.key.clone())
         } else {
@@ -388,26 +370,9 @@ impl Deck {
                 MachineTab::Active
             };
         }
-        let skill = if self.page == Page::Search
-            && row.page() == Page::Section(Tool::Home, 1)
-            && !self.query.is_empty()
-        {
-            self.item(&row)
-                .and_then(|item| {
-                    item.members
-                        .iter()
-                        .find(|m| m.key.to_lowercase().contains(&self.query.to_lowercase()))
-                })
-                .map(|m| m.key.clone())
-        } else {
-            None
-        };
         self.go(row.page(), cx);
         if let Some(index) = self.entries(self.page).iter().position(|(r, _)| r == &row) {
             self.focus_row(index, cx);
-            if let Some(key) = skill {
-                self.expanded = Some(key);
-            }
             if let Some(key) = member {
                 if let Some(index) = self
                     .item(&row)
@@ -421,29 +386,12 @@ impl Deck {
     }
     fn back(&mut self, cx: &mut Context<Self>) {
         if self.expanded.take().is_none() {
-            if self.page == Page::Search {
-                self.go(self.previous, cx)
-            } else if matches!(self.page, Page::Section(Tool::Home, 1..=4)) {
+            if matches!(self.page, Page::Section(Tool::Home, 1..=4)) {
                 self.go(Page::Section(Tool::Home, 0), cx)
             } else {
                 self.select_tool(0, cx)
             }
         }
-        cx.notify();
-    }
-    fn change_query(&mut self, s: &str, cx: &mut Context<Self>) {
-        self.query.extend(
-            s.chars()
-                .filter(|c| !c.is_control())
-                .take(120usize.saturating_sub(self.query.chars().count())),
-        );
-        self.home_ui.reset();
-        self.cursor = None;
-        self.expanded = None;
-        self.copied = false;
-        self.detail = ScrollHandle::new();
-        self.list.set_offset(Default::default());
-        self.focus_row(0, cx);
         cx.notify();
     }
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -545,15 +493,34 @@ impl Deck {
                 self.home_ui.machines = Some(home::details(&Demo, &home::Request::Machines));
             }
             "machines" => {
-                self.select_tool(0, cx);
+                assert_eq!(self.page, Page::Section(Tool::Cpa, 0));
+                for (key, tool) in [
+                    ("tab", Tool::Fleet),
+                    ("tab", Tool::Home),
+                    ("tab", Tool::Cpa),
+                    ("3", Tool::Home),
+                    ("1", Tool::Cpa),
+                    ("2", Tool::Fleet),
+                    ("/", Tool::Fleet),
+                ] {
+                    self.key(
+                        &KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                    assert_eq!(self.page, Page::Section(tool, 0));
+                }
                 assert_eq!(self.machine_tab, MachineTab::Active);
                 assert_eq!(self.entries(self.page).len(), 5);
             }
             "archived" => {
                 self.select_machine_tab(MachineTab::Archived, cx);
                 assert_eq!(self.entries(self.page).len(), 2);
-                self.go(Page::Search, cx);
-                self.change_query("Nimbus", cx);
+                self.focus_row(0, cx);
                 self.follow(self.selected().unwrap(), cx);
                 assert_eq!(self.machine_tab, MachineTab::Archived);
                 assert_eq!(self.selected().unwrap().key, "Nimbus");
@@ -609,14 +576,19 @@ impl Deck {
                 );
             }
             "jobs-empty" => {
-                self.panels[0].groups[2].items.clear();
+                let fleet = self
+                    .panels
+                    .iter()
+                    .position(|p| p.tool == Tool::Fleet)
+                    .unwrap();
+                self.panels[fleet].groups[2].items.clear();
                 self.reconcile();
                 let selected = self.selected().unwrap();
                 assert!(selected.is_activity());
                 assert_eq!(self.item(&selected).unwrap().machine_keys.len(), 5);
                 assert!(self.related(&selected).is_none());
                 assert_eq!(
-                    self.panels[0].groups[0]
+                    self.panels[fleet].groups[0]
                         .items
                         .iter()
                         .map(|m| m.running.len())
@@ -628,35 +600,8 @@ impl Deck {
                 self.go(Page::Attention, cx);
                 assert_eq!(self.entries(self.page).len(), 3);
             }
-            "search" => {
-                self.go(Page::Search, cx);
-                for letter in ["r", "e", "v", "i", "e", "w"] {
-                    self.key(
-                        &KeyDownEvent {
-                            keystroke: gpui::Keystroke::parse(letter).unwrap(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        },
-                        window,
-                        cx,
-                    );
-                }
-                assert!(self.cursor.is_some());
-            }
-            "detail" => {
-                let r = self.selected().unwrap();
-                assert!(
-                    r.key == "engineering"
-                        || self.related(&r).is_some_and(|x| x.key == "engineering")
-                );
-                assert_eq!(self.query, "review");
-            }
-            "return" => {
-                self.back(cx);
-                assert_eq!(self.page, Page::Attention);
-            }
             "pool" | "member" => {
-                self.select_tool(2, cx);
+                self.select_tool(0, cx);
                 let idx = self
                     .entries(self.page)
                     .iter()
@@ -695,29 +640,8 @@ impl Deck {
         let cmd = stroke.modifiers.platform || stroke.modifiers.control;
         if key == "escape" {
             self.back(cx);
-        } else if cmd && key == "k" || key == "/" && self.page != Page::Search {
-            self.go(Page::Search, cx);
         } else if cmd && key == "c" {
             self.copy(cx)
-        } else if self.page == Page::Search
-            && !matches!(key, "up" | "down" | "enter" | "home" | "end")
-        {
-            if cmd && key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    self.change_query(&text, cx)
-                }
-            } else if key == "backspace" {
-                self.query.pop();
-                self.change_query("", cx)
-            } else if !cmd && key == "space" {
-                self.change_query(" ", cx)
-            } else if !cmd && let Some(ch) = &stroke.key_char {
-                self.change_query(ch, cx)
-            } else if !cmd && key.chars().count() == 1 {
-                self.change_query(key, cx)
-            } else {
-                return;
-            }
         } else if !cmd {
             match key {
                 "0" => self.select_tool(0, cx),
@@ -764,7 +688,7 @@ impl Deck {
                         .position(|(r, _)| Some(r) == self.cursor.as_ref());
                     if key == "enter" {
                         let (r, item) = &rows[pos.unwrap_or(0)];
-                        if self.page == Page::Search || self.page == Page::Attention {
+                        if self.page == Page::Attention {
                             self.follow(r.clone(), cx);
                         } else if let Some(member) = item.members.first() {
                             let key = member.key.clone();

@@ -9,7 +9,7 @@ use super::{
     workspace::{field, free, sections},
 };
 use crate::{
-    Find, Refresh, ShowPools,
+    Refresh, ShowPools,
     model::{Item, Tone, Tool},
 };
 use gpui::{
@@ -83,7 +83,6 @@ fn account_icon(item: &Item, size: f32, fallback: &str, color: u32) -> impl Into
 }
 fn icon(name: &str, size: f32, c: u32) -> impl IntoElement {
     let path = match name {
-        "Search" => r#"<circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>"#,
         "Needs attention" => {
             r#"<path d="M3 13 6 4h12l3 9v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM3 13h5l2 3h4l2-3h5"/>"#
         }
@@ -174,14 +173,6 @@ fn scope(item: &Item) -> String {
         item.pools.join(", ")
     }
 }
-fn hotkey() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘ K"
-    } else {
-        "Ctrl K"
-    }
-}
-
 impl Deck {
     fn notices(&self) -> Div {
         let mut notices = col().flex_none();
@@ -240,7 +231,6 @@ impl Render for Deck {
             .text_color(rgb(FG))
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|d, _: &Refresh, _, cx| d.reload(cx)))
-            .on_action(cx.listener(|d, _: &Find, _, cx| d.go(Page::Search, cx)))
             .on_action(cx.listener(|d, _: &ShowPools, _, cx| {
                 if d.panels.iter().any(|p| p.tool == Tool::Cpa) {
                     d.go(Page::Section(Tool::Cpa, 0), cx)

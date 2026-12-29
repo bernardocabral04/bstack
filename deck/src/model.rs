@@ -7,7 +7,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Self::Fleet, Self::Home, Self::Cpa];
+    pub const ALL: [Tool; 3] = [Self::Cpa, Self::Fleet, Self::Home];
 
     pub fn label(self) -> &'static str {
         match self {

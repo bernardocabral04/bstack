@@ -370,13 +370,6 @@ impl Deck {
             .children(item.members.iter().enumerate().map(|(n, skill)| {
                 let key = skill.key.clone();
                 let expanded = self.expanded.as_ref() == Some(&key);
-                let matched = self.page == Page::Search
-                    && !self.query.is_empty()
-                    && self
-                        .query
-                        .to_lowercase()
-                        .split_whitespace()
-                        .any(|q| skill.key.to_lowercase().contains(q));
                 col()
                     .flex_none()
                     .child(
@@ -386,7 +379,7 @@ impl Deck {
                             .aria_label(skill.key.clone())
                             .cursor_pointer()
                             .hover(|h| h.bg(rgb(ACTIVE)))
-                            .child(icon("Skills", 14., if matched { GOOD } else { BLUE }))
+                            .child(icon("Skills", 14., BLUE))
                             .child(short(&skill.title, 13., FG))
                             .child(spacer())
                             .child(short(

@@ -18,7 +18,7 @@ use model::Tool;
 use std::{env, path::PathBuf};
 use ui::Deck;
 
-actions!(deck, [Quit, Refresh, Find, ShowPools]);
+actions!(deck, [Quit, Refresh, ShowPools]);
 
 #[derive(Default)]
 struct Options {
@@ -97,15 +97,6 @@ fn main() {
                 KeyBinding::new(refresh, Refresh, None),
                 KeyBinding::new(
                     if cfg!(target_os = "macos") {
-                        "cmd-k"
-                    } else {
-                        "ctrl-k"
-                    },
-                    Find,
-                    None,
-                ),
-                KeyBinding::new(
-                    if cfg!(target_os = "macos") {
                         "cmd-shift-p"
                     } else {
                         "ctrl-shift-p"
@@ -118,7 +109,6 @@ fn main() {
             cx.set_menus([
                 Menu::new("Deck").items([MenuItem::action("Quit Deck", Quit)]),
                 Menu::new("View").items([
-                    MenuItem::action("Search", Find),
                     MenuItem::action("Show Pools", ShowPools),
                     MenuItem::separator(),
                     MenuItem::action("Refresh", Refresh),
@@ -166,9 +156,6 @@ fn main() {
                     "managed-job",
                     "jobs-empty",
                     "attention",
-                    "search",
-                    "detail",
-                    "return",
                     "pool",
                     "member",
                     "alerts",

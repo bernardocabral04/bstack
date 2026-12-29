@@ -34,15 +34,6 @@ impl Deck {
             )
             .child(spacer())
             .when(count > 0, |d| d.child(txt(count.to_string(), 12., WARN)))
-            .when(page == Page::Search, |d| {
-                d.child(
-                    txt(hotkey(), 11., SUB)
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(0x37383c)),
-                )
-            })
             .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
     }
     pub(super) fn rail(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -51,7 +42,6 @@ impl Deck {
             .px(px(10.))
             .pt(px(6.))
             .pb(px(if compact { 8. } else { 20. }))
-            .child(self.link(Page::Search, 0, compact, cx))
             .child(self.link(Page::Attention, 2, compact, cx));
         for (i, p) in self.panels.iter().enumerate() {
             menu = menu.child(

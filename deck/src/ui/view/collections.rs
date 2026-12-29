@@ -70,8 +70,6 @@ impl Deck {
             "No MCP servers selected for this context"
         } else if self.page == Page::Attention {
             "Nothing needs attention"
-        } else if self.page == Page::Search {
-            "No matches"
         } else {
             "No entries"
         }
@@ -263,32 +261,6 @@ impl Deck {
                     .child(spacer())
                     .child(icon("down", 14., SUB))
                     .on_click(cx.listener(|d, _, _, cx| d.go(Page::Section(Tool::Home, 0), cx))),
-            );
-        }
-        if page == Page::Search {
-            body = body.child(
-                row()
-                    .mx(px(10.))
-                    .mb(px(10.))
-                    .px(px(9.))
-                    .gap(px(5.))
-                    .rounded(px(8.))
-                    .h(px(29.))
-                    .flex_none()
-                    .bg(rgb(ACTIVE))
-                    .border_1()
-                    .border_color(rgb(BLUE))
-                    .child(icon("Search", 14., SUB))
-                    .child(short(
-                        if self.query.is_empty() {
-                            "Search Deck"
-                        } else {
-                            &self.query
-                        },
-                        13.,
-                        if self.query.is_empty() { SUB } else { FG },
-                    ))
-                    .child(div().w(px(1.)).h(px(15.)).bg(rgb(BLUE))),
             );
         }
         if page == Page::Section(Tool::Fleet, 0) {
