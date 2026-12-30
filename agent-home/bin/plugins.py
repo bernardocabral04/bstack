@@ -12,6 +12,26 @@ import capabilities as caps
 from capabilities import names, require
 
 
+def fleet_inventory():
+    """Only trust the installed Fleet CLI and its validated, active inventory."""
+    def query(command):
+        raw = subprocess.check_output([Path.home() / ".local/bin/fleet", "inventory", command, "--json"],
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        result = json.loads(raw)
+        require(result.get("version") == 1 and result.get("status") == "ok"
+                and result.get("source") == "fleet-inventory" and isinstance(result.get("data"), dict),
+                "Invalid Fleet inventory response.")
+        return result["data"]
+
+    status = query("status")
+    require(status.get("active") is True and status.get("effective") == "fleet-inventory"
+            and not status.get("override"), "Activate the native Fleet inventory first.")
+    data = query("export")
+    require(isinstance(data.get("machines"), dict) and isinstance(data.get("devices"), dict),
+            "Incomplete Fleet inventory.")
+    return data
+
+
 def skill_id(plugin, skill, separator=":"):
     require(separator in (":", "_"), f"Invalid skill separator: {separator}")
     return f"{plugin}{separator}{skill_sources.short(skill)}"
@@ -233,7 +253,7 @@ class Catalog:
         require(isinstance(rules, dict), "Invalid machine exclusions.")
         if not rules:
             return set(), active
-        fleet = json.loads((self.root / "fleet/machines.json").read_bytes())
+        fleet = fleet_inventory()["machines"]
         if machine is None:
             host = socket.gethostname().split(".")[0].lower()
             machine = next((k for k, v in fleet.items() if v["host"] == host), None)

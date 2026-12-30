@@ -2,7 +2,7 @@
 
 Keep one set of instructions, contexts and skills for your coding agents in [T3 Code](https://t3.codes/). Select a plugin for a whole team, narrow it to one project or exclude a skill in a subfolder. Each agent gets the selection for its working directory.
 
-The program lives in this repository. Your instructions and plugin choices live in a separate directory you control. You can version that directory privately and reuse it across machines. Fleet is optional.
+The program lives in this repository. Your instructions and plugin choices live in a separate directory you control. You can version that directory privately and reuse it across machines. Fleet is optional. If you configure machine-specific exclusions, Agent Home resolves the host against the active native inventory using `~/.local/bin/fleet inventory status` and `inventory export`. An unavailable or inactive inventory stops that selection.
 
 ## Try it
 
