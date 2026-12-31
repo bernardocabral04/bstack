@@ -23,6 +23,7 @@ ROOT = HERE.parents[1]
 TARGETS = (("darwin", "arm64"), ("linux", "amd64"))
 TOOLS = (
     "scripts/install/build_release.py",
+    "scripts/install/clients.py",
     "scripts/install/fleet_install.py",
     "scripts/install/machines.py",
     "scripts/install/rehearse.py",

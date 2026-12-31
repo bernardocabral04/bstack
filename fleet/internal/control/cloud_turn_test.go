@@ -261,6 +261,14 @@ func TestCloudTurnLive(t *testing.T) {
 		t.Fatal(r, err)
 	}
 	e.Policy.Budget = 10
+	before := hash(state(t, e))
+	r, err = e.CloudRun(ctx, "another", turnArgs, true, time.Time{})
+	plan, ok := r.(Plan)
+	if err != nil || !ok || !slices.Equal(plan.Obstacles, []string{"capacity"}) ||
+		!slices.Contains(plan.Warnings, "capacity_queue") || !slices.Contains(plan.Warnings, "task_turn_scoped") ||
+		hash(state(t, e)) != before || !slices.Equal(turnCalls(t, home), want) {
+		t.Fatal("preview hid the unreleased generation or sent a request", r, err)
+	}
 	if _, err = e.CloudRun(ctx, "another", turnArgs, false, time.Time{}); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}

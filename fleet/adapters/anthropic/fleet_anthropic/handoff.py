@@ -12,6 +12,7 @@ import secrets
 import shlex
 import subprocess
 
+from . import turns
 from . import claude, claude_code, guest, journal, receiver
 from .config import ORIGIN
 from .journal import DONE, SENDING, SENT
@@ -50,18 +51,19 @@ def _write(path, text):
     os.replace(draft, path)
 
 
-def prepare(cfg, target_name, name, generation, checkout):
+def prepare(cfg, target_name, name, generation, checkout, *, emitter=None):
     """Repeating it gives the same message, so a lost command never becomes a second identity."""
+    sender = turns.require(emitter)
     target = cfg.target(target_name)
     cli = target.cli
     if cli is None:
         blocked("cli_target_required")
     if cli.create or cli.routine:
         blocked("handoff_unnecessary")
-    client = claude_code.Client(cli, cfg.stateDir)
+    client = claude_code.Client(cli, cfg.stateDir, emitter=emitter)
     folder = _checkout(checkout, client.environ())
     client.check()
-    client.quota()
+    client.quota(for_turn=True)
     with journal.machine(cfg.stateDir, name) as m:
         gen = m.generation(generation, create=True)
         if gen.get("externalId"):
@@ -74,7 +76,7 @@ def prepare(cfg, target_name, name, generation, checkout):
         if handoff.get("session"):
             blocked("handoff_adopted")
         prompt = Path(cfg.stateDir) / "handoffs" / f"{name}-g{generation}.txt"
-        _write(prompt, guest.prompt("ID", handoff["marker"], {"mode": "id"}))
+        sender.handoff(cli, prompt, guest.prompt("ID", handoff["marker"], {"mode": "id"}))
         m.save()
     # The same clean environment as every other call, so no key or proxy of that terminal reaches the client.
     env = " ".join(f"{k}={shlex.quote(v)}" for k, v in client.environ().items())

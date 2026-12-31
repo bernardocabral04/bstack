@@ -146,20 +146,26 @@ func (e *Engine) reserveMigration(q migrationRequest) (MigrationLease, error) {
 			}
 			for _, name := range slices.Sorted(maps.Keys(e.Policy.Workloads.MigrationTargets)) {
 				m := s.Machines[name]
-				if q.Machines != nil && !slices.Contains(q.Machines, name) || slices.Contains(q.Exclude, name) || !e.jobEligible(s, m, q.Profile) || s.heldForAnotherJob(m, "") {
+				if q.Machines != nil && !slices.Contains(q.Machines, name) || slices.Contains(q.Exclude, name) {
 					continue
 				}
 				identity := e.Policy.Workloads.MigrationTargets[name]
-				if !e.migrationApproved(s, m, identity) {
+				if !e.migrationApproved(s, m, identity) || s.heldForAnotherJob(m, "") || !e.jobEligible(s, m, q.Profile) {
 					continue
 				}
 				l.State, l.Reason, l.Machine, l.Target, l.Expires = "held", "", migrationMachine{name, identity}, migrationTarget(m), e.now().Unix()+int64(q.Limits.Seconds)
 				break
 			}
+			if !e.admissionPolicyCurrent(s) {
+				return ErrPolicy
+			}
 		}
 		switch q.Op {
 		case "commit":
 			if l.State == "held" {
+				if !e.admissionPolicyCurrent(s) {
+					return ErrPolicy
+				}
 				m := s.Machines[l.Machine.Name]
 				if !e.migrationApproved(s, m, l.Machine.Identity) || migrationTarget(m) != l.Target {
 					l.State, l.Reason = "released", "approval_withdrawn"

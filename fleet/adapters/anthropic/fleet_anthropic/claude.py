@@ -12,6 +12,7 @@ import re
 import subprocess
 import time
 
+from . import turns
 from .protocol import Stop, blocked, uncertain
 
 CLOUD = "https://claude.ai/code"
@@ -157,7 +158,8 @@ async def mac_chrome(cfg):
 
 class Claude:
     def __init__(self, chrome, cfg, target, *, sleep=asyncio.sleep, clock=time.monotonic, limits=None,
-                 deadline=None):
+                 deadline=None, emitter=None):
+        self.emitter = emitter
         self.chrome = chrome
         self.cfg = cfg
         self.target = target
@@ -263,6 +265,7 @@ class Claude:
         The new page must show this operation's marker. A page that only has a session URL may be
         another session reached by a stray navigation, and is never bound.
         """
+        sender = turns.require(self.emitter)
         s = await self.open(CLOUD)
         if weekly_limit(s):
             blocked("weekly_limit_reached")
@@ -298,7 +301,7 @@ class Claude:
         send = ref(s, r'button "Send" \[ref=')
         await mark()
         try:
-            await self.call("browser_click", target=send)
+            await sender.click(self, send)
             end = self.until(self.limits["session"])
             while True:
                 url = origin(await self.call("browser_snapshot"))
@@ -316,6 +319,7 @@ class Claude:
 
     async def send(self, text, marker, mark):
         """Send one message in the open session. After mark() every failure is uncertain."""
+        sender = turns.require(self.emitter)
         s = await self.snapshot()
         if PERMISSION in s:
             blocked("permission_required")
@@ -341,7 +345,7 @@ class Claude:
         send = ref(s, r'button "Send" \[ref=')
         await mark()
         try:
-            await self.call("browser_click", target=send)
+            await sender.click(self, send)
             if await self.delivered(marker):
                 return
         except (BrowserError, Stop):

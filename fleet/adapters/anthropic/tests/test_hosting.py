@@ -75,9 +75,12 @@ class SpawnTests(Case):
         self.assertNotIn(TOKEN, self.host.path.read_text())
         self.assertEqual(self.host.path.stat().st_mode & 0o777, 0o600)
         for flag, value in (("--name", name), ("--pull", "never"), ("--capacity", "1"), ("--drain-grace-sec", "0"),
-                            ("--cap-drop", "ALL"), ("--release-idle-session-min", "0"), ("--kill-session-after-min", "120")):
+                            ("--cap-drop", "ALL"), ("--release-idle-session-min", "0"), ("--kill-session-after-min", "120"),
+                            ("--nested-model-access", "false"), ("--confine-repo-settings", "enforce")):
+            self.assertEqual(runs[0].count(flag), 1)
             self.assertEqual(runs[0][runs[0].index(flag) + 1], value)
         self.assertNotIn("--privileged", runs[0])
+        self.assertNotIn("--trust-workspace", runs[0])
 
     def test_refused_orders(self):
         for reason, change in {"order_environment": {"CLAUDE_RUNNER_POOL_ID": "ccpool_other001"},

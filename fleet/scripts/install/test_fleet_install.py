@@ -4,6 +4,7 @@ python3 -B -m unittest discover -s scripts/install -v
 """
 
 import contextlib
+import fcntl
 import gzip
 import hashlib
 import importlib.util
@@ -449,6 +450,27 @@ class VerifyTests(Base):
 
 
 class InstallTests(Base):
+    def test_availability_reader_uses_only_installed_files(self):
+        path, digest = self.bundle("1.0.0")
+        layout = self.layout()
+        fi.apply_install(layout, path, digest, {})
+        folder = layout.current / "scripts/availability"
+        for name in ("assurance.py", "assurance_records.py"):
+            self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o400)
+        before = tree(self.home)
+        proc = subprocess.run(
+            [sys.executable, "-IBS", str(folder / "assurance.py"), "missing", "--state", "state"],
+            cwd=self.home, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "LANG": "C"},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+        )
+        self.assertEqual((proc.returncode, proc.stderr), (5, b""))
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["evidence"], "incomplete")
+        self.assertEqual(result["reasons"], ["file_missing"])
+        self.assertIs(result["canSend"], False)
+        self.assertIs(result["productionAuthorized"], False)
+        self.assertEqual(tree(self.home), before)
+
     def test_plan_is_default_and_writes_nothing(self):
         path, digest = self.bundle("1.0.0")
         before = tree(self.home)
@@ -715,6 +737,196 @@ class InstallTests(Base):
     def test_prefix_outside_home_refused(self):
         with self.assertRaises(fi.Refused):
             fi.Layout(str(self.tmp / "fora"))
+
+
+class PoolInstallTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.lay = self.layout()
+        self.root = self.home / ".local/state/fleet"
+        self.name = "e" * 64
+        self.send = self.root / "pool-sends" / (self.name + ".json")
+        self.claim = self.root / "pool-receipts" / self.name / "claim.json"
+        self.done = self.claim.with_name("done.json")
+        self.raw = '{"version":1,"private":"test-private-id"}'
+
+    def capable(self, tag):
+        src, fleet = self.source(tag)
+        with fleet.open("a") as f:
+            f.write("# pool-sends pool-receipts .rollout.lock fleet pool receipt ID\n")
+        return fi.build_bundle(src, fleet, tag, self.os, self.arch, self.out)
+
+    def denied(self, layout):
+        self.assertIn("recibo", " ".join(fi.plan_rollback(layout)[0]["blockers"]))
+        for force in (False, True):
+            with self.assertRaisesRegex(fi.Refused, "recibo"):
+                fi.apply_rollback(layout, force=force)
+
+    def test_incompatible_reinstallation_and_forced_rollback(self):
+        legacy = self.bundle("legacy")
+        self.assertNotIn("poolReceiptSchema", fi.read_bundle(*legacy)[0])
+        fi.apply_install(self.lay, *legacy, {})
+        safe = self.capable("new")
+        self.assertEqual(fi.read_bundle(*safe)[0]["poolReceiptSchema"], 1)
+        fi.apply_install(self.lay, *safe, {})
+        self.assertFalse(fi.plan_rollback(self.lay)[0]["blockers"])
+        for path in (self.send, self.claim, self.done):
+            with self.subTest(path=path):
+                write(path, self.raw, 0o600)
+                before = tree(self.home)
+                self.denied(self.lay)
+                self.assertIn("recibo", " ".join(fi.plan_install(self.lay, *legacy, {})[0]["blockers"]))
+                with self.assertRaisesRegex(fi.Refused, "recibo"):
+                    fi.apply_install(self.lay, *legacy, {})
+                self.assertEqual(tree(self.home), before)
+                if path == self.send:
+                    path.unlink()
+        # A script containing the old string markers does not prove a native reader.
+        with mock.patch("subprocess.run", side_effect=AssertionError):
+            self.assertIn("recibo", " ".join(fi.plan_install(self.lay, *safe, {})[0]["blockers"]))
+
+    def test_first_activation_cannot_remove_only_reader(self):
+        fi.apply_install(self.lay, *self.capable("reader"), {})
+        self.claim.parent.mkdir(parents=True)
+        self.denied(self.lay)
+        self.claim.parent.rmdir()
+        self.assertFalse(fi.plan_rollback(self.lay)[0]["blockers"])
+        write(self.send, "", 0o600)
+        self.denied(self.lay)
+
+    def test_launcher_only_rollback_cannot_orphan_receiver(self):
+        release = self.capable("new")
+        fi.apply_install(self.lay, *release, {})
+        fi.apply_install(self.lay, *release, {"launcher": True})
+        plan = fi.plan_rollback(self.lay)[0]
+        self.assertEqual([entry["path"] for entry in plan["steps"]], [str(self.lay.launcher)])
+        self.assertFalse(plan["blockers"])
+        write(self.claim, self.raw, 0o600)
+        before = tree(self.home)
+        self.denied(self.lay)
+        self.assertIn("lançador", " ".join(fi.plan_rollback(self.lay)[0]["blockers"]))
+        self.assertEqual(tree(self.home), before)
+
+    @mock.patch.object(fi, "verify_pool_readers")
+    def test_compatible_upgrade_and_rollback_preserve_uncertainty(self, probe):
+        fi.apply_install(self.lay, *self.capable("new"), {})
+        prior = self.lay.current.resolve()
+        write(self.claim, self.raw, 0o600)
+        before = fi.snapshot(self.lay)
+        fi.apply_install(self.lay, *self.capable("other"), {})
+        self.assertGreaterEqual(probe.call_count, 2)
+        with mock.patch.object(fi, "pool_reader", return_value=False):
+            self.denied(self.lay)
+        binary = prior/"bin/fleet"
+        original = binary.read_bytes()
+        binary.chmod(0o700)
+        binary.write_bytes(original + b"\n")
+        self.denied(self.lay)
+        binary.write_bytes(original)
+        binary.chmod(0o500)
+        fi.apply_rollback(self.lay)
+        self.assertEqual(before, fi.snapshot(self.lay))
+
+    def test_first_receipt_inside_lock_refuses_upgrade_from_unproven_reader(self):
+        fi.apply_install(self.lay, *self.capable("new"), {})
+        release = self.capable("other")
+        original = fi.Lock.__enter__
+        active = os.readlink(self.lay.current)
+        history = self.lay.load_state()
+
+        def reserve(lock):
+            held = original(lock)
+            self.claim.parent.mkdir(parents=True)
+            return held
+
+        with mock.patch.object(fi.Lock, "__enter__", reserve):
+            with self.assertRaisesRegex(fi.Refused, "recibo"):
+                fi.apply_install(self.lay, *release, {})
+        self.assertEqual(os.readlink(self.lay.current), active)
+        self.assertEqual(self.lay.load_state(), history)
+        self.assertEqual(list(self.claim.parent.iterdir()), [])
+
+    def test_recheck_keeps_reader_and_installer_bound_to_the_same_manifest(self):
+        fi.apply_install(self.lay, *self.capable("prior"), {})
+        installer = self.lay.current.resolve() / "libexec/fleet_install.py"
+        fi.apply_install(self.lay, *self.capable("active"), {})
+        self.claim.parent.mkdir(parents=True)
+        with mock.patch.object(fi, "verify_pool_readers") as probe:
+            self.assertFalse(fi.plan_rollback(self.lay)[0]["blockers"])
+            probe.assert_called_once()
+            probe.reset_mock()
+            installer.chmod(0o700)
+            installer.write_bytes(installer.read_bytes() + b"\n")
+            installer.chmod(0o500)
+            self.denied(self.lay)
+            probe.assert_not_called()
+
+    def test_refuse_received_result_changed_during_verification(self):
+        fi.apply_install(self.lay, *self.capable("prior"), {})
+        fi.apply_install(self.lay, *self.capable("active"), {})
+        self.claim.parent.mkdir(parents=True)
+        active = os.readlink(self.lay.current)
+        with mock.patch.object(fi, "verify_pool_readers", side_effect=lambda *_: write(self.claim, self.raw, 0o600)):
+            with self.assertRaisesRegex(fi.Refused, "recibo"):
+                fi.apply_rollback(self.lay)
+        self.assertEqual(os.readlink(self.lay.current), active)
+        self.assertEqual(self.claim.read_text(), self.raw)
+
+    def test_snapshots_compare_bytes_and_reservations_without_identifiers(self):
+        self.claim.parent.mkdir(parents=True)
+        empty = fi.snapshot(self.lay)
+        self.claim.parent.rmdir()
+        self.assertTrue(fi.preserved(empty, fi.snapshot(self.lay))["problems"])
+        write(self.claim, self.raw, 0o600)
+        write(self.send, self.raw, 0o600)
+        claimed = fi.snapshot(self.lay)
+        self.assertFalse(claimed["problems"])
+        self.assertNotIn("test-private-id", json.dumps(claimed))
+        self.assertNotIn(self.name, json.dumps(claimed))
+        write(self.done, self.raw, 0o600)
+        finished = fi.snapshot(self.lay)
+        self.assertFalse(fi.preserved(claimed, finished)["problems"])
+        self.assertTrue(fi.preserved(finished, claimed)["problems"])
+        for path in (self.send, self.claim, self.done):
+            write(path, self.raw + "\n", 0o600)
+            self.assertTrue(fi.preserved(finished, fi.snapshot(self.lay))["problems"])
+            write(path, self.raw, 0o600)
+
+    def test_untrusted_or_unknown_record_blocks_any_downgrade(self):
+        fi.apply_install(self.lay, *self.capable("new"), {})
+        fi.apply_install(self.lay, *self.capable("other"), {})
+        target = write(self.tmp/"outside", self.raw, 0o600)
+        self.send.parent.mkdir(parents=True)
+        for kind in ("symlink", "hardlink", "unknown", "public", "partial", "huge", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    self.send.symlink_to(target)
+                elif kind == "hardlink":
+                    os.link(target, self.send)
+                elif kind == "fifo":
+                    os.mkfifo(self.send, 0o600)
+                elif kind == "public":
+                    write(self.send, self.raw)
+                else:
+                    write(self.send, {"unknown": '{"version":2}', "partial": "{", "huge": "x"*8193}[kind], 0o600)
+                self.assertTrue(fi.snapshot(self.lay)["problems"])
+                self.denied(self.lay)
+                self.send.unlink()
+        self.assertEqual(target.read_text(), self.raw)
+
+    def test_install_excludes_concurrent_receipt_including_custom_prefix(self):
+        bundle = self.capable("new")
+        fi.apply_install(self.lay, *bundle, {})
+        custom = fi.Layout(self.home / "other")
+        with self.lay.lock.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            for layout in (self.lay, custom):
+                with self.assertRaisesRegex(fi.Refused, "curso"):
+                    fi.apply_install(layout, *bundle, {})
+                with self.assertRaisesRegex(fi.Refused, "curso"):
+                    fi.apply_rollback(layout, force=True)
+        self.assertFalse(custom.current.exists())
+        fi.apply_rollback(self.lay)
 
 
 class ServiceTests(Base):
@@ -1265,7 +1477,7 @@ class SnapshotTests(Base):
         super().setUp()
         self.lay = self.layout()
         folder = self.lay.pools.parent
-        write(folder / "inventory.json", '{"machines": "endereco-privado"}\n', 0o600)
+        write(folder / "inventory.json", '{"machines": {"peer": {"ssh": "endereco-privado"}}}\n', 0o600)
         write(self.lay.pools, "{}\n", 0o600)
         write(self.lay.config / "hosts.json", '{"token": "segredo-hosts"}\n', 0o600)
         write(self.lay.config / "nome-privado.json", "{}\n", 0o600)
@@ -1392,6 +1604,20 @@ class SnapshotTests(Base):
             self.engine(dict(self.doc(), version=11), mode)
         fi.apply_rollback(self.lay)
 
+    def test_rollback_preserves_revocation_and_ardia_policy(self):
+        with mock.patch.object(fi, "STATE_SCHEMA", 16):
+            older = self.bundle("0.2.0-rc127.1")
+        fi.apply_install(self.lay, *older, {})
+        fi.apply_install(self.lay, *self.bundle("0.2.0-rc128.1"), {})
+        for mode in ("live", "simulation"):
+            self.engine(dict(self.doc(), version=17), mode)
+            before = tree(self.home)
+            with self.assertRaisesRegex(fi.Refused, f"base .*{mode}.*formato 17"):
+                fi.apply_rollback(self.lay, force=True)
+            self.assertEqual(tree(self.home), before)
+            self.engine(dict(self.doc(), version=16), mode)
+        fi.apply_rollback(self.lay)
+
     def test_rc60_rollback_protects_diagnostics_and_provider_evidence(self):
         with mock.patch.object(fi, "STATE_SCHEMA", 12):
             fi.apply_install(self.lay, *self.bundle("0.2.0-rc60.2"), {})
@@ -1481,6 +1707,26 @@ class SnapshotTests(Base):
 
 
 class DigestRules(Base):
+    def test_optional_ardia_has_its_own_pin_and_covers_all_openai_modules(self):
+        src, fleet = self.source("1.0.0")
+        root = src / "adapters/openai"
+        exe = root / "fleet-openai-ardia"
+        exe.unlink(missing_ok=True)
+        old = fi.index({n: {"sha256": "", "exec": e} for n, _, e in fi.adapter_files(src)})[0]
+        write(exe, "#!/bin/sh\n", 0o755)
+        path, digest = fi.build_bundle(src, fleet, "1.0.0", self.os, self.arch, self.out)
+        adapters = fi.read_bundle(path, digest)[0]["adapters"]
+        self.assertIn("openai/fleet-openai-ardia", adapters)
+        self.assertEqual({k:v for k,v in adapters.items() if k != "openai/fleet-openai-ardia"}, old)
+        before = fi.adapter_digest(exe)
+        module = write(root / "fleet_openai/ardia_controller.py", "# one\n")
+        added = fi.adapter_digest(exe)
+        self.assertNotEqual(before, added)
+        module.write_text("# two\n")
+        self.assertNotEqual(fi.adapter_digest(exe), added)
+        module.unlink()
+        self.assertEqual(fi.adapter_digest(exe), before)
+
     def test_cli_variant_keeps_the_main_key_and_covers_the_package(self):
         src, fleet = self.source("1.0.0")
         for name in ("anthropic", "openai"):
@@ -1493,6 +1739,42 @@ class DigestRules(Base):
         before = fi.adapter_digest(exe)
         write(src / "adapters/openai/fleet_openai/core.py", "# outro\n")
         self.assertNotEqual(fi.adapter_digest(exe), before)
+
+    def test_official_adapters_refuse_unapproved_neighbours(self):
+        for name in fi.OFFICIAL:
+            src, _ = self.source(name)
+            root = src / "adapters" / name.split("-")[1]
+            pkg = root / f"fleet_{root.name}"
+            exe = write(root / name, "#!/bin/sh\n", 0o755)
+            clean = fi.adapter_digest(exe)
+            for rel in ("notes/plan.txt", "other-tool", "other.lock", "uv.lock", ".venv/lib/site.py", "tests/test_x.py",
+                        "__pycache__/json.pyc", f"{pkg.name}/data/prices.json"):
+                write(root / rel, "outro\n")
+            (root / "dangling").symlink_to("missing")
+            self.assertEqual(fi.adapter_digest(exe), clean, name)
+            lock = write(root / f"{name}.lock", "version = 1\n")
+            if name in fi.UV_STARTED:
+                with self.assertRaisesRegex(fi.Refused, "uv"):
+                    fi.adapter_digest(exe)
+            else:
+                self.assertEqual(fi.adapter_digest(exe), clean, name)
+            lock.unlink()
+            for rel in ("extra.py", "extra.pyc", "extra.abi3.so", "extra/__init__.py", "extra/deep/er/module.py",
+                        f"{pkg.name}/core/__init__.py", f"{pkg.name}/core.abi3.so"):
+                plant = write(root / rel, "")
+                with self.subTest(name=name, plant=rel), self.assertRaisesRegex(fi.Refused, "código Python"):
+                    fi.adapter_digest(exe)
+                plant.unlink()
+            self.assertEqual(fi.adapter_digest(exe), clean, name)
+
+    def test_package_with_unapproved_code_is_not_activated(self):
+        src, fleet = self.source("1.0.0")
+        write(src / "adapters/openai/fleet_openai/extra/__init__.py", "")
+        path, digest = fi.build_bundle(src, fleet, "1.0.0", self.os, self.arch, self.out)
+        layout = self.layout()
+        with self.assertRaisesRegex(fi.Refused, "código Python"):
+            fi.apply_install(layout, path, digest, {})
+        self.assertFalse(os.path.lexists(layout.current))
 
 
 class DigestConformance(Base):

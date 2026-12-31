@@ -79,12 +79,13 @@ const (
 type rule struct{ category, message, avoid string }
 
 const (
-	noRepeat  = "Não repitas o pedido nem uses outro ID. Pode já ter produzido efeitos."
-	noRelease = "Não dês o recurso como libertado nem cries outro no mesmo lugar sem confirmação do fornecedor."
-	noTrust   = "Não assumas que o acesso terminou."
-	noAssume  = "Não uses a última leitura como estado atual."
-	noSpend   = "Não aumentes limites nem aprovações para calar o alerta."
-	noStart   = "Não inicies outro coordenador sem confirmar qual é o titular."
+	noRepeat    = "Não repitas o pedido nem uses outro ID. Pode já ter produzido efeitos."
+	noRelease   = "Não dês o recurso como libertado nem cries outro no mesmo lugar sem confirmação do fornecedor."
+	noTrust     = "Não assumas que o acesso terminou."
+	noAssume    = "Não uses a última leitura como estado atual."
+	noSpend     = "Não aumentes limites nem aprovações para calar o alerta."
+	noStart     = "Não inicies outro coordenador sem confirmar qual é o titular."
+	archiveNote = "Arquivo confirmado. Falta a prova de libertação do fornecedor. A reserva mantém-se."
 )
 
 var rules = map[string]rule{
@@ -129,6 +130,9 @@ func (v *evaluator) add(name string, sev Severity, source string, s Subject, e E
 	e.Reason, e.Stage = code(e.Reason), code(e.Stage)
 	a := Alert{ID: alertID(name, s), Code: name, Category: k.category, Severity: sev, Message: k.message, Subject: s, Evidence: e, Source: source,
 		Action: Action{Argv: append(append([]string{"fleet"}, argv...), "--json"), Effect: effect, Avoid: k.avoid}}
+	if name == "release_pending" && sev == Info && e.Reason == "archived_unverified" {
+		a.Message = archiveNote
+	}
 	if v.o.simulate {
 		a.Action.Argv = append(a.Action.Argv, "--simulate")
 	}
@@ -263,6 +267,16 @@ func (op operation) removes() bool {
 	return op.Action == "destroy" || op.Action == "remove" || op.Stage == "cleanup_pending"
 }
 
+// Only downgrade a warning when the manager and the corresponding retirement
+// agree. A partial read or an older manager cannot establish this distinction.
+func (r *readings) archived(op operation, m machine) bool {
+	return r.ok("operations") && r.ok("status") && op.Status == "blocked" && r.status.Operations[op.ID] == op.Status && op.Action == "destroy" &&
+		op.Stage == "cleanup_pending" && op.Reason == "archived" && m.Generation == op.Generation &&
+		m.Managed && m.Phase == "cleanup_pending" && m.Reason == "archived" &&
+		m.ReleaseState == "archived_unverified" && (m.Provider == "anthropic" || m.Provider == "openai") &&
+		(m.ReleaseBlocker == "release_proof_missing" || m.ReleaseBlocker == "identity_incomplete")
+}
+
 // unattended is true when the coordinator is inactive and nothing explains it.
 // The heartbeat stops while the scheduler itself waits for a long operation.
 func (v *evaluator) unattended() bool {
@@ -297,6 +311,10 @@ func (v *evaluator) work() {
 			}
 			if m, ok := v.r.status.Machines[op.Name]; ok && m.Generation == op.Generation {
 				e.Values = map[string]int{"heldCents": m.Cost}
+				if v.r.archived(op, m) {
+					sev, e.Reason, e.Codes = Info, m.ReleaseState, []string{m.ReleaseBlocker}
+					get = []string{"operation", "releases"}
+				}
 			}
 			v.add("release_pending", sev, "operations", Subject{"machine", numbered(op.Name, op.Generation), op.Name, op.Generation}, e, localRead, get...)
 		case op.Status == "uncertain":

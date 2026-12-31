@@ -587,7 +587,8 @@ def supervisor(lay):
 class Runner:
     """Mantém um único `fleet daemon`. O launchd ou o systemd mantêm este processo."""
 
-    def __init__(self, lay):
+    def __init__(self, lay, handover=None):
+        self.inherited = () if handover is None else (handover,)
         self.lay, self.stop, self.child, self.failures = lay, False, None, 0
         self.me = {"pid": os.getpid(), "birth": birth(os.getpid())}
         self.state = {"version": 1, "state": "starting", "runner": self.me, "child": None, "restarts": 0, "lastExit": None}
@@ -656,7 +657,7 @@ class Runner:
         extra = ["--notify-ready"] if passive else []
         try:
             self.child = subprocess.Popen([version["path"], "daemon", mode, "--json", *extra], env=child_env(self.lay, config), cwd=self.lay.home,
-                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, pass_fds=self.inherited)
         finally:
             os.close(log)
         pid = self.child.pid
@@ -756,15 +757,25 @@ class Runner:
 
 def run_service(lay):
     os.umask(0o077)
-    fd = os.open(lay.dir / ".run.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Refused("o serviço já está em execução")
-    r = Runner(lay)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, r.on_signal)
-    return r.loop()
+    # Este bloqueio é distinto do .lock usado pelos comandos de controlo.
+    # O filho conserva-o até sair mesmo se o supervisor for interrompido.
+    with contextlib.ExitStack() as stack:
+        guard = os.open(lay.prefix / ".handover.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        stack.callback(os.close, guard)
+        try:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("transferência da base em curso")
+        fd = os.open(lay.dir / ".run.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        stack.callback(os.close, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("o serviço já está em execução")
+        r = Runner(lay, guard)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, r.on_signal)
+        return r.loop()
 
 
 # ---------------------------------------------------------------- saúde

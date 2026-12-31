@@ -19,7 +19,7 @@ import support
 from channel_vm import LocalVM, bins, encrypt, free_port
 from fake_claude import VM, FakeClaude
 from fleet_anthropic import guest
-from fleet_anthropic.actions import Adapter
+from anthropic_double import Adapter
 from fleet_anthropic.protocol import Stop, parse_request
 from test_actions import LIMITS, Clock
 

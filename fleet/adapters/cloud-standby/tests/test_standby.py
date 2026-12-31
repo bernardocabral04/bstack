@@ -7,6 +7,7 @@ import ssl
 import subprocess as sp
 import time
 import unittest
+from pathlib import Path
 
 from support import (BOOT, IP, NODE, ROOT, SESSION_HASH, Lab, channel, common, config, integrity, make_cert,
                      provision, transport, wire, write_json)
@@ -77,6 +78,24 @@ class Config(Lab):
         self.assertEqual(self.stop_reason(self.provision, self.request("create")),
                          ("blocked", "program_digest_mismatch"))
         self.assertEqual(self.provider_calls(), [])
+
+    def test_unapproved_neighbours_stop_before_effect(self):
+        exe = Path(self.b_raw["plans"]["fresh"]["adapter"]["path"])
+        pkg = exe.with_name(exe.name.replace("-", "_"))
+        clean = common.adapter_digest(exe)
+        for rel in ("notes.txt", "other.lock", "tests/test_x.py", "__pycache__/x.pyc", ".venv/x.py"):
+            (exe.parent / rel).parent.mkdir(exist_ok=True)
+            (exe.parent / rel).write_text("")
+        self.assertEqual(common.adapter_digest(exe), clean)
+        for plant in (Path(f"{exe}.lock"), exe.with_name("extra.py"), exe.parent / "extra/__init__.py",
+                      exe.parent / "extra/deep/module.py", pkg / "x.abi3.so", pkg / "x/__init__.py"):
+            with self.subTest(plant=plant.name):
+                plant.parent.mkdir(parents=True, exist_ok=True)
+                plant.write_text("")
+                self.assertEqual(self.stop_reason(self.provision, self.request("create")), ("blocked", "adapter_unsafe"))
+                plant.unlink()
+        self.assertEqual(self.provider_calls(), [])
+        self.assertEqual(common.adapter_digest(exe), clean)
 
     def test_fleet_adapter_digest_matches_go(self):
         fleet = ROOT.parents[1] / "bin/fleet"

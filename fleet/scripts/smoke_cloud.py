@@ -60,8 +60,9 @@ def exercise(home):
             else:
                 out = codex.main(raw, openai)
                 if json.loads(raw)["action"] == "create":
-                    nonce = journal.get(json.loads(raw)["requestId"])["nonce"]
-                    chrome.result = f"FLEET_PREP {nonce} {codex.BOOT} 1000 t3=1 env={codex.ENV_ID} tools=git:1"
+                    rec = journal.get(json.loads(raw)["requestId"])
+                    startup = " startup=100,200" if rec.get("startupProbe") else ""
+                    chrome.result = f"FLEET_PREP {rec['nonce']} {codex.BOOT} 1000 t3=1 env={codex.ENV_ID} tools=git:1{startup}"
             self.wfile.write(out.encode())
 
     def cli(*args, expected=0):

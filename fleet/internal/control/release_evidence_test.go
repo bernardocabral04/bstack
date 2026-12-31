@@ -220,7 +220,10 @@ func TestReleaseEvidenceStaleOrIncomplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	bill.JournalRef = r.Cases[0].JournalRef
-	verifiedEvidence(t, e, bill)
+	if _, err = reviewEvidence(e, bill, ""); !errors.Is(err, ErrIdentity) {
+		t.Fatal(err)
+	}
+	earlierBill(t, e, "trial", bill)
 	if s := state(t, e); len(s.Machines) != 1 {
 		t.Fatal("bill released a machine")
 	}

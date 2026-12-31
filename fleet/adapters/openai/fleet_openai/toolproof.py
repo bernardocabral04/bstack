@@ -29,7 +29,7 @@ def command(rec, tgt):
     return profile.script(nonce=rec["nonce"], name=rec["name"], generation=rec["generation"],
                           port=rec["args"]["port"], t3_path=tgt["t3Path"], t3_version=tgt["t3Version"],
                           profile=rec["profile"], fetch=tgt["fetchT3"], sample=tgt["sampleHTTP"],
-                          cli=rec.get("cli"), first_task=rec["firstTask"])
+                          cli=rec.get("cli"), first_task=rec["firstTask"], diagnostics=bool(rec.get("startupProbe")))
 
 
 def prompt(rec, body):
@@ -46,6 +46,11 @@ def canonical_line(rec, prep, sample_http):
     """Reject duplicate fields, trailing text and missing HTTP windows."""
     tools = profile.probes(rec["profile"]) + (["fleet"] if rec.get("cli") else [])
     values = ",".join(f"{key}:{int(prep['tools'][key])}" for key in tools)
+    startup = ""
+    if rec.get("startupProbe"):
+        require("startup" in prep)
+        timing = prep["startup"]
+        startup = f" startup={timing['identityMs']},{timing['elapsedMs']}"
     window = ""
     require(sample_http == ("window" in prep))
     if sample_http:
@@ -53,7 +58,7 @@ def canonical_line(rec, prep, sample_http):
         require(end - start >= 10000)
         window = f" window={start}-{end}"
     return (f"FLEET_PREP {rec['nonce']} {prep['bootId']} {prep['uid']} t3=1 "
-            f"env={prep['environmentId']} tools={values or '-'}{window} "
+            f"env={prep['environmentId']} tools={values or '-'}{startup}{window} "
             f"task={tasks.GIT_ROUNDTRIP}:{tasks.blob(rec['nonce'], rec['name'], rec['generation'])}")
 
 

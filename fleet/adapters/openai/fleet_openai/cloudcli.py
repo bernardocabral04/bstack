@@ -6,7 +6,7 @@ this process and writes its JSONL to a private file. Later actions only read tha
 
 The file is created exclusively and named after the turn's token, so a token is submitted at most
 once. The client keeps a lock on it through its stdout. A free lock means the client has ended.
-A small parent (supervise.py) carries cancellation and the time limit and records how it ended.
+The original parent carries cancellation and records how it ended. New model turns are blocked.
 
 What an ended client proves, from the source of the pinned version:
 - It writes `thread.started` before it submits the prompt. An empty log means nothing was submitted.
@@ -21,23 +21,26 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
 
 from . import identity
-from .protocol import EXTERNAL_ID, blocked, uncertain
+from .protocol import EXTERNAL_ID, blocked, require_emitter, uncertain
 
 NAME = "codex-cli"
-# Versions whose source was read for the rules above. No client of another version is ever started.
-REVIEWED = ("0.177.4",)
+# The requested model and effort are not provider receipts.
+MODEL = "gpt-6-luna"
+EFFORT = "low"
+LEGACY_VERSION = "0.177.4"
+EFFORT_VERSION = "0.180.0"
+REVIEWED = (LEGACY_VERSION, EFFORT_VERSION)
+WORKSPACE_PIN = re.compile(r'forced_chatgpt_workspace_id="[A-Za-z0-9][A-Za-z0-9-]{7,63}"')
 START_WAIT = 90
 CANCEL_WAIT = 90
 CANCEL_GRACE = 60
 ATTEND_WAIT = 5
 POLL = 0.5
-SUPERVISOR = Path(__file__).with_name("supervise.py")
 QUERY_TIMEOUT = 20
 MAX_EVENTS = 8 << 20
 MAX_ERROR = 64 << 10
@@ -119,17 +122,55 @@ def account(client):
     return ["-c", f'forced_chatgpt_workspace_id="{client["workspace"]}"']
 
 
-def create_args(env_id, client):
-    return ["exec", "--cloud", "--env", env_id, "--json", "--skip-git-repo-check", *account(client), "-"]
+def effort_args(version):
+    if version not in REVIEWED:
+        raise blocked("codex_version_unreviewed")
+    if (MODEL, EFFORT) != ("gpt-6-luna", "low"):
+        raise blocked("provider_turn_unconfirmed")
+    return ["--effort", EFFORT] if version == EFFORT_VERSION else []
 
 
-def resume_args(external_id, client):
+def create_args(env_id, client, *, version=LEGACY_VERSION):
+    # Keep RC100's exact ordering when reconstructing a 0.177.4 request.
+    return ["exec", "--cloud", "--env", env_id, "--json", "--skip-git-repo-check",
+            *account(client), "--model", MODEL, *effort_args(version), "-"]
+
+
+def resume_args(external_id, client, *, version=LEGACY_VERSION):
     # The CLI refuses --env and --model here. The task keeps its saved environment and model.
-    assert EXTERNAL_ID.fullmatch(external_id)
-    return ["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", *account(client), external_id, "-"]
+    if not isinstance(external_id, str) or not EXTERNAL_ID.fullmatch(external_id):
+        raise blocked("provider_turn_unconfirmed")
+    return ["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", *account(client),
+            *effort_args(version), external_id, "-"]
+
+
+def verify_request(args, version):
+    """Recheck the reviewed argument list before opening a journal or passing it to a double."""
+    from . import config
+    if not isinstance(args, list) or not all(isinstance(s, str) for s in args):
+        raise blocked("provider_turn_unconfirmed")
+    match args:
+        case ["exec", "--cloud", "--env", env, "--json", "--skip-git-repo-check", "-c", pin,
+              "--model", model, *flags, "-"]:
+            valid = (model == MODEL and config.ENV_ID.fullmatch(env)
+                     and env.rpartition("~")[2] not in config.DEFAULT_ENV_IDS)
+        case ["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", "-c", pin,
+              *flags, thread, "-"]:
+            valid = EXTERNAL_ID.fullmatch(thread)
+        case _:
+            raise blocked("provider_turn_unconfirmed")
+    if not valid or not WORKSPACE_PIN.fullmatch(pin) or flags != effort_args(version):
+        raise blocked("provider_turn_unconfirmed")
 
 
 def query(codex, *args):
+    # This helper only has two read-only call sites. It must not be a second
+    # general-purpose invocation path for a client with access to Cloud.
+    if args != ("--version",) and not (
+            len(args) == 4 and args[:2] == ("login", "-c") and args[3] == "status"
+            and isinstance(args[2], str)
+            and WORKSPACE_PIN.fullmatch(args[2])):
+        raise blocked("provider_turn_unconfirmed")
     try:
         return subprocess.run([codex["path"], *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               errors="replace", env=environment(codex), cwd="/", timeout=QUERY_TIMEOUT)
@@ -137,13 +178,20 @@ def query(codex, *args):
         raise blocked("codex_unavailable") from None
 
 
-def check_version(codex, client=None):
-    if codex["version"] not in REVIEWED:
-        raise blocked("codex_version_unreviewed")
+def read_version(codex):
     version = query(codex, "--version")
     if version.returncode:
         raise blocked("codex_unavailable")
-    if version.stdout.strip() != "codex-cli " + codex["version"]:
+    for known in REVIEWED:
+        if version.stdout.strip() == "codex-cli " + known:
+            return known
+    raise blocked("codex_version_mismatch")
+
+
+def check_version(codex, client=None):
+    if codex["version"] not in REVIEWED:
+        raise blocked("codex_version_unreviewed")
+    if read_version(codex) != codex["version"]:
         raise blocked("codex_version_mismatch")
 
 
@@ -223,10 +271,12 @@ class Runs:
     def cancellation(self, token):
         return self.root / (token + ".cancel")
 
-    def launch(self, codex, args, message, token, limit, mark):
+    def launch(self, codex, args, message, token, limit, mark, *, emitter=None):
         """Create the log, call mark(), then start one detached client. The prompt is complete by then.
 
         The log comes first: a journal that says "sent" always has one, so its absence stays suspicious."""
+        sender = require_emitter(emitter)
+        verify_request(args, codex["version"])
         cwd = self.root / "cwd"
         cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
@@ -239,10 +289,9 @@ class Runs:
                 fcntl.flock(out, fcntl.LOCK_EX)
                 err = os.open(self.errors(token), flags, 0o600)
                 try:
-                    mark()
-                    subprocess.Popen([sys.executable, "-IB", str(SUPERVISOR), str(self.root / token), str(limit),
-                                      str(CANCEL_GRACE), "--", codex["path"], *args], stdin=prompt, stdout=out,
-                                     stderr=err, env=environment(codex), cwd=cwd, start_new_session=True)
+                    sender.launch(mark, self.root / token, limit, CANCEL_GRACE, [codex["path"], *args],
+                                  stdin=prompt, stdout=out, stderr=err, env=environment(codex), cwd=cwd,
+                                  start_new_session=True)
                 except OSError:
                     raise NotStarted from None
                 finally:

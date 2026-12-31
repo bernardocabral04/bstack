@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -300,21 +301,121 @@ class Isolation(Projects):
         self.run_project("two", argv)
         self.assertEqual(self.leftovers(), [])
 
-    def test_lost_supervisor_keeps_the_folder_until_resolved(self):
-        argv = self.approve("import time; time.sleep(60)", externalId=EXTERNAL)
-        self.submit("lost", argv, receiptId=RECEIPT)
+    def eventually(self, condition):
         deadline = time.monotonic() + 5
-        while not self.record("lost").get("jobPid") and time.monotonic() < deadline:
-            time.sleep(0.05)
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.02)
+        self.fail("process transition not confirmed")
+
+    def resolve(self, rid, *options):
+        return fc.operator(["resolve", "worker-03", rid, "1", *options], self.policy, lambda *_: self.runner)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux subreaper")
+    def test_no_seal_while_unmarked_descendant_can_still_write(self):
+        gate = self.tmp / "release"
+        ready = self.tmp / "ready"
+        child = ("import pathlib,time\n"
+                 f"pathlib.Path({str(ready)!r}).touch()\n"
+                 "limit=time.monotonic()+15\n"
+                 f"while time.monotonic()<limit and not pathlib.Path({str(gate)!r}).exists(): time.sleep(.02)\n"
+                 "pathlib.Path('out').write_text('final')")
+        argv = self.approve("import subprocess,sys,pathlib,time\n"
+                            "pathlib.Path('out').write_text('partial')\n"
+                            f"subprocess.Popen([sys.executable,'-I','-c',{child!r}],env={{}},"
+                            "start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                            f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(.02)",
+                            artifacts=["out"])
+        self.assertEqual(self.submit("hold", argv, receiptId=RECEIPT)[0]["status"], "running")
+        record = self.record("hold")
+        try:
+            self.eventually(lambda: ready.exists() and not ag.alive(record["supervisorPid"],record["supervisorStart"]))
+            self.assertEqual(self.status("hold",receiptId=RECEIPT)["status"], "running")
+            self.assertEqual(self.collect("hold")[0]["result"], {"status": "pending"})
+            self.assertEqual(len(self.leftovers()), 1)
+            self.assertFalse(any((self.state/"results").iterdir()))
+        finally:
+            gate.touch()
+        self.assertEqual(self.wait("hold",receiptId=RECEIPT)["status"], "succeeded")
+        path = Path(self.collect("hold")[0]["result"]["path"])
+        self.assertEqual((path/"artifacts/out").read_text(), "final")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux subreaper")
+    def test_lost_supervisor_waits_for_detached_descendant_and_explicit_discard(self):
+        gate = self.tmp / "release"
+        ready = self.tmp / "detached"
+        child = ("import os,pathlib,time\n"
+                 f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+                 "limit=time.monotonic()+15\n"
+                 f"while time.monotonic()<limit and not pathlib.Path({str(gate)!r}).exists(): time.sleep(.02)")
+        argv = self.approve("import subprocess,sys,time,pathlib\n"
+                            "pathlib.Path('partial').write_text('not a complete result')\n"
+                            f"subprocess.Popen([sys.executable,'-I','-c',{child!r}],env={{}},"
+                            "start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                            "time.sleep(15)", externalId=EXTERNAL, artifacts=["partial"])
+        self.assertEqual(self.submit("lost", argv, receiptId=RECEIPT)[0]["status"], "running")
         record = self.record("lost")
-        os.kill(record["supervisorPid"], signal.SIGKILL)
-        os.killpg(record["jobPid"], signal.SIGKILL)
-        time.sleep(0.3)
-        doc, code = self.collect("lost")
-        self.assertEqual((doc["status"], doc["reason"], code), ("uncertain", "supervisor_lost", 5))
+        options = ("--receipt", RECEIPT, "--boot", base.BOOT_ID)
+        self.eventually(lambda: ready.exists() and ready.read_text().isdigit())
+        try:
+            child_pid = int(ready.read_text())
+            self.assertEqual(os.getsid(child_pid), child_pid)
+            for key in ("observer", "supervisor", "job"):
+                self.assertTrue(ag.alive(record[key+"Pid"],record[key+"Start"]))
+            os.kill(record["supervisorPid"], signal.SIGKILL)
+            self.eventually(lambda: not ag.alive(record["supervisorPid"],record["supervisorStart"]))
+            self.assertEqual(self.resolve("lost", *options)[0]["status"], "uncertain")
+            os.kill(record["jobPid"], signal.SIGKILL)
+            self.eventually(lambda: not ag.alive(record["jobPid"],record["jobStart"]))
+            self.assertTrue(ag.proc_start(child_pid))
+            self.assertNotIn("terminalLoss", self.record("lost"))
+            self.assertEqual(self.resolve("lost", *options)[0]["status"], "uncertain")
+            doc, code = self.collect("lost")
+            self.assertEqual((doc["status"], doc["reason"], code), ("uncertain", "supervisor_lost", 5))
+            self.assertEqual(len(self.leftovers()), 1)
+            self.assertEqual(ag.index(self.state, "active.json", []), ["lost"])
+        finally:
+            gate.touch()
+        self.eventually(lambda: not ag.alive(record["observerPid"],record["observerStart"]))
+        self.assertIsNone(ag.proc_start(child_pid))
+        loss = self.record("lost")["terminalLoss"]
+        self.assertEqual(self.resolve("lost")[1], 3)
+        self.assertEqual(self.resolve("lost", "--receipt", "d"*64, "--boot", base.BOOT_ID)[1], 3)
+        self.assertEqual(self.status("lost", receiptId=RECEIPT)["status"], "uncertain")
+        doc, code = self.resolve("lost", *options)
+        self.assertEqual((doc["status"], doc["reason"], doc["receiptId"], code),
+                         ("failed", "operator_resolved", RECEIPT, 0))
+        self.assertEqual(ag.index(self.state, "active.json", []), [])
+        self.assertEqual(self.collect("lost")[0]["result"], dict(
+            status="unavailable", reason="supervisor_lost", sha256=loss, sourceSha256=self.sha))
+        self.assertFalse(self.results.exists())
+        self.assertEqual(self.collect("lost", "discard")[0]["reason"], "result_not_collected")
+        self.assertNotEqual(self.collect("lost", "discard", lossSha256="a"*64)[1], 0)
         self.assertEqual(len(self.leftovers()), 1)
-        fc.operator(["resolve", "worker-03", "lost", "1"], self.policy, lambda *_: self.runner)
+        for _ in range(2):
+            doc, code = self.collect("lost", "discard", lossSha256=loss)
+            self.assertEqual((doc["status"], doc["result"], code),
+                             ("failed", dict(status="discarded", sha256=loss), 0))
         self.assertEqual(self.leftovers(), [])
+        self.assertEqual(self.record("lost")["receiptId"], RECEIPT)
+
+    def test_lost_observer_keeps_project_unresolved(self):
+        argv = self.approve("import time; time.sleep(10)", externalId=EXTERNAL)
+        self.assertEqual(self.submit("lost", argv, receiptId=RECEIPT)[0]["status"], "running")
+        record = self.record("lost")
+        for key in ("observer", "supervisor", "job"):
+            if key == "observer" and "observerPid" not in record:
+                continue
+            pid, start = record[key+"Pid"], record[key+"Start"]
+            self.assertTrue(ag.alive(pid, start))
+            os.kill(pid, signal.SIGKILL)
+            self.eventually(lambda: not ag.alive(pid, start))
+        doc, code = self.resolve("lost", "--receipt", RECEIPT, "--boot", base.BOOT_ID)
+        self.assertEqual((doc["status"],code), ("uncertain",3))
+        self.assertNotIn("terminalLoss",self.record("lost"))
+        self.assertEqual(len(self.leftovers()),1)
+        self.assertEqual(ag.index(self.state, "active.json", []), ["lost"])
 
     def test_cut_client_does_not_repeat_the_work(self):
         argv = self.approve(f"open({str(self.work / 'ran')!r},'a').write('x')")

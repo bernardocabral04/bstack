@@ -56,19 +56,34 @@ class Chat(fake.FakeChrome):
         (rec,) = recs
         blob = self.faults.get("blob") or tasks.blob(rec["nonce"], rec["name"], rec["generation"])
         task = f" task=git-roundtrip-v1:{blob}" if rec.get("firstTask") else ""
-        self.result = f"FLEET_PREP {rec['nonce']} {fake.BOOT} 1000 t3=1 env={fake.ENV_ID} tools=git:1{task}"
+        startup = " startup=100,200" if rec.get("startupProbe") else ""
+        self.result = f"FLEET_PREP {rec['nonce']} {fake.BOOT} 1000 t3=1 env={fake.ENV_ID} tools=git:1{startup}{task}"
 
 
 def main():
     raw = sys.stdin.read()
-    action = json.loads(raw)["action"]
+    request = json.loads(raw)
+    action = request["action"]
     with (HOME / "calls").open("a") as log:
         print(action, file=log)
     faults = load(HOME / "faults.json")
+    # Stand in for the terminal owner. An inspection can only return the
+    # exact original bootstrap receipt. It cannot reach the fake composer.
+    receipt = HOME / "terminal.json"
+    if action == "check_bootstrap":
+        saved = load(receipt)
+        if (saved.get("request") != dict(request, action="bootstrap") or faults.get("invisible")):
+            print(json.dumps(dict(version=1, status="uncertain", reason="submission_unconfirmed")))
+        else:
+            print(json.dumps(dict(saved["reply"], probeId=request["requestId"])))
+        return
     if faults.get("running") and action == "bootstrap":
         (HOME / "faults.json").write_text(json.dumps({**faults, "running": faults["running"] - 1}))
     chat = Chat(faults)
     out = fake.main(raw, fake.Adapter(browser=chat.browser, log=lambda *a: None))
+    if action == "bootstrap" and request["requestId"].startswith("ardia-"):
+        with receipt.open("x") as f:
+            json.dump(dict(request=request, reply=json.loads(out)), f)
     if faults.get("drop") == action:
         (HOME / "faults.json").write_text("{}")
         return  # The effect happened, the reply is lost.

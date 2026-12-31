@@ -26,6 +26,12 @@ func TestCloudPoolLifecycle(t *testing.T) {
 	check(2, "--simulate", "--on", "default")
 	check(2, "--simulate", "--wait", "-1")
 	check(2, "--simulate", "--pool", "cloud")
+	check(2, "--simulate", "--reuse-only", "--enqueue")
+	check(2, "--simulate", "--reuse-only", "--reuse-only")
+	if r := check(0, "--simulate", "--dry-run", "--reuse-only"); r.Status != "planned" || r.Data.(map[string]any)["obstacles"].([]any)[0] != "ready_capacity_required" {
+		t.Fatal(r)
+	}
+	check(3, "--simulate", "--reuse-only")
 	if check(0, "--dry-run", "--simulate").Status != "planned" {
 		t.Fatal("no plan")
 	}

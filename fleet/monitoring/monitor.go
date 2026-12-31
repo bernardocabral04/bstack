@@ -29,8 +29,10 @@ const Schema = "fleet.monitor/v1"
 const Usage = `fleet monitor [--json] [--simulate] [--state CAMINHO | --no-state]
   [--mesh] [--pool NOME]... [--file FICHEIRO] [--profile PERFIL]
   [--stale-seconds N] [--queue-seconds N] [--timeout-seconds N] [--fleet CAMINHO]
+fleet monitor rollback [--capture before|first | --apply --expect SHA256] [--json]
 
 Lê a CLI uma vez, compara com a leitura anterior e termina. Não envia avisos.
+rollback prepara o regresso ao monitor anterior. Sem opções apresenta apenas o plano.
 --mesh e --pool contactam os adaptadores ou as máquinas, só para leitura.
 Saída: 0 sem alertas, 3 com alertas, 5 leitura incompleta, 4 estado, 2 argumentos.`
 
@@ -146,6 +148,9 @@ func (r Result) write(o options, out, errOut io.Writer, exit int) int {
 // Run executes `fleet monitor`. Without --fleet it queries the running
 // executable, so the monitor and the CLI it reads are the same version.
 func Run(args []string, out, errOut io.Writer) int {
+	if len(args) > 0 && args[0] == "rollback" {
+		return runRollback(args[1:], out, errOut)
+	}
 	o, ok := parse(args)
 	r := Result{Version: 1, Command: "monitor", Source: "fleet", Status: "error", At: time.Now().UTC(), Reasons: []reason{}}
 	fail := func(why string, exit int) int {

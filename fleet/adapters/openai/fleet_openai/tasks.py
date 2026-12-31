@@ -6,6 +6,7 @@ contributes text that reaches the shell. The receipt is recomputed here, outside
 import hashlib
 import re
 
+from . import revision as revisions
 from .protocol import failed
 
 GIT_ROUNDTRIP = "git-roundtrip-v1"
@@ -26,12 +27,15 @@ def blob(nonce, name, generation):
     return hashlib.sha1(b"blob %d\x00" % len(raw) + raw).hexdigest()
 
 
-def shell(task, *, nonce, name, generation):
+def shell(task, *, nonce, name, generation, revision=None):
     """Bash lines for the probe, inside "$base" and before its cleanup. Sets $firsttask.
 
     A fresh repository without template, hooks or config, one loose blob from stdin,
     read back and compared byte for byte. No commit, ref, remote or network.
     """
+    if revision is not None:
+        assert task == revisions.OPERATION
+        return revisions.shell(revision, nonce=nonce, name=name, generation=generation)
     if not task:
         return ""
     assert task == GIT_ROUNDTRIP
@@ -62,5 +66,8 @@ def check(rec, prep):
         return
     if not got:
         raise failed("first_task_missing")
+    if task == revisions.OPERATION or "task" in rec:
+        revisions.check(rec, got)
+        return
     if got != {"id": task, "blob": blob(rec["nonce"], rec["name"], rec["generation"])}:
         raise failed("first_task_mismatch")

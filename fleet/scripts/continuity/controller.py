@@ -186,7 +186,22 @@ def stopped(t3):
         yield
 
 
-def capture(cfg, action, native=False):
+def checkpoint_format(head):
+    """Identify a stored copy before allocating a reader or stopping its owner."""
+    import thread_state
+
+    try:
+        raw = base64.b64decode(head["bundle"]["files"]["thread/manifest.json"], validate=True)
+        manifest = decode(raw)
+        require(manifest["thread"]["threadId"] == head["threadId"], "corrupt_checkpoint")
+        kind = manifest["format"]
+    except (KeyError, TypeError, ValueError):
+        raise Refused("corrupt_checkpoint") from None
+    require(kind in (thread_state.FORMAT, thread_state.TRANSFER_FORMAT), "thread_format_mismatch")
+    return kind
+
+
+def capture(cfg, action, native=False, *, expected_format=None):
     """With native, refuse whatever could not go on as the same conversation."""
     import thread_state
     import workspace
@@ -211,11 +226,13 @@ def capture(cfg, action, native=False):
         src.mkdir()
         (src / "thread").mkdir()
         (src / "workspace").mkdir()
-        seen = thread_state.capture(t3, cfg["threadId"], src / "thread")
+        seen = thread_state.capture(t3, cfg["threadId"], src / "thread",
+                                    wait_checkpoint=native and action == "save")
         info = metadata(cfg, seen)
         if native:
             require(info["state"] == "idle" and not info["requiresReconciliation"], "thread_not_idle")
             require(seen["nativeCandidate"], "native_required:" + "".join(seen["blockers"][:1]))
+            require(expected_format in (None, seen["format"]), "thread_format_mismatch")
         with gzip.open(src / "thread/handoff.json.gz") as stream:
             context = decode(stream.read(96 << 20))
         require(not context["worktreePath"] and context["workspaceRoot"] == str(git), "workspace_mismatch")
@@ -232,7 +249,7 @@ def capture(cfg, action, native=False):
             require(info == again and pack(check) == files, "source_changed")
         bundle = dict(version=1, identity=identity(cfg), thread=info, files=files)
         done = dict(result(call(cfg, action, head, bundle=bundle)), **info)
-        return dict(done, provider=context["provider"]) if native else done
+        return dict(done, provider=context["provider"], threadFormat=seen["format"]) if native else done
 
 
 @contextlib.contextmanager

@@ -622,6 +622,8 @@ func (e *Engine) ckptSanitize(s *State, now time.Time) {
 	}
 	// The recorded grants have expired. Forget them; never refresh them.
 	s.Links = map[string]Link{}
+	// Consuming a saved refusal above can finish a provision before any job.
+	e.releaseReservations(s)
 	s.Version = s.schemaVersion()
 }
 

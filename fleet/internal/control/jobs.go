@@ -17,12 +17,13 @@ import (
 // A workload grant is separate from T3 mesh trust. It reserves a dedicated
 // executor for Fleet jobs and never follows a recycled name or a reboot.
 type Workloads struct {
-	MigrationTargets map[string]string     `json:"migrationTargets,omitempty"`
-	Recovery         *ReceiptRecovery      `json:"receiptRecovery,omitempty"`
-	Authority        *Authority            `json:"authority,omitempty"`
-	Compute          Driver                `json:"compute"`
-	Thread           Driver                `json:"thread"`
-	Targets          map[string]WorkTarget `json:"targets"`
+	ProjectRevocations map[string]ProjectRevocationGrant `json:"projectRevocations,omitempty"`
+	MigrationTargets   map[string]string                 `json:"migrationTargets,omitempty"`
+	Recovery           *ReceiptRecovery                  `json:"receiptRecovery,omitempty"`
+	Authority          *Authority                        `json:"authority,omitempty"`
+	Compute            Driver                            `json:"compute"`
+	Thread             Driver                            `json:"thread"`
+	Targets            map[string]WorkTarget             `json:"targets"`
 }
 type WorkTarget struct {
 	Generation  int      `json:"generation"`
@@ -56,10 +57,14 @@ type Job struct {
 	Queue *WarmTicket `json:"queue,omitempty"`
 	// Only the process that reserved this job can submit it. The short
 	// presence deadline limits that first call, never a later receipt lookup.
-	dispatchUntil *time.Time
-	ProjectSource string `json:"projectSource,omitempty"`
-	ProjectClosed string `json:"projectClosed,omitempty"`
-	Authority     string `json:"authority,omitempty"`
+	dispatchUntil     *time.Time
+	ProjectSource     string `json:"projectSource,omitempty"`
+	ProjectClosed     string `json:"projectClosed,omitempty"`
+	ProjectRevocation string `json:"projectRevocation,omitempty"`
+	Authority         string `json:"authority,omitempty"`
+
+	Check *RevisionReceipt `json:"revisionCheck,omitempty"`
+
 	JobReply
 	Mode         string    `json:"mode"`
 	Profile      string    `json:"profile"`
@@ -70,11 +75,42 @@ type Job struct {
 }
 type jobRequest struct {
 	JobIdentity
-	Action string   `json:"action"`
-	Args   []string `json:"argv,omitempty"`
+	Action            string   `json:"action"`
+	Args              []string `json:"argv,omitempty"`
+	LossSHA           string   `json:"lossSha256,omitempty"`
+	ProjectSource     string   `json:"projectSource,omitempty"`
+	ProjectRevocation string   `json:"projectRevocation,omitempty"`
 }
 
 func (s State) schemaVersion() int {
+	// Older coordinators count only recorded jobs and would spend the same slot twice.
+	for _, o := range s.Operations {
+		if o != nil && o.Workload != "" {
+			return 19
+		}
+	}
+	// Older readers would drop the approved revision and its sealed result.
+	for _, o := range s.Operations {
+		if o != nil && o.Task != nil {
+			return 18
+		}
+	}
+	for _, j := range s.Jobs {
+		if j.Check != nil {
+			return 18
+		}
+	}
+	// Older readers cannot preserve a browser policy or a stop decision.
+	for _, o := range s.Operations {
+		if o != nil && o.ArdiaPolicy != "" {
+			return 17
+		}
+	}
+	for _, j := range s.Jobs {
+		if j.ProjectRevocation != "" || j.ProjectSource != "" && j.Reason == "expired" {
+			return 17
+		}
+	}
 	// A queued request must survive rewrites by another coordinator.
 	queued := false
 	for _, j := range s.Jobs {
@@ -143,7 +179,17 @@ func (s State) schemaVersion() int {
 func (s State) validJobs() bool {
 	active := map[string]bool{}
 	orders := map[uint64]bool{}
+	projectReceipts := map[string]bool{}
 	for id, j := range s.Jobs {
+		if !j.validProjectRevocation() || !j.validRevision() {
+			return false
+		}
+		if j.ProjectSource != "" {
+			if projectReceipts[j.ReceiptID] {
+				return false
+			}
+			projectReceipts[j.ReceiptID] = true
+		}
 		if j.Queue != nil {
 			if !j.validWaiting() || j.ID != id || !idRE.MatchString(id) || orders[j.Queue.Order] || len(orders) >= warmQueueLimit || s.Operations[provisionID(id)] != nil {
 				return false
@@ -176,6 +222,16 @@ func (s State) validJobs() bool {
 	return true
 }
 func (j Job) active() bool { return j.Status == "running" || j.Status == "uncertain" }
+
+func (s *State) activeJobs(mode string) int {
+	n := 0
+	for _, other := range s.Jobs {
+		if other.active() && other.Mode == mode {
+			n++
+		}
+	}
+	return n
+}
 func (s *State) busy(name string) bool {
 	for _, move := range s.Migrations {
 		if move.Machine.Name == name && move.active() {
@@ -190,23 +246,100 @@ func (s *State) busy(name string) bool {
 	return false
 }
 func (s *State) jobEligible(m *Machine, profile string, now time.Time) bool {
-	if m == nil || m.Phase != "ready" || m.Profile.Name != profile || m.EnvironmentID == "" || m.ExternalID == "" || m.BootID == "" || s.busy(m.Name) || m.Observed.After(now) || now.Sub(m.Observed) > 5*time.Minute ||
-		m.PresenceUntil != nil && !now.Before(*m.PresenceUntil) {
-		return false
-	}
-	for _, op := range s.Operations {
-		if op.Name == m.Name && !terminal(op) {
-			return false
-		}
-	}
-	return true
+	return s.jobRefusal(m, profile, now, nil) == notRefused
 }
 
-// Explicit workload grants and migrations also select by machine name.
-// Check the short probe on acquisition, never when following existing work.
+// jobRefusal reports the hardest reason why the recorded state keeps this
+// machine from new work. Every condition here refuses admission. A preview
+// can distinguish a pending observation that its own scheduler still follows.
+func (s *State) jobRefusal(m *Machine, profile string, now time.Time, follows func(*Operation) bool) refusal {
+	if m == nil || m.Profile.Name != profile {
+		return refusedUnusable
+	}
+	worst := notRefused
+	if m.Observed.After(now) || now.Sub(m.Observed) > 5*time.Minute || m.PresenceUntil != nil && !now.Before(*m.PresenceUntil) {
+		worst = refusedStale
+	}
+	if s.busy(m.Name) {
+		worst = max(worst, refusedOccupied)
+	}
+	working := false
+	for _, op := range s.Operations {
+		if op.Name != m.Name || terminal(op) {
+			continue
+		}
+		switch {
+		case op.Action == "drain" || op.Action == "remove" || op.Action == "destroy":
+			worst = max(worst, refusedCleaning)
+		case op.Status == "queued" || op.Status == "running":
+			working, worst = true, max(worst, refusedOccupied)
+		case op.Status == "uncertain" && op.Action == "health" && op.Generation == m.Generation &&
+			follows != nil && follows(op):
+			working, worst = true, max(worst, refusedOccupied)
+		default:
+			worst = max(worst, refusedUnusable) // It needs a decision, not time.
+		}
+	}
+	if m.EnvironmentID == "" || m.ExternalID == "" || m.BootID == "" {
+		worst = max(worst, refusedUnusable)
+	}
+	switch {
+	case m.Phase == "ready":
+	case m.Phase == "cleanup_pending":
+		worst = max(worst, refusedCleaning)
+	case m.Phase == "degraded" && m.Reason == "busy":
+		worst = max(worst, refusedOccupied)
+	case m.Phase == "degraded" && (m.Reason == "idle" || m.Reason == "observe_unavailable" || m.Reason == "boot_changed"):
+		worst = max(worst, refusedStale)
+	case working && m.Phase != "quarantined":
+		worst = max(worst, refusedOccupied)
+	default:
+		worst = max(worst, refusedUnusable)
+	}
+	return worst
+}
+
+// Explicit targets and new migration leases must respect the same closing
+// window as dynamic selection. A fresh probe alone cannot reopen a member.
+// Existing receipts and held leases do not go through acquisition again.
 func (e *Engine) jobEligible(s *State, m *Machine, profile string) bool {
-	now := e.now()
-	return s.jobEligible(m, profile, now) && (e.warmProof(m, now) || warmMember(s, m) == nil)
+	return s.jobEligible(m, profile, e.now()) && e.warmEligible(s, m, profile, warmMember(s, m))
+}
+
+func (e *Engine) warmEligible(s *State, m *Machine, profile string, c *Operation) bool {
+	return e.warmRefusal(s, m, profile, c) == notRefused
+}
+
+func (e *Engine) warmRefusal(s *State, m *Machine, profile string, c *Operation) refusal {
+	if c == nil {
+		return notRefused
+	}
+	p := e.Policy.Warm
+	if !p.Valid() || p.Drain || p.Profile != profile {
+		return refusedUnusable
+	}
+	want, bad, err := e.warmProfile(p)
+	if err != nil {
+		return refusedUnusable
+	}
+	v, _ := e.warmInspect(s, p, want, len(bad) == 0, c, m)
+	switch v.State {
+	case warmReady:
+		return notRefused
+	case warmUnproven:
+		return refusedStale
+	case warmUnapproved:
+		return max(refusedStale, e.profileRefusal(s, m))
+	case warmWorking, warmUpdating, warmStarting:
+		if !e.now().Before(v.Closes) || len(bad) == 0 && outdated(m.Profile, want) ||
+			v.State == warmWorking && !e.canReturnToReserve(s, m) {
+			return refusedUnusable
+		}
+		return refusedOccupied
+	case warmCleanup, warmRetiring:
+		return refusedCleaning
+	}
+	return refusedUnusable
 }
 
 func (s *State) heldForAnotherJob(m *Machine, id string) bool {
@@ -223,6 +356,9 @@ func (s *State) heldForAnotherJob(m *Machine, id string) bool {
 }
 
 func (w Workloads) valid() bool {
+	if !w.validProjectRevocations() {
+		return false
+	}
 	seen := map[string]bool{}
 	for name, identity := range w.MigrationTargets {
 		if !journalHash.MatchString(identity) || seen[identity] || !slices.Contains(w.Targets[name].Modes, "thread") {
@@ -263,6 +399,11 @@ func (e *Engine) jobDriver(mode string) Driver {
 	}
 	return e.Policy.Workloads.Compute
 }
+
+func (e *Engine) executorFull(s *State, mode string) bool {
+	return !e.Simulated && e.executorUsage(s, mode, nil) >= e.jobDriver(mode).Limit
+}
+
 func (e *Engine) jobAllowed(j Job) bool {
 	if e.Simulated {
 		return true
@@ -337,6 +478,9 @@ func (e *Engine) ProvisionJobUntil(ctx context.Context, mode, profile, name, id,
 		}
 		return e.QueryJob(ctx, "status", id)
 	}
+	if s.Operations[key] == nil && e.unconfirmedTurnDriver(e.jobDriver(mode)) {
+		return nil, ErrPolicy
+	}
 	r := Request{Action: "create", ID: key, Name: name, Profile: profile, Provider: provider, File: file, JobID: id, JobIntent: intent}
 	if !e.Simulated {
 		p, err := e.ProvisionPreview(r)
@@ -347,7 +491,7 @@ func (e *Engine) ProvisionJobUntil(ctx context.Context, mode, profile, name, id,
 			return nil, ErrPolicy
 		}
 	}
-	op, err := e.Submit(ctx, r, false)
+	op, err := e.submitWith(ctx, r, submission{workload: mode})
 	if err != nil {
 		return nil, err
 	}
@@ -437,25 +581,31 @@ func jobIdentity(m *Machine, id string) JobIdentity {
 }
 
 func (e *Engine) profileApproved(s *State, m *Machine) bool {
+	return e.profileRefusal(s, m) == notRefused
+}
+
+// Only a trusted machine with an approved profile can be missing no more than
+// a recent proof of its links.
+func (e *Engine) profileRefusal(s *State, m *Machine) refusal {
 	if e.Simulated {
-		return true
+		return notRefused
 	}
 	p := m.Profile
 	if p.Digest == "" || e.Policy.Profiles[p.Name] != p.Digest || p.AgentHomeSync && p.Revision != e.Policy.Revision {
-		return false
+		return refusedUnauthorized
 	}
 	if p.Peers == "" {
-		return true
+		return notRefused
 	}
 	if !e.allowed(m) {
-		return false
+		return refusedUnauthorized
 	}
 	for key, link := range e.desired(s) {
 		if related(link, m.Name) && !fresh(s.Links[key], link, e.now()) {
-			return false
+			return refusedStale
 		}
 	}
-	return true
+	return notRefused
 }
 
 // Only the intent digest crosses replication. Neither prompts, argv nor
@@ -486,6 +636,24 @@ func (e *Engine) admitJob(ctx context.Context, mode, profile, name, id string, a
 	submit := false
 	choose := pool && name == ""
 	err = e.update(func(s *State) error {
+		if old, ok := s.Jobs[id]; ticket == nil && ok {
+			if choose {
+				// A concurrent request may have acquired this ID for a
+				// different dispatch path since the ready-target preview.
+				if old.Queue != nil || s.Operations[provisionID(id)] != nil {
+					return ErrConflict
+				}
+				intent = cloudIntent(profile, old.Name, args)
+			}
+			if old.Intent != intent {
+				return ErrConflict
+			}
+			j = old
+			return nil
+		}
+		if !e.admissionPolicyCurrent(s) {
+			return ErrPolicy
+		}
 		if ticket != nil {
 			old := s.Jobs[id]
 			if old.Queue == nil || !old.Queue.same(*ticket) || s.warmHead().ID != id {
@@ -505,18 +673,9 @@ func (e *Engine) admitJob(ctx context.Context, mode, profile, name, id string, a
 				j = old
 				return nil
 			}
-		} else if old, ok := s.Jobs[id]; ok {
-			if choose {
-				intent = cloudIntent(profile, old.Name, args)
-			}
-			if old.Intent != intent {
-				return ErrConflict
-			}
-			j = old
-			return nil
 		}
 		if op := s.Operations[provisionID(id)]; op != nil {
-			if op.JobID != id || op.JobIntent != binding || op.Name != name {
+			if op.JobID != id || op.JobIntent != binding || op.Name != name || op.Workload != "" && op.Workload != mode {
 				return ErrConflict
 			}
 			if op.Status != "completed" {
@@ -534,16 +693,10 @@ func (e *Engine) admitJob(ctx context.Context, mode, profile, name, id string, a
 			}
 		}
 		d := e.jobDriver(mode)
-		if !e.Simulated && (!pinned(d) || d.Mode != "automatic" || d.Limit < 1) {
+		if e.unconfirmedTurnDriver(d) || !e.Simulated && (!pinned(d) || d.Mode != "automatic" || d.Limit < 1) {
 			return ErrPolicy
 		}
-		inUse := 0
-		for _, other := range s.Jobs {
-			if other.active() && other.Mode == mode {
-				inUse++
-			}
-		}
-		if !e.Simulated && inUse >= d.Limit {
+		if !e.Simulated && e.executorUsage(s, mode, s.Operations[provisionID(id)]) >= d.Limit {
 			return ErrBusy
 		}
 		keys := slices.Sorted(maps.Keys(s.Machines))
@@ -560,7 +713,7 @@ func (e *Engine) admitJob(ctx context.Context, mode, profile, name, id string, a
 		}
 		for _, key := range keys {
 			m := s.Machines[key]
-			if name != "" && key != name || !e.jobEligible(s, m, profile) || s.heldForAnotherJob(m, id) {
+			if name != "" && key != name || !s.jobEligible(m, profile, e.now()) || s.heldForAnotherJob(m, id) {
 				continue
 			}
 			if !e.profileApproved(s, m) || !e.warmReusable(s, m) || (e.warmClaim(s, m) != "" && e.warmClaim(s, m) != id) {
@@ -601,14 +754,20 @@ func (e *Engine) admitJob(ctx context.Context, mode, profile, name, id string, a
 					j.Authority = hash(a)
 				}
 			}
+			member := warmMember(s, m)
+			if !e.warmEligible(s, m, profile, member) {
+				continue
+			}
+			// Adapter pins and profile reads can take time. A withdrawal
+			// invalidates the whole decision, including independent targets.
+			if !e.admissionPolicyCurrent(s) {
+				return ErrPolicy
+			}
+			if member != nil && e.presenceEnabled() {
+				j.dispatchUntil = m.PresenceUntil
+			}
 			if s.Jobs == nil {
 				s.Jobs = map[string]Job{}
-			}
-			if e.presenceEnabled() && warmMember(s, m) != nil {
-				if !e.warmProof(m, e.now()) {
-					continue
-				}
-				j.dispatchUntil = m.PresenceUntil
 			}
 			s.Jobs[id] = j
 			submit = true
@@ -663,6 +822,18 @@ func (e *Engine) QueryJob(ctx context.Context, action, id string) (JobReply, err
 
 func (e *Engine) invokeJob(ctx context.Context, j Job, q jobRequest) JobReply {
 	unknown := JobReply{JobIdentity: j.JobIdentity, Status: "uncertain", Reason: "unconfirmed_job"}
+	if q.Action == "revoke-project" || j.ProjectRevocation != "" && q.Action == "status" && e.projectControl(j) {
+		if !e.projectControl(j) || j.ProjectRevocation != j.revocationDigest() || q.JobIdentity != j.JobIdentity || len(q.Args) != 0 {
+			return unknown
+		}
+		if q.Action == "revoke-project" {
+			q.ProjectSource, q.ProjectRevocation = j.ProjectSource, j.ProjectRevocation
+		}
+		return callJob(ctx, j, q, e.Policy.Workloads.Compute.Path)
+	}
+	if q.Action == "logs" && j.ProjectRevocation != "" && (j.active() || projectLossTerminal(j.JobReply)) {
+		return unknown
+	}
 	if e.Simulated {
 		reply := JobReply{JobIdentity: j.JobIdentity, Status: "running"}
 		if q.Action != "submit" {
@@ -738,7 +909,17 @@ func callJob(ctx context.Context, j Job, q jobRequest, path string) JobReply {
 	if q.Action != "submit" && reply.Status == "blocked" || j.Mode == "compute" && reply.Status == "succeeded" && reply.ExitCode == nil {
 		return unknown
 	}
-	if reply.Status == "failed" && reply.ExitCode == nil && !slices.Contains([]string{"spawn_failed", "operator_resolved", "launch_failed", "t3_unavailable"}, reply.Reason) && !(q.Action == "submit" && (reply.Reason == "unreachable" || reply.Reason == "transport_unavailable")) {
+	if reply.Reason == "revoked" || reply.Reason == "expired" {
+		if reply.Status != "failed" || reply.ExitCode != nil || j.ProjectSource == "" || j.ReceiptID == "" || j.Mode != "compute" ||
+			reply.Logs != "" || reply.Reason == "revoked" && (j.ProjectRevocation == "" || j.ProjectRevocation != j.revocationDigest()) {
+			return unknown
+		}
+	}
+	if q.Action == "revoke-project" && (reply.Status != "running" || reply.Reason != "revocation_pending") {
+		// A delivery acknowledgement is not proof of termination. Read the receipt independently.
+		return unknown
+	}
+	if reply.Status == "failed" && reply.ExitCode == nil && !slices.Contains([]string{"spawn_failed", "operator_resolved", "launch_failed", "t3_unavailable", "revoked", "expired"}, reply.Reason) && !(q.Action == "submit" && (reply.Reason == "unreachable" || reply.Reason == "transport_unavailable")) {
 		return unknown
 	}
 	return reply
@@ -767,7 +948,7 @@ func (e *Engine) exchangeJob(ctx context.Context, j Job, action string, args []s
 		if !ok || j.Intent != current.Intent || current.JobIdentity != j.JobIdentity || current.Authority != j.Authority {
 			return ErrConflict
 		}
-		if !current.active() {
+		if !current.active() || current.ProjectRevocation != j.ProjectRevocation {
 			reply = current.JobReply
 			return nil
 		}

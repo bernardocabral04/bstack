@@ -34,14 +34,14 @@ MAX_ARGV = 256
 MAX_ARG = 4096
 MAX_ARGV_BYTES = 64 * 1024
 
-ACTIONS = ("submit", "status", "logs", "collect", "discard")
+ACTIONS = ("submit", "status", "logs", "collect", "discard", "revoke-project")
 REQUEST_KEYS = {"version", "action", "requestId", "name", "generation", "environmentId",
-                "externalId", "bootId", "argv", "receiptId"}
+                "externalId", "bootId", "argv", "receiptId", "lossSha256", "projectSource", "projectRevocation"}
 STATUSES = ("running", "succeeded", "failed", "uncertain", "blocked")
 ENTRY_KEYS = {"provider", "target", "hostKey", "sshPort", "identityFile", "hostname",
               "identity", "hostId", "t3Base", "environmentId", "externalId", "workdir", "slots",
               "maxSeconds", "logBytes", "logReplyBytes", "keepLogs", "maxJobs", "argv", "commands",
-              "projects", "resultsDir", "sourceBytes", "resultBytes", "keepResults"}
+              "projects", "resultsDir", "sourceBytes", "resultBytes", "keepResults", "revokeProjects"}
 PROJECT_KEYS = {"source", "revision", "sha256", "commands", "toolPath"}
 COMMAND_KEYS = {"argv", "artifacts", "changes"}
 # chave -> (mínimo, máximo, omissão)
@@ -95,7 +95,8 @@ BOOTSTRAP = ("import sys;b=sys.stdin.buffer;n=int(b.readline());"
              "exec(compile(b.read(n),'fleet-compute-agent','exec'))")
 EXIT = {"running": 0, "succeeded": 0, "failed": 4, "blocked": 3, "uncertain": 5}
 # Fins comprovados do trabalho. Saem com código 0, porque o adaptador respondeu com certeza.
-JOB_FAILURES = {"exit_nonzero", "signaled", "time_limit", "spawn_failed", "operator_resolved",
+LOSS_REASON = {"operator_resolved": "supervisor_lost", "revoked": "revoked", "expired": "expired"}
+JOB_FAILURES = {"exit_nonzero", "signaled", "time_limit", "spawn_failed", *LOSS_REASON,
                 "artifact_missing", "result_too_large", "result_unsupported", "result_sensitive",
                 "result_unreadable", "result_error"}
 
@@ -149,6 +150,13 @@ def parse_request(raw):
     check(match(EXTERNAL, req.get("externalId")) and match(BOOT, req.get("bootId")))
     if "receiptId" in req:
         check(match(re.compile(r"[a-f0-9]{64}"), req["receiptId"]))
+    if "lossSha256" in req:
+        check(req["action"] == "discard" and "receiptId" in req and match(SHA256, req["lossSha256"]))
+    if req["action"] == "revoke-project":
+        check("receiptId" in req and match(SHA256, req.get("projectSource"))
+              and match(SHA256, req.get("projectRevocation")))
+    else:
+        check("projectSource" not in req and "projectRevocation" not in req)
     if req["action"] == "submit":
         parse_argv(req.get("argv"))
     else:
@@ -292,6 +300,9 @@ def parse_entry(entry):
     mode = entry.get("argv")
     if "projects" in entry:
         ok &= mode != "receipt-only" and valid_projects(entry["projects"])
+    if "revokeProjects" in entry:
+        ok &= type(entry["revokeProjects"]) is bool and (not entry["revokeProjects"] or (
+            provider == "local" and kind == "host" and mode == "allowlist" and bool(entry.get("projects"))))
     ok &= "resultsDir" not in entry or absolute(entry["resultsDir"])
     if mode == "allowlist":
         commands = entry.get("commands", [] if "projects" in entry else None)
@@ -584,10 +595,19 @@ def verify_result(entry, req, doc, sealed):
 
 def store_result(entry, req, doc):
     """Recolhe uma vez para uma pasta deste computador. Repetir devolve o mesmo resultado."""
-    sealed, folder = doc.get("result"), local_folder(entry, req)
+    sealed = doc.get("result")
     if not isinstance(sealed, dict):
         raise Stop("uncertain", "result_unconfirmed")
     state = sealed.get("status")
+    if doc.get("reason") in LOSS_REASON or sealed.get("reason") in LOSS_REASON.values():
+        if (doc.get("status") != "failed" or doc.get("reason") not in LOSS_REASON
+                or "exitCode" in doc or "receiptId" not in req or doc.get("receiptId") != req["receiptId"]
+                or state != "unavailable" or sealed.get("reason") != LOSS_REASON[doc["reason"]]
+                or set(sealed) != {"status", "reason", "sha256", "sourceSha256"}
+                or not match(SHA256, sealed["sha256"]) or not match(SHA256, sealed["sourceSha256"])):
+            raise Stop("uncertain", "loss_unconfirmed")
+        return sealed
+    folder = local_folder(entry, req)
     local = local_result(folder)
     if state in ("sealed", "discarded") and local:
         if local["sha256"] != sealed.get("sha256"):
@@ -734,6 +754,8 @@ def agent_call(runner, op, mutating, extra=b""):
     lines = [line for line in out.splitlines() if line.startswith(MARK)]
     if code == 127 and not lines:
         raise Stop("blocked", "python_missing")
+    if code and op["op"] == "resolve" and "receiptId" in op:
+        raise Stop("uncertain", "loss_unconfirmed")
     if len(lines) != 1:
         raise Stop("uncertain", "agent_unconfirmed")
     try:
@@ -834,6 +856,14 @@ def handle(raw, config=None, make_runner=runner_for):
             authorize(entry, req["argv"])
             if req["argv"][0] == agent.PROJECT:
                 op["project"], extra = project_op(entry, req["argv"])
+                if entry.get("revokeProjects") and "receiptId" in req:
+                    op["revokeProjects"] = True
+        elif req["action"] == "revoke-project":
+            if not entry.get("revokeProjects"):
+                raise Stop("blocked", "revocation_not_allowed")
+            op.update(projectSource=req["projectSource"], projectRevocation=req["projectRevocation"])
+        elif "lossSha256" in req:
+            op["lossSha256"] = req["lossSha256"]
         elif req["action"] == "discard":
             # Só apaga no destino o que este computador tem completo e confirmado.
             local = local_result(local_folder(entry, req))
@@ -842,6 +872,11 @@ def handle(raw, config=None, make_runner=runner_for):
             op["resultSha256"] = local["sha256"]
         runner = make_runner(req["name"], entry)
         doc = agent_call(runner, op, mutating, extra)
+        if req["action"] == "revoke-project" and ("logs" in doc or "result" in doc):
+            raise Stop("uncertain", "revocation_unconfirmed")
+        if doc.get("reason") in ("revoked", "expired") and (
+                "receiptId" not in req or doc["status"] != "failed" or "exitCode" in doc or doc.get("logs")):
+            raise Stop("uncertain", "revocation_unconfirmed")
         external, boot = KINDS[entry["identity"]]
         if doc["status"] == "ok" or not match(external, doc.get("externalId", req["externalId"])) \
                 or not match(boot, doc.get("bootId", req["bootId"])):
@@ -855,8 +890,13 @@ def handle(raw, config=None, make_runner=runner_for):
         if req["action"] in ("collect", "discard") and doc["status"] not in ("uncertain", "blocked"):
             if "receiptId" in req and doc.get("receiptId") != req["receiptId"]:
                 raise Stop("uncertain", "receipt_unconfirmed")
-            collected = (store_result(entry, req, doc) if req["action"] == "collect"
-                         else discarded(doc, op["resultSha256"]))
+            if "lossSha256" in req:
+                if doc["status"] != "failed" or doc["reason"] not in LOSS_REASON or "exitCode" in doc:
+                    raise Stop("uncertain", "loss_unconfirmed")
+                collected = discarded(doc, op["lossSha256"])
+            else:
+                collected = (store_result(entry, req, doc) if req["action"] == "collect"
+                             else discarded(doc, op["resultSha256"]))
         out = reply(fields, doc["status"], doc["reason"], doc.get("exitCode"), logs, collected)
         if "receiptId" in req and "receiptId" not in out:
             if doc.get("receiptId") != req["receiptId"]:
@@ -892,8 +932,9 @@ def operator(args, config=None, make_runner=runner_for):
     """
     if len(args) == 3 and args[0] == "project-digest":
         return digest(args[1], args[2])
-    if not args or args[0] not in ("check", "resolve") or len(args) != (2 if args[0] == "check"
-                                                                          else 4):
+    project = (len(args) == 8 and args[0] == "resolve" and args[4] == "--receipt" and args[6] == "--boot")
+    if not project and (not args or args[0] not in ("check", "resolve")
+                        or len(args) != (2 if args[0] == "check" else 4)):
         return {"status": "failed", "reason": "usage"}, 2
     name = args[1]
     if not match(NAME, name):
@@ -911,9 +952,21 @@ def operator(args, config=None, make_runner=runner_for):
             if not match(ID, args[2]) or not args[3].isdigit() or int(args[3]) < 1:
                 return {"status": "failed", "reason": "invalid_request"}, 2
             req.update(requestId=args[2], generation=int(args[3]))
+            if project:
+                if not match(SHA256, args[5]) or not match(KINDS[entry["identity"]][1], args[7]):
+                    return {"status": "failed", "reason": "invalid_request"}, 2
+                req.update(receiptId=args[5], bootId=args[7])
         doc = agent_call(make_runner(name, entry), agent_op(args[0], req, entry),
                          args[0] == "resolve")
+        if project and (doc["status"] in ("ok", "succeeded") or "logs" in doc or "result" in doc):
+            raise Stop("uncertain", "loss_unconfirmed")
+        if project and doc["status"] == "failed" and (doc.get("reason") not in LOSS_REASON
+                or set(doc) != {"status","reason","receiptId","bootId","externalId"}
+                or any(doc.get(k) != req[k] for k in ("receiptId", "bootId", "externalId"))):
+            raise Stop("uncertain", "loss_unconfirmed")
     except Stop as stop:
+        if project:
+            return {"name": name, "status": stop.status, "reason": stop.reason}, 3
         doc = {"status": stop.status, "reason": stop.reason}
     code = 0 if doc["status"] in ("ok", "failed" if args[0] == "resolve" else "ok") else 3
     return {"name": name, **doc}, code

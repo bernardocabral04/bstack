@@ -1,4 +1,4 @@
-"""Parent of one detached Codex client. Standalone: runs with `python3 -IB` and only the standard library.
+"""Parent of one detached Codex fixture. Standalone, used only in offline tests.
 
     supervise.py BASE LIMIT GRACE -- COMMAND...
 
@@ -16,11 +16,21 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 TICK = 0.1
 
 
 def main(base, limit, grace, command):
+    root = Path.home().resolve()
+    client = root / "bin/codex"
+    if (not command or command[0] != str(client) or client.resolve() != client
+            or client.stat().st_nlink != 1 or (root / ".codex").exists()):
+        raise SystemExit(65)
+    shebang, _, body = client.read_bytes().partition(b"\n")
+    if (not shebang.startswith(b"#!") or not Path(shebang[2:].decode().removesuffix(" -I")).samefile(sys.executable)
+            or body != Path(__file__).with_name("fake_codex.py").read_bytes()):
+        raise SystemExit(65)
     log = open(base + ".run", "a", opener=lambda p, f: os.open(p, f, 0o600))
     fcntl.flock(log, fcntl.LOCK_EX)
 

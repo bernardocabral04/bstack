@@ -1,10 +1,13 @@
 package fleet
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"fleet/executor"
 )
 
 func poolsFixture(t *testing.T) (Snapshot, MachinePools) {
@@ -86,6 +89,34 @@ func TestPoolBlockers(t *testing.T) {
 		if r := s.RankPool(c, "both", "linux-box-1", time.Now(), false, 0); r.Target != "" {
 			t.Fatal(r)
 		}
+	}
+}
+
+func TestInspectProbeTimeoutStaysLocal(t *testing.T) {
+	s, c := poolsFixture(t)
+	name := c.Pools["both"].Members[0]
+	failure := Observation{Machine: name, probeIssue: executor.SSHTimeout, probeTimeout: executor.LocalDeadline}
+	s.Observations[name] = failure
+	c.RunFrom = map[string][]string{name: {s.Local}}
+	report := s.DirectRun(c, name, time.Now())
+	m := report.Members[0]
+	if report.Target != "" || !m.CanRun || len(m.Blockers) != 1 || m.Blockers[0] != "unconfirmed" ||
+		m.ProbeIssue != executor.SSHTimeout || m.ProbeTimeout != executor.LocalDeadline {
+		t.Fatal(report)
+	}
+	raw, err := json.Marshal(m)
+	var wire map[string]any
+	if err != nil || json.Unmarshal(raw, &wire) != nil || wire["probeTimeout"] != "local_deadline" {
+		t.Fatal(string(raw), err)
+	}
+	m = s.RankPool(c, "both", "", time.Now(), true, 0, name).Members[0]
+	if m.ProbeIssue != "" || m.ProbeTimeout != "" || len(m.Blockers) != 1 || m.Blockers[0] != "receiver_not_pinned" {
+		t.Fatal(m)
+	}
+	// A snapshot or reply decoded over a previous failure cannot retain or inject hints.
+	if err := json.Unmarshal([]byte(`{"probeIssue":"ssh_timeout","probeTimeout":"ssh_reported"}`), &failure); err != nil ||
+		failure.ProbeIssue() != "" || failure.ProbeTimeout() != "" {
+		t.Fatal(err, failure)
 	}
 }
 func TestPoolRotation(t *testing.T) {

@@ -107,7 +107,15 @@ func loadState(path string) (state, error) {
 		return st, errState
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxState+1))
-	if err != nil || !jsoncheck.Unique(b) {
+	if err != nil {
+		return st, errState
+	}
+	return decodeState(b)
+}
+
+func decodeState(b []byte) (state, error) {
+	st := newState()
+	if len(b) > maxState || !json.Valid(b) || !jsoncheck.Unique(b) {
 		return st, errState
 	}
 	var kept state // an emptied file must not read as "no alerts"

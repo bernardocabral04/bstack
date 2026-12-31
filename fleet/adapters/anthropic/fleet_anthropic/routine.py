@@ -11,6 +11,7 @@ import os
 import re
 import stat
 
+from . import turns
 from . import claude
 from .protocol import Refused, blocked, uncertain
 
@@ -63,14 +64,15 @@ def identity(doc, routine_id):
     return {**found, "conflict": other or None not in found.values() and found["id"] != found["url"]}
 
 
-async def fire(routine, marker, mark, timeout, *, observe=None, identify=None, secret=None):
+async def fire(routine, marker, mark, timeout, *, observe=None, identify=None, secret=None, emitter=None):
     """One new session. The text is only a reference for the person who looks for a lost answer:
     the service delivers it as untrusted data, so it never carries a command.
 
     `secret` holds the token in memory instead of a file. `identify` receives identity() of an HTTP 200
     whose fields name a session, before this function decides whether they are enough."""
+    sender = turns.require(emitter)
     headers = {**HEADERS, "Authorization": "Bearer " + (token(routine) if secret is None else bearer(secret))}
-    link = connect(timeout)
+    link = sender.connect(timeout)
     try:
         try:
             link.connect()

@@ -38,9 +38,21 @@ func round(x float64, places int) float64 {
 // Probe measures this machine against its limits. The blockers are, in order,
 // RAM, disco, carga and slots.
 func (e *Executor) Probe() (Status, error) {
+	return e.probe("")
+}
+
+func (e *Executor) probe(ownScope string) (Status, error) {
 	r, err := e.resources()
 	if err != nil {
 		return Status{}, err
+	}
+	if ownScope != "" {
+		if !e.heavy() || r.scope != ownScope || r.Scopes < 1 {
+			return Status{}, errors.New("não foi possível confirmar a vaga do heavy")
+		}
+		// The current scope counts in systemd but does not own a Fleet slot
+		// file. Never deduct it from the independent file-lock count.
+		r.Scopes--
 	}
 	m := e.inv.Machines[e.inv.Local]
 	jobs, err := e.occupied(m.Limits.Jobs)
@@ -117,6 +129,21 @@ func (e *Executor) run(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, err)
 		return 1
 	}
+	if len(args) > 0 && args[0] == "--check-queued" {
+		if len(args) != 2 {
+			return fail(usageError("verificação da fila inválida"))
+		}
+		if err := e.checkQueued(args[1], out); err != nil {
+			return fail(fmt.Errorf("Fleet após a fila: %w", err))
+		}
+		return 0
+	}
+	if len(args) > 0 && args[0] == "--inside-receipt" {
+		if len(args) != 1 || !e.heavy() {
+			return 2
+		}
+		return e.insidePoolReceipt(in, out, errOut)
+	}
 	suite, runtime, command, err := parseRun(args)
 	if err != nil {
 		return fail(err)
@@ -141,6 +168,10 @@ func (e *Executor) run(args []string, in io.Reader, out, errOut io.Writer) int {
 		heavy := filepath.Join(e.home, ".local", "bin", "heavy")
 		argv := []string{heavy, "-L"}
 		if suite {
+			command, err = e.queuedCommand(command)
+			if err != nil {
+				return fail(err)
+			}
 			argv = append(argv, "-q")
 		}
 		if runtime != nil {
@@ -171,6 +202,13 @@ func (e *Executor) child(slot *os.File, command []string, in io.Reader, out, err
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, errOut
 	cmd.Env = e.env
 	cmd.ExtraFiles = []*os.File{slot}
+	code, _ := supervisePoolChild(cmd, nil, errOut)
+	return code
+}
+
+// Keep one signal and wait implementation for tracked and legacy execution.
+// Only an observed process status can produce a completed receipt.
+func supervisePoolChild(cmd *exec.Cmd, onStart func(int), errOut io.Writer) (int, string) {
 	cmd.WaitDelay = time.Second
 
 	// The terminal signals the whole group, so the child already has SIGINT
@@ -180,7 +218,7 @@ func (e *Executor) child(slot *os.File, command []string, in io.Reader, out, err
 	defer signal.Stop(signals)
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(errOut, err)
-		return 1
+		return 1, "refused"
 	}
 	done := make(chan struct{})
 	defer close(done)
@@ -196,13 +234,19 @@ func (e *Executor) child(slot *os.File, command []string, in io.Reader, out, err
 			}
 		}
 	}()
+	if onStart != nil {
+		onStart(cmd.Process.Pid)
+	}
 	err := cmd.Wait()
 	if cmd.ProcessState == nil {
 		fmt.Fprintln(errOut, err)
-		return 1
+		return 1, "uncertain"
 	}
 	if code, ok := signalCode(cmd.ProcessState); ok {
-		return code
+		return code, "completed"
 	}
-	return cmd.ProcessState.ExitCode()
+	if cmd.ProcessState.ExitCode() < 0 {
+		return 1, "uncertain"
+	}
+	return cmd.ProcessState.ExitCode(), "completed"
 }

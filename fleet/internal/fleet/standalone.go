@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"fleet/internal/jsoncheck"
@@ -29,7 +30,7 @@ func (d *nativeDoc) checkStandalone(inv Inventory) (Inventory, error) {
 		return Inventory{}, errNativeCorrupt
 	}
 	// Do not accept a misspelled resource limit as a zero reservation.
-	for _, raw := range d.Machines {
+	for name, raw := range d.Machines {
 		var m struct {
 			Limits map[string]*float64 `json:"limits"`
 		}
@@ -41,6 +42,13 @@ func (d *nativeDoc) checkStandalone(inv Inventory) (Inventory, error) {
 				return Inventory{}, errInventory
 			}
 		}
+		alias, err := transferSSH(raw)
+		if err != nil {
+			return Inventory{}, errInventory
+		}
+		machine := inv.Machines[name]
+		machine.TransferSSH = alias
+		inv.Machines[name] = machine
 	}
 	for role, name := range d.Roles {
 		if _, ok := inv.Machines[name]; !ok || (role != "heavy" && role != "desktop") {
@@ -52,6 +60,27 @@ func (d *nativeDoc) checkStandalone(inv Inventory) (Inventory, error) {
 		return Inventory{}, errInventory
 	}
 	return inv, nil
+}
+
+// Decode only the exact field names. A null or misspelled declaration must
+// not silently route a transfer through the execution entry.
+func transferSSH(raw json.RawMessage) (string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return "", errInventory
+	}
+	value, split := fields["transferSsh"]
+	for key := range fields {
+		if (strings.EqualFold(key, "transferSsh") && key != "transferSsh") ||
+			(split && strings.EqualFold(key, "ssh") && key != "ssh") {
+			return "", errInventory
+		}
+	}
+	var alias string
+	if split && (json.Unmarshal(value, &alias) != nil || alias == "") {
+		return "", errInventory
+	}
+	return alias, nil
 }
 
 // Init stages a private definition. No probe, activation or write to the

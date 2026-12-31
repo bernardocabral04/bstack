@@ -36,7 +36,10 @@ func TestCloudTurnToolConfirmation(t *testing.T) {
 	put(t, home, "bin/scenario.json", `{"noCommand":true}`, 0600)
 	put(t, home, "mismatch", "", 0600)
 	d := e.Policy.Providers["openai"]
-	repo := filepath.Dir(filepath.Dir(filepath.Dir(d.Path)))
+	repo, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
 	script, err := os.ReadFile("testdata/cloud_tool.py")
 	if err != nil {
 		t.Fatal(err)

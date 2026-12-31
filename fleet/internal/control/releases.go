@@ -19,6 +19,7 @@ type ReleaseCase struct {
 	Ref            string    `json:"ref"`
 	JournalRef     string    `json:"journalRef"`
 	RetirementRef  string    `json:"retirementRef"`
+	RequestRef     string    `json:"requestRef,omitempty"`
 	Provider       string    `json:"provider"`
 	Archived       bool      `json:"archived"`
 	HasEnvironment bool      `json:"hasEnvironment"`
@@ -72,6 +73,25 @@ func releaseJournalRef(m *Machine, o *Operation) string {
 		m.ExternalID, m.EnvironmentID, m.Port, m.BootID, o.ID})
 }
 
+// requestRef names the adapter's private record of the creation that produced
+// m. Terminal operations are not listed anywhere, so a reader cannot derive it
+// and would have to search by the resource ID that it wants to verify. Like
+// the other references it selects nothing. Two candidates give no reference.
+func requestRef(s *State, m *Machine) string {
+	ref := ""
+	for _, o := range s.Operations {
+		if o.Action != "create" || o.Provider != m.Provider || o.Name != m.Name || o.Generation != m.Generation ||
+			o.Index < 0 || o.Index > len(o.Steps) || !slices.Contains(o.Steps[:o.Index], "create") {
+			continue
+		}
+		if ref != "" {
+			return ""
+		}
+		ref = stepID(o, "create")
+	}
+	return ref
+}
+
 // An ambiguous retirement must not depend on map traversal order.
 func retirement(s *State, m *Machine) *Operation {
 	var result *Operation
@@ -93,7 +113,7 @@ func (e *Engine) releaseCase(s *State, m *Machine, o *Operation) ReleaseCase {
 	d := e.Policy.Providers[m.Provider]
 	c := ReleaseCase{Provider: m.Provider, Generation: m.Generation, Archived: o.Reason == "archived",
 		JournalRef: releaseJournalRef(m, o), RetirementRef: retirementRef(o),
-		Ref: releaseRef(m, o, d), HasEnvironment: m.EnvironmentID != "", HasBoot: m.BootID != "",
+		RequestRef: requestRef(s, m), Ref: releaseRef(m, o, d), HasEnvironment: m.EnvironmentID != "", HasBoot: m.BootID != "",
 		Declared: m.Cost, NextCheck: warmCheckDue(o)}
 	if o.Retirement != nil && o.Retirement.Bill != nil {
 		bill := o.Retirement.Bill

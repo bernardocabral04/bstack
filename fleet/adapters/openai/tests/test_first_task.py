@@ -62,7 +62,7 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("commit ", body.replace("fail commit", ""))
         self.assertIn(tasks.content(NONCE, "worker-1", 1).rstrip(), body)
         # The task runs after T3 answered and before the checked cleanup.
-        self.assertLess(body.index("env_id="), body.index("gitbin="))
+        self.assertLess(body.index("read -r status env_id"), body.index("gitbin="))
         self.assertLess(body.index("firsttask="), body.index("\ncleanup\n"))
         self.assertIn('window=$first-$last${firsttask}"', body)
         self.assertIn("Git object round trip", profiles.prompt(body))

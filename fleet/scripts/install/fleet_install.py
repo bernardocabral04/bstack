@@ -8,6 +8,9 @@ mostra o plano e não altera nada.
 import argparse
 import ast
 import base64
+from collections import namedtuple
+from contextlib import closing, contextmanager, ExitStack
+from datetime import datetime
 import fcntl
 import gzip
 import hashlib
@@ -18,6 +21,7 @@ import platform
 import plistlib
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import tarfile
@@ -27,7 +31,8 @@ from pathlib import Path
 FORMAT = 1
 # Maior formato da base do coordenador que a CLI deste checkout lê. Segue no manifest do pacote, em `stateSchema`.
 # build_release.py recusa empacotar se diferir de State.schemaVersion em Go.
-STATE_SCHEMA = 16
+STATE_SCHEMA = 19
+POOL_RECEIPT_SCHEMA = 1
 # Um pacote sem `stateSchema` só pode receber de volta uma base até este formato.
 UNDECLARED_SCHEMA = 8
 LABEL = "local.fleet.daemon"
@@ -52,7 +57,7 @@ LAYOUT = {
     "adapters/host": {"exec": ["fleet-host"], "files": ["fleet_host.py", "probe.sh", "hosts.example.json"]},
     "adapters/anthropic": {"exec": ["fleet-anthropic"], "optional_exec": ["fleet-anthropic-cli"],
                            "packages": ["fleet_anthropic"]},
-    "adapters/openai": {"exec": ["fleet-openai"], "optional_exec": ["fleet-openai-cli"],
+    "adapters/openai": {"exec": ["fleet-openai"], "optional_exec": ["fleet-openai-cli", "fleet-openai-ardia"],
                         "packages": ["fleet_openai"]},
     "adapters/mesh": {"exec": ["fleet-mesh"], "files": ["scoped_work.py", "work_channel.py", "transport_manager.py", "transport_standby.py"]},
     "adapters/inference": {"files": ["coordinator.py", "fleet_acp.py", "mailbox.py"]},
@@ -87,6 +92,8 @@ CONTROLLER = {
     "tests/cloud/rc61/window.py": False,
     "scripts/availability/external/external.py": True,
     "scripts/availability/external/worker.mjs": False,
+    "scripts/availability/assurance.py": False,
+    "scripts/availability/assurance_records.py": False,
     **{f"scripts/availability/{name}.py": name not in ("observer", "report", "destination_host") for name in (
         "availability", "guest", "observer", "report", "spool_probe", "relay", "relay_operator", "relay_probe",
         "destinations", "destination_host")},
@@ -121,7 +128,10 @@ EXCLUDED = {
 PACKAGE_PINS = {"adapters/cloud-standby/fleet_cloud_standby": ("cloud-standby.json", "cloud-standby-guest.json")}
 # Regras de control.AdapterDigest: companheiros por ordem fixa ou pacote ordenado.
 FIXED = {"fleet-compute": ("fleet_compute.py", "agent.py"), "fleet-host": ("fleet_host.py", "probe.sh")}
-PACKAGED = ("fleet-openai", "fleet-anthropic", "fleet-openai-cli", "fleet-anthropic-cli", "fleet-cloud-standby")
+PACKAGED = ("fleet-openai", "fleet-anthropic", "fleet-openai-cli", "fleet-anthropic-cli", "fleet-openai-ardia", "fleet-cloud-standby")
+# Destes, os que recusam código por aprovar na mesma pasta. O `uv` arranca os dois primeiros.
+OFFICIAL = PACKAGED[:-1]
+UV_STARTED = PACKAGED[:2]
 
 
 class Refused(Exception):
@@ -242,7 +252,7 @@ def digest_parts(exe, listdir):
     if name in FIXED:
         return [exe] + [exe.parent / n for n in FIXED[name]]
     if name in PACKAGED:
-        pkg = exe.parent / name.removesuffix("-cli").replace("-", "_")
+        pkg = exe.parent / name.removesuffix("-cli").removesuffix("-ardia").replace("-", "_")
         names = listdir(pkg)
         if names is None:
             raise Refused(f"falta o pacote {pkg}")
@@ -278,12 +288,43 @@ def blob_listdir(blobs):
     return listdir
 
 
+def stray_python(path):
+    """Código importável em `path` ou abaixo dele, como strayPython no Go."""
+    name = os.path.basename(path)
+    if name.startswith(".") or name in ("__pycache__", "tests"):
+        return False
+    if name.endswith((".py", ".pyc", ".so")):
+        return True
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode) and any(stray_python(os.path.join(path, n)) for n in os.listdir(path))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def check_neighbours(exe, pkg):
+    """Recusa o que muda o arranque de um adaptador oficial sem constar do resumo."""
+    if exe.name in UV_STARTED and os.path.lexists(f"{exe}.lock"):
+        raise Refused(f"o uv escolheria dependências por aprovar em {exe}.lock")
+    for folder in (exe.parent, pkg):
+        names = fs_listdir(folder)
+        if names is None:
+            raise Refused(f"pasta do adaptador ilegível: {folder}")
+        for f in (folder / n for n in sorted(names)):
+            covered = f == pkg or folder == pkg and f.name.endswith(".py")
+            if not covered and stray_python(str(f)):
+                raise Refused(f"código Python fora do resumo do adaptador: {f}")
+
+
 def adapter_digest(path):
     """Mesmo cálculo de control.AdapterDigest, usado pela política do Fleet."""
     path = Path(path)
     if not path.is_absolute() or os.path.realpath(path) != str(path):
         raise Refused(f"o adaptador tem de ter caminho absoluto real: {path}")
     files = digest_parts(path, fs_listdir)
+    if path.name in OFFICIAL:
+        check_neighbours(path, files[1].parent)
     items = []
     for i, f in enumerate(files):
         try:
@@ -467,6 +508,12 @@ def plugin_metadata(version):
     return {name: (json.dumps(doc, sort_keys=True) + "\n").encode() for name, doc in docs.items()}
 
 
+def pool_reader(binary):
+    # bundle accepts independently built CLIs. An old binary packaged today
+    # must not acquire the new declaration just by changing the release name.
+    return all(token in binary for token in (b"pool-sends", b"pool-receipts", b".rollout.lock", b"fleet pool receipt "))
+
+
 def build_bundle(source, fleet, version, target_os, arch, out_dir):
     if not VERSION.match(version):
         raise Refused("versão inválida")
@@ -505,6 +552,8 @@ def build_bundle(source, fleet, version, target_os, arch, out_dir):
         "packages": packages,
         "stateSchema": STATE_SCHEMA,
     }
+    if pool_reader(blobs["bin/fleet"]):
+        manifest["poolReceiptSchema"] = POOL_RECEIPT_SCHEMA
     blobs["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
@@ -572,6 +621,10 @@ def read_bundle(path, expected):
     schema = manifest.get("stateSchema", 1)
     if type(schema) is not int or schema < 1:
         raise Refused("manifest com stateSchema inválido")
+    if "poolReceiptSchema" in manifest:
+        reader = manifest["poolReceiptSchema"]
+        if type(reader) is not int or reader != POOL_RECEIPT_SCHEMA or not pool_reader(blobs.get("bin/fleet", b"")):
+            raise Refused("manifest com poolReceiptSchema incompatível com a CLI")
     files = manifest.get("files")
     if not isinstance(files, dict) or set(files) != set(blobs) or "bin/fleet" not in files:
         raise Refused("o conteúdo do pacote não coincide com o manifest")
@@ -649,23 +702,86 @@ class Layout:
                 raise Refused("o prefixo tem de ser uma pasta do utilizador sem escrita de grupo ou outros")
 
 
+def inventory_file(folder, name):
+    """Open an existing private inventory file. A plan must not initialise an inventory."""
+    path = folder / name
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    parent = folder.lstat()
+    if (folder.resolve() != folder or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
+            or parent.st_mode & 0o077 or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_mode & 0o077 or st.st_nlink != 1):
+        raise Refused("ficheiro do inventário inseguro")
+    f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    if not os.path.samestat(st, os.fstat(f.fileno())):
+        f.close()
+        raise Refused("o inventário mudou durante a leitura")
+    return f
+
+
 class Lock:
     def __init__(self, layout):
         self.layout = layout
+        self.rollout_fd = None
+        self.inherited = False
 
     def __enter__(self):
-        make_dir(self.layout.prefix)
-        self.fd = os.open(self.layout.lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        # Receipts are shared by all prefixes in this HOME. The sender and
+        # receiver take both default locks shared before reserving an ID.
+        base = home_dir() / ".local/opt/fleet"
+        common = base / self.layout.lock.name
+        rollout = base / ".rollout.lock"
+        self.stack = ExitStack()
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(self.fd)
-            raise Refused("outra instalação está em curso")
-        return self
+            for path in dict.fromkeys((rollout, common, self.layout.lock)):
+                if path.parent.resolve() != path.parent:
+                    raise Refused("pasta de bloqueio da instalação inválida")
+                path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                # The rollout controller holds this lock across the plugin and
+                # service steps. Only its installer child inherits the open file.
+                raw = os.environ.get("FLEET_ROLLOUT_FD") if path == rollout and common != rollout else None
+                if raw is not None:
+                    if not re.fullmatch(r"[0-9]{1,9}", raw) or int(raw) < 3:
+                        raise Refused("bloqueio da ativação inválido")
+                    fd = os.dup(int(raw))
+                    self.inherited = True
+                else:
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                self.stack.callback(os.close, fd)
+                st = os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                        or stat.S_IMODE(st.st_mode) != 0o600 or not os.path.samestat(st, path.lstat())):
+                    raise Refused("bloqueio da instalação inseguro")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(st, path.lstat()):
+                    raise Refused("bloqueio da instalação alterado")
+                if path == rollout:
+                    self.rollout_fd = fd
+            # Native inventory writers take the same file exclusively. A
+            # controller and its embedded installer can hold it shared.
+            folder = home_dir() / ".local/state/fleet/inventory"
+            inventory = inventory_file(folder, ".lock")
+            if inventory is not None:
+                self.stack.enter_context(inventory)
+                try:
+                    fcntl.flock(inventory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise Refused("alteração do inventário em curso") from None
+                if not os.path.samestat(os.fstat(inventory.fileno()), (folder / ".lock").lstat()):
+                    raise Refused("bloqueio do inventário alterado")
+            return self
+        except BaseException as e:
+            self.stack.close()
+            if isinstance(e, BlockingIOError):
+                raise Refused("outra instalação ou pedido com recibo em curso") from None
+            if isinstance(e, OSError):
+                raise Refused("bloqueio da instalação indisponível") from None
+            raise
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
-        os.close(self.fd)
+        self.stack.close()
 
 
 def make_dir(path, created=None):
@@ -681,7 +797,7 @@ def make_dir(path, created=None):
             created.append(str(d))
 
 
-def version_problems(vdir, manifest):
+def version_problems(vdir, manifest, *, exact=False):
     """Compara uma versão extraída com o manifest: conteúdo, modos, ligações e ficheiros a mais."""
     problems = []
     vdir = Path(vdir)
@@ -703,7 +819,13 @@ def version_problems(vdir, manifest):
         if mode != (0o500 if info["exec"] else 0o400) or st.st_uid != os.getuid():
             problems.append(f"{name} com dono ou permissões inesperados ({mode:o})")
     for root, dirs, files in os.walk(vdir):
-        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        if not exact:
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+        else:
+            for name in dirs:
+                rel = os.path.relpath(os.path.join(root, name), vdir)
+                if not any(path.startswith(rel + "/") for path in expected):
+                    problems.append(f"{rel} não consta do manifest")
         for n in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
             rel = os.path.relpath(os.path.join(root, n), vdir)
             if rel not in expected:
@@ -869,6 +991,7 @@ def plan_install(layout, bundle, expected, options):
     name = version_name(manifest)
     blockers.extend(state_blockers(layout, name, manifest.get("stateSchema"),
                                    "adapters/authority/fleet-authority" in blobs))
+    blockers.extend(pool_blockers(layout, manifest.get("poolReceiptSchema"), blobs["bin/fleet"]))
     vdir = layout.versions / name
     manifest_sha = sha256_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
     if vdir.exists():
@@ -880,6 +1003,8 @@ def plan_install(layout, bundle, expected, options):
     else:
         steps.append({"kind": "version", "path": str(vdir)})
     current = read_link(layout.current)
+    if current != str(vdir):
+        blockers.extend(transfer_blockers(layout, vdir, blobs["bin/fleet"]))
     python = os.path.realpath(sys.executable)
     files = []
     if options.get("agent_home"):
@@ -932,7 +1057,7 @@ def plan_install(layout, bundle, expected, options):
         change = f"reativação de versão instalada (sai {Path(current).name})"
     else:
         change = f"atualização (sai {Path(current).name})"
-    return {
+    plan = {
         "action": "install",
         "version": name,
         "change": change,
@@ -947,7 +1072,9 @@ def plan_install(layout, bundle, expected, options):
         "steps": steps,
         "blockers": blockers,
         "activate": activation_hint(layout, manifest["os"]) if options.get("service") else None,
-    }, manifest, blobs, state
+    }
+    blockers.extend(install_ardia(layout, plan))
+    return plan, manifest, blobs, state
 
 
 def preview_repin(layout, policy, vdir, predicted, manifest):
@@ -1009,27 +1136,280 @@ def hold(layout, tx_id):
     atomic_write(layout.hold, f"{tx_id}\n".encode(), 0o600)
 
 
-def apply_install(layout, bundle, expected, options):
+# Guarda opcional para a troca com gestor local. Uma comparação favorável
+# nunca substitui a aprovação de distribuição nem inicia/para o gestor.
+def handover_check(ok):
+    if not ok:
+        raise Refused("estado da transferência não confirmado")
+
+
+def state_stamp(path):
+    for part, kind in ((path.parent, stat.S_IFDIR), (path, stat.S_IFREG)):
+        st = part.lstat()
+        handover_check(part.is_absolute() and part.resolve() == part and stat.S_IFMT(st.st_mode) == kind
+                       and st.st_uid == os.getuid() and not st.st_mode & 0o077)
+    handover_check(st.st_nlink == 1)
+    return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns
+
+
+def handover_document(db):
+    ddl = "CREATE TABLE state(id INTEGER PRIMARY KEY CHECK (id = 1), doc BLOB NOT NULL, sha256 TEXT NOT NULL)"
+    handover_check(db.in_transaction and db.execute("PRAGMA application_id").fetchone() == (ENGINE_APP,)
+                   and db.execute("PRAGMA user_version").fetchone() == (1,)
+                   and db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                   and db.execute("SELECT type,name,sql FROM sqlite_master").fetchall() == [("table", "state", ddl)])
+    (row,) = db.execute("SELECT id,doc,sha256 FROM state").fetchall()
+    raw = row[1]
+    handover_check(row[0] == 1 and type(raw) is bytes and sha256_bytes(raw) == row[2])
+    data = json.loads(raw, object_pairs_hook=unique, parse_constant=lambda _: handover_check(False))
+    handover_check(data["simulated"] is False and type(data["version"]) is int and 1 <= data["version"] <= STATE_SCHEMA)
+    for records, final in ((data["operations"], FINAL_OPS), (data.get("jobs", {}), FINAL_JOBS)):
+        for item in records.values():
+            if item["status"] not in (*final, "blocked", "queued") or item.get("pending") is not None or item.get("receipt") is not None:
+                raise Refused("trabalho em curso ou efeito por confirmar")
+    return raw, data
+
+
+def handover_clock(data, manager, now):
+    leader = data["leadership"]
+    handover_check(leader["id"] == manager and all(type(leader[k]) is int and 0 < leader[k] < 2**64
+                                                   for k in ("epoch", "pulse")))
+    if "owner" not in data:
+        handover_check(leader["role"] == "")
+        return None
+    handover_check(re.fullmatch("[a-f0-9]{24}", data["owner"]) and leader["role"] in ("primary", "standby"))
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z", data["heartbeat"])
+    handover_check(m)
+    ns = int(datetime.fromisoformat(m[1]+"+00:00").timestamp()) * 10**9 + int((m[2] or "").ljust(9, "0"))
+    handover_check(0 < ns <= now)
+    return ns, leader["pulse"]
+
+
+def handover_compare(saved, current, manager):
+    before, a = saved
+    after, b = current
+    now = time.time_ns()
+    first, last = handover_clock(a, manager, now), handover_clock(b, manager, now)
+    if before == after:
+        return "exact", last is None
+    handover_check(first and last and first[0] < last[0] and first[1] < last[1])
+    # Substituir apenas os dois escalares na forma emitida por Go. Igualdade
+    # de dicionários confundiria, por exemplo, um booleano com um número.
+    old = b'"heartbeat":"' + a["heartbeat"].encode() + b'"'
+    new = b'"heartbeat":"' + b["heartbeat"].encode() + b'"'
+    pulse = b'"pulse":' + str(first[1]).encode() + b'}'
+    handover_check(before.count(old) == 1 and before.count(pulse) == 1
+                   and before.replace(old, new).replace(pulse, b'"pulse":'+str(last[1]).encode()+b'}') == after)
+    return "heartbeat_only", False
+
+
+@contextmanager
+def handover_lock(layout, exclusive):
+    # Também herdado pelo daemon, até sair, mesmo que o supervisor morra.
+    fd = os.open(layout.prefix / ".handover.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("supervisor ou transferência em curso")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+# O tipo distingue o pedido explícito de cliente. A simples falta de uma
+# política nunca converte um gestor em cliente.
+ClientCopy = namedtuple("ClientCopy", "path pin")
+
+
+def handover_options(parser):
+    parser.add_argument("--state-copy", type=Path, help="cópia privada de fleet.sqlite para transferência protegida")
+    parser.add_argument("--state-sha256", help="SHA-256 da cópia da base, obrigatório com --state-copy")
+    parser.add_argument("--state-client", action="store_true", help="cliente sem política, gestor nem liderança")
+
+
+def handover_spec(args):
+    if (args.state_copy is None) != (args.state_sha256 is None) or args.state_client and not args.state_copy:
+        raise Refused("--state-copy e --state-sha256 são obrigatórios em conjunto")
+    if args.state_client:
+        if getattr(args, "service", False):
+            raise Refused("um cliente sem gestor não pode instalar o serviço")
+        return ClientCopy(args.state_copy, args.state_sha256)
+    return (args.state_copy, args.state_sha256) if args.state_copy else None
+
+
+def machine_reference(layout, name, purpose, guard):
+    """Metadados de uma cópia local. O destino volta a conferir os ficheiros e o conteúdo."""
+    if not (re.fullmatch("[a-z0-9][a-z0-9-]{0,31}", name) and purpose in ("activate", "rollback") and guard):
+        raise Refused("indica a máquina, a operação e a cópia local")
+    path, pin = guard
+    role = "client" if isinstance(guard, ClientCopy) else "manager"
+    live = layout.home / ".local/state/fleet/live/fleet.sqlite"
+    if (not HEX.fullmatch(pin) or not path.is_absolute() or path.is_relative_to(live.parent)
+            or not path.is_relative_to(layout.home) or not SAFE_PATH.fullmatch(str(path)) or ".." in path.parts):
+        raise Refused("esperava uma cópia privada no HOME do destino, fora da base viva")
+    try:
+        # Os carimbos distinguem duas cópias de conteúdo idêntico em ficheiros ou máquinas diferentes.
+        stamp = [1, name, purpose, role, platform.node(), host_target(), os.getuid(), str(layout.home),
+                 str(layout.prefix), read_link(layout.current), state_stamp(live), str(path), state_stamp(path), pin]
+    except (OSError, ValueError, TypeError) as e:
+        raise Refused("não foi possível confirmar a referência local") from e
+    binding = sha256_bytes(json.dumps(stamp, separators=(",", ":")).encode())
+    return f"{role}:{binding}:{pin}:{path.relative_to(layout.home)}"
+
+
+def machine_handover(layout, name, purpose, reference):
+    """Nunca aceitar a prova de outra máquina, finalidade, função ou instalação."""
+    if not re.fullmatch("[a-z0-9][a-z0-9-]{0,31}", name) or purpose not in ("activate", "rollback"):
+        raise Refused("destino ou operação inválidos")
+    if not reference:
+        if os.path.lexists(layout.home / ".local/state/fleet/live/fleet.sqlite"):
+            raise Refused("a base viva exige uma referência de estado do destino")
+        return None
+    parts = reference.split(":", 3)
+    if len(parts) != 4 or parts[0] not in ("client", "manager") or not HEX.fullmatch(parts[1]):
+        raise Refused("referência de estado inválida")
+    path, pin = layout.home / parts[3], parts[2]
+    guard = ClientCopy(path, pin) if parts[0] == "client" else (path, pin)
+    if machine_reference(layout, name, purpose, guard) != reference:
+        raise Refused("referência de estado diferente da máquina, operação, papel ou versão")
+    return guard
+
+
+def check_client(layout, data):
+    # lstat distingue uma ausência de um erro de leitura ou ligação quebrada.
+    for path in (layout.policy, layout.launchd, layout.systemd, layout.prefix / "service/config.json",
+                 layout.prefix / "service/journal.json", layout.prefix / "service/run.json"):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise Refused("cliente com política ou serviço de gestor")
+    if (any(k in data for k in ("leadership", "owner", "mirror")) or data.get("migrations")
+            or data.get("heartbeat") != "0001-01-01T00:00:00Z"
+            or any(item["status"] == "queued" for kind in ("operations", "jobs")
+                   for item in data.get(kind, {}).values())):
+        raise Refused("cliente com liderança, atividade ou trabalho em fila")
+
+
+@contextmanager
+def state_fence(layout, handover, apply=True):
+    if handover is None:
+        yield lambda plan: None
+        return
+    path, pin = handover
+    client = isinstance(handover, ClientCopy)
+    live = layout.home / ".local/state/fleet/live/fleet.sqlite"
+    with ExitStack() as stack:
+        try:
+            handover_check(HEX.fullmatch(pin) and not path.is_relative_to(live.parent))
+            if apply:
+                stack.enter_context(handover_lock(layout, True))
+                # Supervisores antigos ainda não conhecem .handover.lock.
+                legacy = layout.prefix / "service/.run.lock"
+                if os.path.lexists(legacy):
+                    fd = os.open(legacy, os.O_RDONLY | os.O_NOFOLLOW)
+                    stack.callback(os.close, fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            initial, proof = state_stamp(live), state_stamp(path)
+            if not client:
+                policy = read_policy(layout)[0]["manager"]
+                manager = policy["id"]
+                handover_check(type(manager) is str and manager and not policy.get("path"))
+
+            def check_copy():
+                handover_check(state_stamp(path) == proof and sha256_file(path) == pin
+                               and not any(os.path.lexists(str(path)+s) for s in ("-wal", "-shm", "-journal")))
+
+            check_copy()
+            with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True, timeout=.25)) as copy:
+                copy.execute("PRAGMA trusted_schema = OFF")
+                copy.execute("BEGIN")
+                saved = handover_document(copy)
+                if client:
+                    check_client(layout, saved[1])
+                    # Restauro isolado a partir da cópia cujo resumo foi fixado.
+                    # Não se escreve no original nem na pasta da cópia.
+                    with closing(sqlite3.connect(":memory:")) as restored:
+                        restored.execute("PRAGMA trusted_schema = OFF")
+                        copy.backup(restored)
+                        restored.execute("BEGIN")
+                        handover_check(handover_document(restored)[0] == saved[0])
+            mode = "rw" if apply else "ro"
+            db = stack.enter_context(closing(sqlite3.connect(live.as_uri()+"?mode="+mode, uri=True, timeout=.25)))
+            db.execute("PRAGMA trusted_schema = OFF")
+            db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise Refused("transferência indisponível: " + type(e).__name__) from e
+
+        def verify(plan):
+            try:
+                check_copy()
+                handover_check(state_stamp(live) == initial)
+                current = handover_document(db)
+                if client:
+                    check_client(layout, current[1])
+                    handover_check(saved[0] == current[0])
+                    plan.update(stateComparison="exact", stateClient=True, copyRestored=True)
+                else:
+                    handover_check(read_policy(layout)[0]["manager"] == policy)
+                    match, stopped = handover_compare(saved, current, manager)
+                    plan.update(stateComparison=match, managerStopped=stopped)
+                    if apply and not stopped:
+                        raise Refused("para o gestor e cria uma cópia final exata")
+                handover_check(state_stamp(live) == initial)
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
+                raise Refused("transferência não confirmada: " + type(e).__name__) from e
+
+        verify({})
+        yield verify
+        # A ligação fecha sem COMMIT. A reserva cobre também a reversão automática.
+
+
+def apply_install(layout, bundle, expected, options, handover=None):
     # Primeiro valida sem escrever; só depois cria o prefixo e o bloqueio.
     plan = plan_install(layout, bundle, expected, options)[0]
     if plan["blockers"]:
         raise Refused("; ".join(plan["blockers"]))
-    with Lock(layout):
+    with Lock(layout) as lock, state_fence(layout, handover) as verify, ExitStack() as fence:
         plan, manifest, blobs, state = plan_install(layout, bundle, expected, options)
         if plan["blockers"]:
             raise Refused("; ".join(plan["blockers"]))
+        verify(plan)
         if not plan["steps"]:
             return plan
-        tx = {"id": new_tx_id(), "action": "install", "version": plan["version"], "status": "running", "steps": []}
+        tx = {"id": new_tx_id(), "action": "install", "version": plan["version"], "status": "running", "steps": [],
+              "bundleSha256": plan["bundleSha256"], "manifestSha256": plan["manifestSha256"]}
+        if lock.inherited:
+            # The journal must also identify the owner if the controller dies
+            # before receiving the installer's reply.
+            folder = Path(__file__).resolve().parent
+            if folder.name != "tools" or folder.parent.parent != layout.prefix / "rollouts":
+                raise Refused("instalador fora do registo de ativação")
+            tx["rollout"] = folder.parent.name
+        plan["transaction"] = tx["id"]
         make_dir(layout.tx / tx["id"])
         save_tx(layout, tx)
         state["stack"].append(tx["id"])
         layout.save_state(state)
         hold(layout, tx["id"])
+        fenced = False
         try:
             for step in plan["steps"]:
+                # Extrair pode demorar. Só a troca reserva a base, até ao fim da eventual reversão.
+                if not fenced and (step["kind"] == "policy" or step["path"] == str(layout.current)):
+                    fence.enter_context(base_fence(layout, handover))
+                    fenced = True
+                    late = install_ardia(layout, plan)
+                    if plan["current"] != plan["target"]:
+                        late.extend(transfer_blockers(layout, plan["target"], blobs["bin/fleet"]))
+                    late.extend(state_blockers(layout, plan["version"], manifest.get("stateSchema"),
+                                               "adapters/authority/fleet-authority" in blobs))
+                    if late:
+                        raise Refused("; ".join(late))
                 run_step(layout, tx, state, step, manifest, blobs)
                 checkpoint(step["kind"] + ":" + step.get("path", ""))
+            verify(plan)
             tx["status"] = "committed"
             save_tx(layout, tx)
             state["versions"][plan["version"]] = {"manifest": plan["manifestSha256"], "bundle": expected}
@@ -1057,6 +1437,10 @@ def run_step(layout, tx, state, step, manifest, blobs):
         make_dir(layout.versions, created)
         entry = record(layout, tx, {"kind": "version", "path": step["path"], "stage": str(stage), "dirs": created, "done": False})
         extract(stage, manifest, blobs)
+        # Se o processo morrer entre rename e save_tx, só esta pasta pode ser reconhecida no destino.
+        info = stage.lstat()
+        entry["staged"] = [info.st_dev, info.st_ino]
+        save_tx(layout, tx)
         os.rename(stage, step["path"])
         entry["done"] = True
         save_tx(layout, tx)
@@ -1086,6 +1470,7 @@ def run_step(layout, tx, state, step, manifest, blobs):
             shutil.copy2(path, backup)
             os.chmod(backup, 0o600)
         entry = record(layout, tx, {"kind": "file", "path": str(path), "backup": backup,
+                                    "backupSha256": sha256_file(backup) if backup else None,
                                     "managedBefore": state["managed"].get(str(path)),
                                     "beforeMode": stat.S_IMODE(os.lstat(path).st_mode) if backup else None,
                                     "after": sha256_bytes(content), "dirs": created, "done": False})
@@ -1179,6 +1564,8 @@ def undo(layout, entry, state, force):
         if entry["done"] and now != entry["after"] and not force:
             raise Conflict(f"{path} mudou depois da instalação")
         if entry["backup"]:
+            if entry.get("backupSha256") and file_state(entry["backup"]) != entry["backupSha256"]:
+                raise Conflict("a cópia de segurança da instalação mudou")
             atomic_write(path, Path(entry["backup"]).read_bytes(), entry["beforeMode"])
         elif now == entry["after"] or force:
             path.unlink(missing_ok=True)
@@ -1230,18 +1617,315 @@ def policy_after_rollback(layout, tx):
     return read_policy(layout)[0]
 
 
-def declared_schema(layout, previous):
-    """`stateSchema` de uma versão instalada. None se faltar ou se o manifest ou a CLI já não forem os instalados."""
+def installed_manifest(layout, previous):
+    """Only trust capabilities still bound to the exact installed binary."""
     try:
         raw = (previous / "manifest.json").read_bytes()
         manifest = json.loads(raw, object_pairs_hook=unique)
         known = layout.load_state()["versions"].get(previous.name, {}).get("manifest")
-        if sha256_bytes(raw) != known or sha256_file(previous / "bin/fleet") != manifest["files"]["bin/fleet"]["sha256"]:
-            return None
-        value = manifest.get("stateSchema")
+        binary = (previous / "bin/fleet").read_bytes()
+        if sha256_bytes(raw) != known or sha256_bytes(binary) != manifest["files"]["bin/fleet"]["sha256"]:
+            return {}
+        if "poolReceiptSchema" in manifest and not pool_reader(binary):
+            return {}
+        return manifest
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
-    return value if type(value) is int else None
+        return {}
+
+
+def declared_schema(layout, previous):
+    schema = installed_manifest(layout, previous).get("stateSchema")
+    return schema if type(schema) is int else None
+
+
+def pool_records(layout):
+    """Summarise durable sender and receiver records without exporting IDs or content.
+
+    An empty receiver directory is already an exclusive reservation. A short-lived
+    heavy permit, by contrast, is consumed during a normal handoff.
+    """
+    result = {"pool-sends": [], "pool-receipts": []}
+
+    def check(ok):
+        if not ok:
+            raise Refused("registos de execução com recibo não confirmados")
+
+    def directory(path, private=True):
+        st = path.lstat()
+        check(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+              and (not private or stat.S_IMODE(st.st_mode) == 0o700))
+
+    def digest(path):
+        st = path.lstat()
+        check(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+              and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size <= 8192)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            check(os.path.samestat(st, os.fstat(f.fileno())))
+            data = f.read(8193)
+            check(len(data) == st.st_size and os.fstat(f.fileno()).st_mtime_ns == st.st_mtime_ns)
+        if data:
+            try:
+                v = json.loads(data, object_pairs_hook=unique).get("version")
+            except (ValueError, AttributeError, RecursionError):
+                raise Refused("registo de execução com recibo ilegível") from None
+            check(type(v) is int and v == POOL_RECEIPT_SCHEMA)
+        return sha256_bytes(data)
+
+    base = layout.home
+    for name in (".local", "state", "fleet"):
+        base /= name
+        try:
+            directory(base, private=False)
+        except FileNotFoundError:
+            return result
+    for name, entries in result.items():
+        folder = base / name
+        try:
+            directory(folder)
+        except FileNotFoundError:
+            continue
+        for path in folder.iterdir():
+            if name == "pool-sends":
+                check(path.suffix == ".json" and HEX.fullmatch(path.stem))
+                entries.append(sha256_bytes((path.name + digest(path)).encode()))
+                continue
+            check(HEX.fullmatch(path.name))
+            directory(path)
+            entries.append(sha256_bytes(path.name.encode()))
+            for record in path.iterdir():
+                if re.fullmatch(r"permit-[0-9a-f]{64}", record.name):
+                    directory(record)
+                    continue
+                check(record.name in ("claim.json", "done.json"))
+                entries.append(sha256_bytes((path.name + record.name + digest(record)).encode()))
+        entries.sort()
+    return result
+
+
+def installed_binary(layout, folder, *, receipts=False):
+    """Use a reader only while its full installed tree still matches the recorded manifest."""
+    if (folder.parent != layout.versions or folder.resolve() != folder
+            or not HEX.fullmatch(layout.load_state()["versions"][folder.name]["bundle"])):
+        raise Refused("versão fora da instalação")
+    manifest = installed_manifest(layout, folder)
+    if (not manifest or receipts and manifest.get("poolReceiptSchema") != POOL_RECEIPT_SCHEMA
+            or version_name(manifest) != folder.name
+            or version_problems(folder, manifest)):
+        raise Refused("instalação do leitor alterada")
+    binary = (folder / "bin/fleet").read_bytes()
+    if sha256_bytes(binary) != manifest["files"]["bin/fleet"]["sha256"]:
+        raise Refused("leitor alterado")
+    return binary
+
+
+def split_inventory(layout):
+    """Only active Fleet definitions interpret transferSsh. Imports preserve arbitrary extensions."""
+    f = inventory_file(layout.pools.parent, "inventory.json")
+    if f is None:
+        return False
+    with f:
+        before = os.fstat(f.fileno())
+        raw = f.read(MAX_FILE + 1)
+        if (len(raw) > MAX_FILE or len(raw) != before.st_size
+                or os.fstat(f.fileno()).st_mtime_ns != before.st_mtime_ns):
+            raise Refused("inventário incompleto")
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+
+    def canonical(obj, *fields):
+        if not isinstance(obj, dict) or any(k != field and k.casefold() == field.casefold()
+                                           for k in obj for field in fields):
+            raise Refused("campos ambíguos no inventário")
+
+    canonical(doc, "active", "source", "machines")
+    if doc.get("active") is False:
+        return False
+    source = doc.get("source", {})
+    canonical(source, "kind")
+    if source.get("kind") == "agent-home":
+        return False
+    machines = doc.get("machines", {})
+    if not isinstance(machines, dict):
+        raise Refused("máquinas inválidas")
+    split = False
+    for machine in machines.values():
+        canonical(machine, "transferSsh")
+        if "transferSsh" not in machine:
+            continue
+        canonical(machine, "ssh")
+        aliases = machine.get("ssh"), machine["transferSsh"]
+        if (doc.get("active") is not True or source.get("kind") != "fleet"
+                or not all(isinstance(a, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}", a) for a in aliases)
+                or aliases[0].lower() == aliases[1].lower()):
+            raise Refused("destinos não confirmados")
+        split = True
+    return split
+
+
+def verify_transfer_reader(binary):
+    """An old CLI can export the field and read receipts while still sending gc to the execution entry."""
+    import subprocess
+    import tempfile
+
+    if binary_target(binary[:64]) != host_target() or b"transferSsh" not in binary:
+        return False
+    host = platform.node().split(".")[0].lower()
+    limits = dict(jobs=1, reserve_gib=0, free_disk_gib=0, load_per_cpu=1)
+    station = dict(host=host, ssh="station.invalid", environment="test-station", limits=limits)
+    other = dict(host="peer-invalid" if host != "peer-invalid" else "other-invalid",
+                 ssh="exec.invalid", transferSsh="files.invalid", environment="test-peer", limits=limits)
+    template = json.dumps(dict(machines=dict(station=station, peer=other), roles={})).encode()
+    with tempfile.TemporaryDirectory(prefix="fleet-transfer-") as raw:
+        tmp = Path(raw).resolve()
+        proof = tmp / "home"
+        ident = proof / ".t3/userdata/environment-id"
+        ident.parent.mkdir(parents=True, mode=0o700)
+        atomic_write(ident, b"test-station\n", 0o600)
+        atomic_write(tmp / "lab.json", template, 0o600)
+        exe = tmp / sha256_bytes(binary)
+        atomic_write(exe, binary, 0o500)
+        # PATH contains only the checked candidate and this local transport.
+        atomic_write(tmp / "ssh", b"""#!/bin/sh
+set -eu
+while [ "$#" -gt 2 ]; do shift; done
+printf '%s\\n' "$1" >> "$HOME/target"
+/bin/cat > "$HOME/request"
+printf '{}\\n'
+""", 0o500)
+        env = dict(HOME=str(proof), TMPDIR=str(tmp), PATH=str(tmp), FLEET_EXECUTOR="native")
+        for args in (("inventory", "init", tmp / "lab.json"), ("inventory", "activate"), ("gc", "peer")):
+            if sha256_file(exe) != exe.name:
+                return False
+            try:
+                p = subprocess.run([exe, *args], env=env, cwd=tmp, capture_output=True,
+                                   timeout=15, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                return False
+            if p.returncode or p.stderr:
+                return False
+        request = json.loads((proof / "request").read_bytes(), object_pairs_hook=unique)
+        return ((proof / "target").read_bytes() == b"files.invalid\n" and p.stdout.strip() == b"{}"
+                and request == dict(machine="peer", environment="test-peer", op="gc", data=dict(apply=False))
+                and request["data"]["apply"] is False)
+
+
+def transfer_blockers(layout, target, binary=None):
+    """Test the destination, allowing a compatible release to repair a misrouted origin."""
+    try:
+        if not split_inventory(layout):
+            return []
+        candidate = installed_binary(layout, Path(target)) if binary is None else binary
+        if verify_transfer_reader(candidate) and (binary is not None or installed_binary(layout, Path(target)) == candidate):
+            return []
+    except (Refused, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return ["não consegui confirmar o inventário e a via transferSsh da versão de destino"]
+    return ["a versão de destino não confirmou a via transferSsh do inventário ativo"]
+
+
+def verify_pool_readers(layout, current, target, records):
+    """Validate local records using Go and exercise the real readers off the operator's inventory."""
+    import subprocess
+    import tempfile
+
+    def need(ok):
+        if not ok:
+            raise Refused("leitura de recibos não confirmada")
+
+    def run(binary, *args, home, code=0, reply=False):
+        need(sha256_file(binary) == binary.name)
+        env = dict(HOME=str(home), TMPDIR=str(tmp), PATH=str(tmp), FLEET_EXECUTOR="native")
+        try:
+            p = subprocess.run([binary, *args], env=env, cwd=tmp, capture_output=True,
+                               timeout=15, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as e:
+            raise Refused("leitor de recibos indisponível") from e
+        need(p.returncode == code)
+        if reply:
+            need(0 < len(p.stdout) <= 8192)
+            result = json.loads(p.stdout, object_pairs_hook=unique)
+            need(isinstance(result, dict))
+            return result
+
+    with tempfile.TemporaryDirectory(prefix="fleet-receipt-") as raw:
+        tmp = Path(raw).resolve()
+        proof = tmp / "home"
+        proof.mkdir(mode=0o700)
+        readers, auditor = [], None
+        for data in dict.fromkeys((target, current)):
+            need(binary_target(data[:64]) == host_target() and pool_reader(data))
+            exe = tmp / sha256_bytes(data)
+            atomic_write(exe, data, 0o500)
+            readers.append(exe)
+            if auditor is None and b"fleet-pool-record-check" in data:
+                auditor = exe
+        need(auditor is not None)
+        # Only the read-only local check receives the real HOME. No request IDs
+        # are exposed in argv, and neither client can reach ssh through PATH.
+        report = run(auditor, "pool-record-check", "--json", home=layout.home, reply=True)
+        need(report["kind"] == "fleet-pool-record-check" and report["format"] == 1 and report["ok"] is True)
+        fields = ("sends", "receivers", "emptySends", "emptyReceivers", "completed", "uncertain", "refused")
+        need(all(type(report[k]) is int and report[k] >= 0 for k in fields))
+        need(report["sends"] == len(records["pool-sends"]) and report["emptySends"] <= report["sends"])
+        done = report["completed"] + report["refused"]
+        need(report["receivers"] == done + report["uncertain"] + report["emptyReceivers"]
+             and report["receivers"] + 2 * done + report["uncertain"] == len(records["pool-receipts"]))
+        # A synthetic local intent created by the verified writer tests both
+        # binaries, including a fallback that predates pool-record-check.
+        if sys.platform == "darwin":
+            for tool in ("/usr/bin/vm_stat", "/usr/sbin/sysctl"):
+                (tmp / Path(tool).name).symlink_to(tool)
+        ident = proof / ".t3/userdata/environment-id"
+        ident.parent.mkdir(parents=True, mode=0o700)
+        atomic_write(ident, b"test-station\n", 0o600)
+        machine = dict(host=platform.node().split(".")[0].lower(), ssh="station.invalid", environment="test-station",
+                       limits=dict(jobs=1, reserve_gib=0, free_disk_gib=0, load_per_cpu=1000))
+        template = proof / "lab.json"
+        atomic_write(template, json.dumps(dict(machines=dict(station=machine), roles={})).encode(), 0o600)
+        run(auditor, "inventory", "init", template, home=proof)
+        run(auditor, "inventory", "activate", home=proof)
+        base = proof / ".local/state/fleet"
+        pools = dict(pools=dict(test=dict(members=["station"], strategy="capacity")))
+        atomic_write(base / "inventory/machine-pools.json", json.dumps(pools).encode(), 0o600)
+        rid = "test-reader"
+        request = ("--machine", "station", "--home", "--request-id", rid, "--", "/bin/sh", "-c", "exit 255")
+        for reader in readers:
+            eligible = run(reader, "run", "--dry-run", *request, home=proof, reply=True)
+            need(eligible["target"] == "station" and eligible["receipt"]["state"] == "missing")
+        run(auditor, "run", *request, home=proof, code=255)
+        digest = sha256_bytes(rid.encode())
+        receipt = base / "pool-receipts" / digest
+        for state, code in (("completed", 0), ("uncertain", 5)):
+            for reader in readers:
+                result = run(reader, "pool", "receipt", rid, "--json", home=proof, code=code, reply=True)["data"]
+                need(result["requestId"] == rid and result["state"] == state and result["target"] == "station"
+                     and result.get("exitCode") == (255 if state == "completed" else None))
+                run(reader, "run", "--dry-run", *request, home=proof, code=3)
+            # Only synthetic files can be removed here. Simulate an interrupted
+            # terminal write, then the exclusive directory before claim.json.
+            (receipt / ("done.json" if state == "completed" else "claim.json")).unlink()
+        (base / "pool-sends" / (digest + ".json")).unlink()
+        for reader in readers:
+            run(reader, "run", "--dry-run", *request, home=proof, code=3)
+        need(receipt.is_dir() and not any(receipt.iterdir()))
+
+
+def pool_blockers(layout, readable, target):
+    try:
+        records = pool_records(layout)
+        if not any(records.values()):
+            return []
+        if type(readable) is not int or readable != POOL_RECEIPT_SCHEMA:
+            return ["há pedidos com recibo e a versão de destino não declara suporte para fleet pool receipt"]
+        active = read_link(layout.current)
+        current = installed_binary(layout, Path(active), receipts=True)
+        candidate = installed_binary(layout, target, receipts=True) if isinstance(target, Path) else target
+        verify_pool_readers(layout, current, candidate, records)
+        if (pool_records(layout) != records or active != read_link(layout.current)
+                or installed_binary(layout, Path(active), receipts=True) != current
+                or isinstance(target, Path) and installed_binary(layout, target, receipts=True) != candidate):
+            raise Refused("estado alterado durante a verificação de recibos")
+    except (Refused, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return ["não consegui confirmar os registos de execução com recibo e a leitura nas duas versões"]
+    return []
 
 
 def state_blockers(layout, name, readable, has_authority):
@@ -1266,6 +1950,202 @@ def state_blockers(layout, name, readable, has_authority):
         elif schema >= 7 and not has_authority:
             blockers.append(f"{name} sem árbitro para a base ({mode}) de formato {schema}")
     return blockers
+
+
+# Uma operação Ardia fica ligada à política que a aprovou e ao caminho e resumo do adaptador. O formato da base não
+# distingue essa versão das outras que também a leem.
+ARDIA_OPEN = ("queued", "running", "blocked", "uncertain")
+BASE_WAIT = 10
+
+
+def ardia_closing(doc, op):
+    """Entre a criação concluída, o registo do trabalho e o pedido de arquivo há três transações."""
+    if not (op.get("action") == "create" and op.get("provider") == "openai" and op.get("jobId")):
+        return False
+    machine = doc["machines"].get(op["name"])
+    if not machine or machine["generation"] != op["generation"] or machine["phase"] != "task_verified":
+        return False
+    job = doc.get("jobs", {}).get(op["jobId"])
+    if job is None:
+        return True
+    # retireCloud guarda também os cancelamentos. Um pedido terminal nunca é reenviado.
+    release_id = "release-" + sha256_bytes(json.dumps(op["jobId"]).encode())
+    release = doc["operations"].get(release_id)
+    if (release and release.get("action") == "destroy" and release.get("status") in FINAL_OPS
+            and release.get("name") == op["name"] and release.get("generation") == op["generation"]):
+        return False
+    # O motor valida o recibo quando abre a base. Uma recusa selada também precisa de arquivo.
+    # Uma falha sem recibo não pode iniciar esse passo (archivable em ardia_archive.go).
+    if op.get("task") is not None:
+        return job.get("revisionCheck") is not None or job["status"] == "succeeded"
+    return (job.get("revisionCheck") is None and job["status"] == "succeeded" and job.get("reason") == "task_verified"
+            and bool(re.fullmatch("[0-9a-f]{64}", job.get("receiptId", ""))))
+
+
+def ardia_pending(layout):
+    """Pares (ardiaPolicy, estado) das operações por terminar. Só lê a base `live`, a única que usa adaptadores."""
+    try:
+        rows = sqlite_rows(layout.home / ".local/state/fleet/live/fleet.sqlite", ENGINE_APP, "SELECT doc, sha256 FROM state")
+        if rows is None:
+            return []
+        (raw, digest), = rows
+        if sha256_bytes(bytes(raw)) != digest:
+            raise ValueError
+        doc = json.loads(bytes(raw), object_pairs_hook=unique)
+        operations = doc.get("operations")
+        out = []
+        for op in ({} if operations is None else operations).values():
+            policy, call = op.get("ardiaPolicy", ""), op.get("pending")
+            step = "" if call is None else call.get("requestId", "")
+            if not isinstance(policy, str) or not isinstance(step, str):
+                raise ValueError
+            # Antes de `ardiaPolicy`, só o identificador do passo pendente mostra que é do Ardia.
+            if not policy and not step.startswith(("ardia-", "archive-")):
+                continue
+            if op["status"] in FINAL_OPS:
+                if op["status"] == "completed" and ardia_closing(doc, op):
+                    out.append((policy, "closing"))
+                continue
+            # O arquivo confirmado ou manual acaba o trabalho do adaptador. A prova de libertação
+            # continua em falta, mas nem Resume nem claim retomam cleanup_pending.
+            if (op["status"] == "blocked" and op.get("action") == "destroy" and op.get("stage") == "cleanup_pending"
+                    and call is None and op.get("reason") in ("archived", "archive_manual")):
+                continue
+            if op["status"] not in ARDIA_OPEN:
+                raise ValueError
+            out.append((policy, op["status"]))
+        return out
+    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Refused("não consegui confirmar se há operações Ardia por terminar") from None
+
+
+def ardia_policy(policy):
+    """Resumo de `ownerPolicy` (internal/control/ardia_owner.go). Recusa qualquer forma que não seja a aprovada."""
+    def pick(node, *names, optional=()):
+        if not set(names) <= set(node) <= {*names, *optional}:
+            raise ValueError
+        return {k: plain(node[k]) for k in (*optional, *names) if k in node}
+
+    def plain(v):
+        # O Go escapa <, > e &. Fora do ASCII visível também não há garantia dos mesmos bytes.
+        if isinstance(v, list):
+            return [plain(x) for x in v]
+        if type(v) is not int and not (isinstance(v, str) and re.fullmatch("[ -%'-;=?-~]+", v)):
+            raise ValueError
+        return v
+
+    if (policy["version"] != 1 or not set(policy) <= {"version", "budgetCents", "providers", "profiles", "cloudPool"}
+            or set(policy["providers"]) != {"openai"} or set(policy["profiles"]) != {"openai-task"}):
+        raise ValueError
+    driver = pick(policy["providers"]["openai"], "path", "sha256", "mode", "limit", "costCents", "supports")
+    pool = dict(policy["cloudPool"])
+    grant = {}
+    if "revisionCheck" in pool:
+        grant = {"revisionCheck": pick(pool.pop("revisionCheck"), "operation", "project", "profileSha256", "revision", "tree")}
+    pool = {**grant, **pick(pool, "profile", "file", "commands", "provision")}
+    bound = ["ardia-owner-v1", driver, pool, plain(policy["profiles"]["openai-task"]), plain(policy.get("budgetCents", 0))]
+    return sha256_bytes(json.dumps(bound, separators=(",", ":")).encode())
+
+
+def ardia_blockers(layout, policy=None, held=None, *, running_only=False):
+    """`policy` e `held` descrevem a instalação depois da mudança. Só não bloqueia se provarem que mantém a retoma."""
+    try:
+        pending = ardia_pending(layout)
+    except Refused as e:
+        return [str(e)]
+    if running_only:
+        pending = [item for item in pending if item[1] == "running"]
+    if not pending:
+        return []
+    if policy and held:
+        try:
+            after = policy()
+            approved, driver = ardia_policy(after), after["providers"]["openai"]
+            if all(bound == approved for bound, _ in pending) and held(driver["path"], driver["sha256"]):
+                return []
+        except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            pass
+    states = [status for _, status in pending]
+    counts = ", ".join(f"{s} {states.count(s)}" for s in (*ARDIA_OPEN, "closing") if s in states)
+    return [f"há operações Ardia por terminar ({counts}) e só a versão e a política que as aprovaram as podem retomar: "
+            "conclui-as aí, ou repõe essa política antes de reinstalar essa versão"]
+
+
+def restores_removed_package(layout, plan):
+    """Prova local do pacote retirado. Um adaptador ainda instalado pode ter sido usado por outro binário."""
+    if not any(s["kind"] == "version" and s["path"] == plan["target"] for s in plan["steps"]):
+        return False
+    for folder in layout.tx.iterdir():
+        if not folder.is_dir() or folder.is_symlink() or not (folder / "journal.json").is_file():
+            continue
+        tx = load_tx(layout, folder.name)
+        if (tx["status"] != "reverted" or tx["version"] != plan["version"] or tx.get("bundleSha256") != plan["bundleSha256"]
+                or tx.get("manifestSha256") != plan["manifestSha256"]):
+            continue
+        links = [s for s in tx["steps"] if s["kind"] == "link" and s["path"] == str(layout.current)]
+        if (len(links) == 1 and links[0].get("done") and links[0].get("undone")
+                and links[0]["before"] == plan["current"] and links[0]["after"] == plan["target"]):
+            return True
+    return False
+
+
+def install_ardia(layout, plan):
+    """Reinstalar só o pacote exato anteriormente retirado, com a política que já o fixa."""
+    if plan["current"] == plan["target"] and plan["policy"] in ([], "ausente"):
+        return []
+    return ardia_blockers(layout, lambda: read_policy(layout)[0], lambda path, sha:
+                          {"path": path, "sha256": sha} in plan["pins"].values() and restores_removed_package(layout, plan))
+
+
+def rollback_ardia(layout, tx):
+    """None se reverter `tx` não mexe na versão ativa nem na política. Senão, a verificação a repetir antes da troca."""
+    steps = [e for e in tx["steps"] if not e.get("undone")]
+    removed = [e["path"] for e in steps if e["kind"] == "version" and e["done"]]
+    now = read_link(layout.current)
+    after = next((e["before"] for e in steps if e["kind"] == "link" and e["path"] == str(layout.current)), now)
+
+    def rewrites(entry):
+        try:
+            return not entry["backup"] or Path(entry["backup"]).read_bytes() != layout.policy.read_bytes()
+        except OSError:
+            return True
+
+    policy = next((e for e in steps if e["kind"] == "file" and e["path"] == str(layout.policy)), None)
+    if after == now and not (policy and rewrites(policy)):
+        if not removed:
+            return None
+        if tx["status"] == "running" or any(e.get("undone") for e in tx["steps"]):
+            # Um adaptador ainda pode estar a correr por referência direta à pasta extraída.
+            return lambda: ardia_blockers(layout, running_only=True)
+
+    def held(path, sha):
+        # ardiaPolicy identifica um adaptador, não o binário que criou o turno. Só aceitar
+        # o regresso se a própria transação também repuser a política original, byte a byte.
+        if not (after and policy and policy["done"] and policy["backup"] and rewrites(policy)):
+            return False
+        backup = Path(policy["backup"])
+        return (backup == layout.tx / tx["id"] / f"backup-{tx['steps'].index(policy)}"
+                and backup.resolve() == backup and file_state(backup) == policy.get("backupSha256")
+                and after not in removed and is_inside(path, after) and os.path.realpath(path) == path
+                and bool(installed_manifest(layout, Path(after))) and adapter_digest(Path(path)) == sha)
+
+    return lambda: ardia_blockers(layout, lambda: policy_after_rollback(layout, tx), held)
+
+
+@contextmanager
+def base_fence(layout, handover):
+    """Nenhuma operação começa ou avança entre a última leitura e a troca. A transferência protegida já reserva a base."""
+    path = layout.home / ".local/state/fleet/live/fleet.sqlite"
+    with ExitStack() as stack:
+        if handover is None and os.path.lexists(path):
+            try:
+                db = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=BASE_WAIT,
+                                                                 isolation_level=None)))
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error:
+                raise Refused("não consegui reservar a base para mudar de versão: repete sem operações em curso") from None
+        yield
+        # Fecha sem COMMIT: nada foi escrito.
 
 
 def issuer_documents(layout):
@@ -1350,6 +2230,15 @@ def plan_rollback(layout, *, require_compatible=False):
     for entry in reversed(tx["steps"]):
         if entry.get("undone"):
             continue
+        if entry["kind"] == "version" and not entry["done"] and entry.get("staged") and os.path.lexists(entry["path"]):
+            path = Path(entry["path"])
+            st = path.lstat()
+            if (not stat.S_ISDIR(st.st_mode) or [st.st_dev, st.st_ino] != entry["staged"]
+                    or os.path.lexists(entry["stage"]) or path != layout.versions / tx["version"]
+                    or not tx.get("manifestSha256") or file_state(path / "manifest.json") != tx["manifestSha256"]
+                    or version_problems(path, json.loads((path / "manifest.json").read_bytes()), exact=True)):
+                raise Refused("a pasta extraída não corresponde à transação interrompida")
+            entry["done"] = True
         steps.append({"kind": entry["kind"], "path": entry["path"], "restore": entry.get("before") or entry.get("backup")})
         try:
             if entry["kind"] == "file" and entry["done"] and file_state(entry["path"]) != entry["after"]:
@@ -1360,6 +2249,35 @@ def plan_rollback(layout, *, require_compatible=False):
             blockers.append(str(e))
     removed = [e["path"] for e in tx["steps"] if e["kind"] == "version" and e["done"] and not e.get("undone")]
     back = [e["before"] for e in tx["steps"] if e["kind"] == "link" and e["path"] == str(layout.current) and not e.get("undone")]
+    for path in filter(None, back):
+        guarded = transfer_blockers(layout, path)
+        if guarded and require_compatible:
+            raise Refused("; ".join(guarded))
+        blockers.extend(guarded)
+    # A launcher-only transaction can make the remote reader unreachable
+    # even if current would still point at a compatible version.
+    remove_launcher = any(e["kind"] == "link" and e["path"] == str(layout.launcher)
+                          and not e.get("undone") and e["before"] is None for e in tx["steps"])
+    # Also refuse removing the only reader, including a forced uninstall.
+    for path in ([None] if remove_launcher else back):
+        previous_manifest = installed_manifest(layout, Path(path)) if path else {}
+        guarded = pool_blockers(layout, previous_manifest.get("poolReceiptSchema"), Path(path) if path else None)
+        if guarded and remove_launcher:
+            guarded = ["a reversão retiraria o lançador usado para consultar recibos por SSH"]
+        if guarded and require_compatible:
+            raise Refused("; ".join(guarded))
+        blockers.extend(guarded)
+    ardia = rollback_ardia(layout, tx)
+    guarded = ardia() if ardia else []
+    if guarded and require_compatible:
+        raise Refused("; ".join(guarded))
+    blockers.extend(guarded)
+    for entry in tx["steps"]:
+        if (entry["kind"] == "file" and not entry.get("undone") and entry.get("backupSha256")
+                and file_state(entry["backup"]) != entry["backupSha256"]):
+            if require_compatible:
+                raise Refused("a cópia de segurança da instalação mudou")
+            blockers.append("a cópia de segurança da instalação mudou")
     if removed or any(back):
         blockers += issuer_blockers(layout, removed, back[0] if back else read_link(layout.current))
         compatibility = []
@@ -1375,28 +2293,42 @@ def plan_rollback(layout, *, require_compatible=False):
             for path in removed:
                 refs = policy_refs(policy, Path(path))
                 if refs:
-                    blockers.append(f"policy.json continua a fixar {len(refs)} caminho(s) em {Path(path).name}, que a reversão apaga")
+                    compatibility.append(f"policy.json continua a fixar {len(refs)} caminho(s) em {Path(path).name}, que a reversão apaga")
         except (Refused, OSError, ValueError) as e:
             compatibility.append(f"não consegui confirmar a compatibilidade da versão anterior: {e}")
         # --force permits reverting subsequent file changes. It cannot make
-        # an old binary read new durable records or unsupported policy keys.
-        if compatibility and require_compatible and any(back):
+        # an old binary read new durable records or unsupported policy keys,
+        # nor leave another version active with a policy pinning what it deletes.
+        if compatibility and require_compatible and (any(back) or not back and read_link(layout.current)):
             raise Refused("; ".join(compatibility))
         blockers.extend(compatibility)
     return {"action": "rollback", "transaction": tx["id"], "version": tx["version"], "status": tx["status"],
             "steps": steps, "blockers": blockers}, tx, state
 
 
-def apply_rollback(layout, force=False):
-    with Lock(layout):
+def apply_rollback(layout, force=False, handover=None):
+    if force and handover is not None:
+        raise Refused("--force incompatível com a transferência protegida")
+    with Lock(layout), state_fence(layout, handover) as verify:
         plan, tx, state = plan_rollback(layout, require_compatible=force)
         if tx is None or (plan["blockers"] and not force):
             raise Refused("; ".join(plan["blockers"]))
-        hold(layout, tx["id"])
-        try:
-            revert(layout, tx, state, force)
-        finally:
-            layout.hold.unlink(missing_ok=True)
+        switch = rollback_ardia(layout, tx) is not None
+        with base_fence(layout, handover) if switch else ExitStack():
+            if switch:
+                # Uma nova reserva pode ter aumentado o formato depois do plano.
+                late, checked, latest = plan_rollback(layout, require_compatible=force)
+                if checked != tx or latest != state:
+                    raise Refused("a transação mudou durante a verificação")
+                if late["blockers"] and not force:
+                    raise Refused("; ".join(late["blockers"]))
+            verify(plan)
+            hold(layout, tx["id"])
+            try:
+                revert(layout, tx, state, force)
+                verify(plan)
+            finally:
+                layout.hold.unlink(missing_ok=True)
         return plan
 
 
@@ -1719,7 +2651,7 @@ def make_release(bundles, out, images=None, profile=None, allow_image_diff=False
 # Só se leem as formas abaixo. A saída usa contagens, estados e resumos, sem nomes, IDs, endereços ou conteúdo.
 ENGINE_APP = 0x464C5431
 CONFIG_NAMES = ("anthropic.json", "cloud-standby-guest.json", "cloud-standby.json", "compute.json", "hosts.json",
-                "integrations.json", "issuer.json", "mesh.json", "openai.json")
+                "integrations.json", "issuer.json", "mesh.json", "openai.json", "openai-ardia.json")
 # Estados finais: não podem mudar depois de registados.
 FINAL_OPS = ("completed", "failed", "cancelled")
 FINAL_JOBS = ("succeeded", "failed")
@@ -1741,7 +2673,6 @@ def tag(*parts):
 
 def sqlite_rows(path, app, query):
     """Lê uma base privada sem a alterar. None se não existir."""
-    import sqlite3
     import urllib.parse
     try:
         st = os.lstat(path)
@@ -1848,6 +2779,7 @@ def snapshot(layout):
     out["tickets"] = None if tickets is None else {tag(k): {"status": p, "intent": tag(b)} for k, b, p in tickets}
     # Recibos em ficheiro: basta que o identificador continue conhecido.
     out["receipts"] = {}
+    out["receipts"].update(read("pedidos com recibo", lambda: pool_records(layout)) or {})
     for name, folders in {"executor-incoming": ["executor/incoming", "executor/finished"], "executor-finished": ["executor/finished"],
                           "executor-outgoing": ["executor/outgoing"], "compute": ["compute/jobs"],
                           "inference": ["live/inference"]}.items():
@@ -1919,7 +2851,7 @@ def preserved(before, after):
     for name, keys in before["receipts"].items():
         lost = set(keys) - set(after["receipts"].get(name, []))
         if lost:
-            problems.append(f"{len(lost)} recibo(s) de {name} desapareceram")
+            problems.append(f"{len(lost)} recibo(s) de {name} desapareceram ou mudaram")
     return {"from": before["version"], "to": after["version"], "checked": checked, "problems": problems, "warnings": warnings}
 
 
@@ -1928,6 +2860,12 @@ def preserved(before, after):
 def service_run(layout, args, burst=BURST, window=WINDOW, now=None):
     """Arranque protegido do daemon. Devolve um código; só regressa se não fizer exec."""
     os.umask(0o077)
+    with handover_lock(layout, False) as fd:
+        os.set_inheritable(fd, True)
+        return service_exec(layout, args, burst, window, now)
+
+
+def service_exec(layout, args, burst, window, now):
     if layout.hold.exists():
         print("fleet-install: instalação em curso, adio o arranque", file=sys.stderr)
         return EX_TEMPFAIL
@@ -1969,6 +2907,10 @@ def show(plan, as_json, applied):
         print(json.dumps(printable, indent=2, ensure_ascii=False))
         return
     print(("Aplicado" if applied else "Plano") + f": {plan['action']}" + (f" {plan['version']}" if plan.get("version") else ""))
+    if plan.get("stateClient"):
+        print("  cliente sem gestor, cópia restaurada e documento exato")
+    elif "stateComparison" in plan:
+        print(f"  base: {plan['stateComparison']}, gestor parado: {plan['managerStopped']}")
     if plan.get("change"):
         print(f"  mudança: {plan['change']}")
     for s in plan.get("steps", []):
@@ -1994,7 +2936,9 @@ def show(plan, as_json, applied):
         print(f"  BLOQUEIO: {b}")
     for c in plan.get("activate") or []:
         print(f"  para ativar (manual): {c}")
-    if not applied and plan.get("steps") and not plan.get("blockers"):
+    if plan.get("managerStopped") is False:
+        print("Só para consulta. Para o gestor e cria uma cópia final exata antes de aplicar.")
+    elif not applied and plan.get("steps") and not plan.get("blockers"):
         print("Sem alterações. Repete com --apply para aplicar.")
 
 
@@ -2024,6 +2968,8 @@ def main(argv=None):
     r.add_argument("--apply", action="store_true")
     r.add_argument("--force", action="store_true", help="repor alterações posteriores sem ignorar incompatibilidades da base ou da política")
     r.add_argument("--json", action="store_true")
+    for command in (i, r):
+        handover_options(command)
     s = sub.add_parser("status")
     s.add_argument("--prefix")
     s.add_argument("--json", action="store_true")
@@ -2136,16 +3082,27 @@ def main(argv=None):
                 for p in result["problems"]:
                     print(f"PROBLEMA: {p}")
             return 5 if result["problems"] else 0
+        if a.cmd in ("install", "rollback"):
+            handover = handover_spec(a)
+            if handover and getattr(a, "force", False):
+                raise Refused("--force incompatível com a transferência protegida")
         if a.cmd == "install":
             opts = {"service": a.service, "agent_home": a.agent_home, "launcher": a.launcher, "pin_policy": a.pin_policy}
             if a.apply:
-                plan = apply_install(layout, a.bundle, a.sha256, opts)
+                plan = apply_install(layout, a.bundle, a.sha256, opts, handover)
             else:
                 plan = plan_install(layout, a.bundle, a.sha256, opts)[0]
+                with state_fence(layout, handover, apply=False) as verify_state:
+                    verify_state(plan)
             show(plan, a.json, a.apply)
             return 3 if plan["blockers"] else 0
         if a.cmd == "rollback":
-            plan = apply_rollback(layout, a.force) if a.apply else plan_rollback(layout)[0]
+            if a.apply:
+                plan = apply_rollback(layout, a.force, handover)
+            else:
+                plan = plan_rollback(layout)[0]
+                with state_fence(layout, handover, apply=False) as verify_state:
+                    verify_state(plan)
             show(plan, a.json, a.apply)
             return 3 if plan["blockers"] and not (a.apply and a.force) else 0
         if a.cmd == "status":

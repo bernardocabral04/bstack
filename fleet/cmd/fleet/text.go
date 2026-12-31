@@ -7,10 +7,14 @@ import (
 	"slices"
 	"strings"
 
+	"fleet/executor"
 	"fleet/internal/fleet"
 )
 
 var messages = map[string]string{
+	"identity_incomplete":       "Falta identificar o ambiente desta geração. Conserva a prova até confirmares a identidade.",
+	"release_before_retirement": "O fornecedor indica uma libertação anterior ao pedido de remoção. Confirma a hora com o fornecedor.",
+
 	"unknown_pool":          "Pool desconhecido.",
 	"invalid_machine_pools": "Verifica os grupos, as rotas e as permissões da configuração de machine pools.",
 	"pool_state":            "Não foi possível confirmar a rotação do pool.",
@@ -33,6 +37,30 @@ var messages = map[string]string{
 	"unconfirmed":           "Sem confirmação dos recursos ou da identidade.",
 	"identity_mismatch":     "O destino não corresponde ao inventário.",
 	"stale_observation":     "Observação fora do prazo. Atualiza os dados.",
+}
+
+func probeHint(issue executor.ProbeIssue) string {
+	switch issue {
+	case executor.SSHClient:
+		return "Confirma a instalação do cliente SSH na origem."
+	case executor.SSHConfirmation:
+		return "O Tailscale SSH pediu confirmação adicional. Confirma o acesso no cliente oficial."
+	case executor.SSHAccess:
+		return "O SSH indicou acesso recusado. Confirma a autorização desta origem."
+	case executor.SSHHostKey:
+		return "Confirma a identidade do servidor SSH por um canal independente."
+	case executor.SSHTimeout:
+		return "Expirou a leitura por SSH sem resposta."
+	case executor.SSHTransport:
+		return "O SSH terminou sem resposta."
+	case executor.SSHPartial:
+		return "A ligação terminou com uma resposta incompleta. Confirma o serviço no destino."
+	case executor.WorkerExit:
+		return "A consulta remota terminou com erro. Confirma a entrada SSH e o Fleet no destino."
+	case executor.WorkerReply:
+		return "A resposta da sonda é inválida. Confirma a versão do Fleet no destino."
+	}
+	return ""
 }
 
 func describe(reasons []fleet.Reason) string {

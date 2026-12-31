@@ -3,6 +3,7 @@
 import hashlib
 import re
 
+from . import turns
 from . import bun, claude, journal, presence, project, protocol
 from .protocol import Request, Stop, blocked
 
@@ -75,16 +76,18 @@ async def compute(adapter, q):
             task, digest = asked or (target.firstTask or GIT, "")
             if existing:
                 task, digest = existing.get("task", GIT), existing.get("project", "")
-            # A sent Bun job stays readable after the folder or the approval changes. Sending needs both.
+            # A sent job stays readable after task approval changes. Only admission needs the current policy.
             unsent = not existing or existing["phase"] == journal.CLAIMED
             if submit and unsent and "serviceProbe" in gen and not gen["serviceProbe"].get("verified"):
                 return reply("blocked", "service_unverified")
-            if (task == GIT or submit and unsent) and target.firstTask != task:
+            if submit and unsent and target.firstTask != task:
                 blocked("command_unapproved")
             if existing is None and not submit:
                 return reply("uncertain", "receipt_missing")
             if existing and (existing.get("receiptId") != q["receiptId"] or submit and asked != (task, digest)):
                 return reply("uncertain", "receipt_mismatch")
+            if submit and unsent:
+                turns.require(adapter.emitter)
             source = None
             if task == bun.TASK and submit and unsent:
                 if target.bunProject.sha256 != digest:

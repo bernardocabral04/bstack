@@ -7,6 +7,7 @@ import os
 import secrets
 import time
 
+from . import turns
 from . import claude, claude_code, guest, journal, presence, project
 from .journal import CLAIMED, DONE, SENDING, SENT
 from .protocol import TAILNET_IP, Stop, blocked, failed, response, uncertain
@@ -71,7 +72,8 @@ def guest_code(code):
 
 class Adapter:
     def __init__(self, cfg, *, browser=None, ready=None, sleep=asyncio.sleep, clock=time.monotonic,
-                 limits=None):
+                 limits=None, emitter=None):
+        self.emitter = emitter
         self.cfg = cfg
         self.browser = browser or claude.mac_chrome
         self.ready = ready or claude.chrome_ready
@@ -105,7 +107,7 @@ class Adapter:
     def remote(self, target):
         """The official client. It needs no browser slot: only the machine lock serializes it."""
         return claude_code.Remote(target.cli, self.cfg.stateDir, sleep=self.sleep, clock=self.clock,
-                                  limits=self.limits, deadline=self.deadline)
+                                  limits=self.limits, deadline=self.deadline, emitter=self.emitter)
 
     def withdraw(self, m, op):
         """The client refused before queueing anything, so the same request may send again."""
@@ -133,7 +135,7 @@ class Adapter:
         try:
             async with self.browser(self.cfg) as chrome:
                 ui = claude.Claude(chrome, self.cfg, target, sleep=self.sleep, clock=self.clock,
-                                   limits=self.limits, deadline=self.deadline)
+                                   limits=self.limits, deadline=self.deadline, emitter=self.emitter)
                 try:
                     yield ui
                 finally:
@@ -153,6 +155,15 @@ class Adapter:
         if live and gen.get("archived"):
             failed("archived")
         return gen
+
+    def turn_operation(self, m, gen, req):
+        """Refuse before writing an intent, a bootstrap seal or a presence fence."""
+        op = gen["ops"].get(req.requestId)
+        if op is not None:
+            m.operation(gen, req)  # validate even an unsent intent against the original request
+        if not op or op["phase"] not in (SENDING, SENT, DONE):
+            turns.require(self.emitter)
+        return op or m.operation(gen, req)
 
     def finish(self, m, op, result):
         m.advance(op, DONE, result=result)
@@ -217,17 +228,23 @@ class Adapter:
 
         With `extra`, a successful proof also needs that parser's value from the same page, and the
         result is the pair (proof, value)."""
+        if op["phase"] == CLAIMED:
+            turns.require(self.emitter)
         url = claude.CLOUD + "/" + gen["session"]
         await ui.open(url)
         if op["phase"] == CLAIMED:
             await self.gate(ui, m, gen, op, closing=kind == "STOP")
             op["kind"] = kind
             enrollment = None
-            if isinstance(ui, claude_code.Remote):
-                params = ui.deliverable(params, m.data["name"], m.number(gen), op["marker"])
+
+            def prepare_remote():
+                # The official client calls this only after checking the account and quota.
+                nonlocal enrollment
+                body = ui.deliverable(params, m.data["name"], m.number(gen), op["marker"])
                 if kind == "VERIFY" and ui.cli.delivery and ui.cli.delivery.presence:
-                    enrollment, params["presence"] = presence.enroll(
+                    enrollment, body["presence"] = presence.enroll(
                         ui.cli, gen, m.data["name"], m.number(gen), op["marker"])
+                return guest.prompt(kind, op["marker"], body, serve=serve)
 
             async def mark():
                 self.effect = True
@@ -237,7 +254,9 @@ class Adapter:
                     gen["serviceProbe"] = enrollment or {"marker": op["marker"], "verified": False}
                 m.advance(op, SENDING)
             try:
-                await ui.send(guest.prompt(kind, op["marker"], params, serve=serve), op["marker"], mark)
+                message = prepare_remote if isinstance(ui, claude_code.Remote) else guest.prompt(
+                    kind, op["marker"], params, serve=serve)
+                await ui.send(message, op["marker"], mark)
             except claude_code.Refused:
                 self.withdraw(m, op)
                 raise
@@ -299,13 +318,14 @@ class Adapter:
         if req.externalId or req.environmentId:
             failed("invalid_request")
         capable(req.profile)
-        prepared(target)
         gen = m.generation(req.generation)
         if gen:
             if gen.get("externalId"):
                 failed("generation_exists")
             if any(o["action"] == "create" and o["phase"] in (SENDING, SENT) for o in gen["ops"].values()):
                 blocked("create_unconfirmed")
+        turns.require(self.emitter)
+        prepared(target)
         creatable(target, gen, req.target)
         if target.cli:
             self.remote(target).check(create=True)
@@ -377,6 +397,9 @@ class Adapter:
             elif any(o["action"] == "create" and o["phase"] in (SENDING, SENT) for o in gen["ops"].values()):
                 uncertain("create_unconfirmed")
         capable(req.profile)
+        handoff = gen and gen.get("handoff")
+        if not handoff or not handoff.get("session"):
+            turns.require(self.emitter)
         prepared(target)
         creatable(target, gen, req.target)
         gen = m.generation(req.generation, create=True)
@@ -480,7 +503,7 @@ class Adapter:
             failed("invalid_port")
         if gen.get("port", req.port) != req.port:
             failed("port_mismatch")
-        op = m.operation(gen, req)
+        op = self.turn_operation(m, gen, req)
         if op["phase"] == DONE:
             return op["result"]
         first_boot = "port" not in gen
@@ -517,7 +540,7 @@ class Adapter:
             failed("port_mismatch")
         if req.environmentId and req.environmentId != gen["environmentId"]:
             failed("environment_mismatch")
-        op = m.operation(gen, req)
+        op = self.turn_operation(m, gen, req)
         if op["phase"] == DONE:
             if op["result"].get("verified") and gen.get("serviceProbe", {}).get("marker", op["marker"]) != op["marker"]:
                 failed("probe_superseded")
@@ -548,7 +571,7 @@ class Adapter:
         gen = self.known(m, req)
         if req.environmentId and req.environmentId != gen.get("environmentId"):
             failed("environment_mismatch")
-        op = m.operation(gen, req)
+        op = self.turn_operation(m, gen, req)
         if op["phase"] == DONE:
             return op["result"]
         previous = gen.get("bootId", "")
@@ -570,7 +593,7 @@ class Adapter:
             failed("environment_mismatch")
         if not gen.get("seal"):
             failed("state_lost")
-        op = m.operation(gen, req)
+        op = self.turn_operation(m, gen, req)
         if op["phase"] == DONE:
             return op["result"]
         async with self.session(target) as ui:
@@ -599,7 +622,7 @@ class Adapter:
         if req.environmentId != gen["environmentId"]:
             failed("environment_mismatch")
         stage = req.channel["stage"]
-        op = m.operation(gen, req)
+        op = self.turn_operation(m, gen, req)
         if op["phase"] == DONE:
             return op["result"]
         params = {"mode": "channel-" + stage, "dir": f"{req.name}-g{req.generation}", "port": gen["port"],
@@ -717,7 +740,16 @@ class Adapter:
         gen = self.known(m, req, live=False)
         if gen.get("archived"):
             return response("ok", "archived", externalId=gen["externalId"])
-        op = m.operation(gen, req)
+        prior = gen["ops"].get(req.requestId, {})
+        if prior:
+            m.operation(gen, req)
+        # A local container can be stopped directly. An archive and a previously
+        # sent STOP also need no new turn.
+        if ("port" in gen and not (target.cli and target.cli.machines)
+                and prior.get("phase") != DONE and not prior.get("stopped")
+                and prior.get("stop", {}).get("phase") not in (SENDING, SENT)):
+            turns.require(self.emitter)
+        op = prior or m.operation(gen, req)
         if op["phase"] == DONE:
             return op["result"]
         async with self.session(target) as ui:

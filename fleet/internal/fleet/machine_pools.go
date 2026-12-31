@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"fleet/executor"
 	"fleet/internal/jsoncheck"
 )
 
@@ -98,10 +100,12 @@ func LoadMachinePools(home string, inv Inventory) (MachinePools, error) {
 }
 
 type PoolMember struct {
-	Name     string   `json:"name"`
-	Blockers []string `json:"blockers"`
-	Score    float64  `json:"score"`
-	CanRun   bool     `json:"canRun"`
+	Name         string                `json:"name"`
+	Blockers     []string              `json:"blockers"`
+	Score        float64               `json:"score"`
+	CanRun       bool                  `json:"canRun"`
+	ProbeIssue   executor.ProbeIssue   `json:"probeIssue,omitempty"`
+	ProbeTimeout executor.ProbeTimeout `json:"probeTimeout,omitempty"`
 }
 type PoolReport struct {
 	Pool     string       `json:"pool"`
@@ -112,6 +116,12 @@ type PoolReport struct {
 
 // Probe each unique member once. Never mix a snapshot with live readings.
 func (s *Snapshot) InspectPool(home, source string, p MachinePool) {
+	s.InspectPoolContext(context.Background(), home, source, p)
+}
+
+// InspectPoolContext propagates the waiting client's deadline to the SSH
+// probes. Join all readers before the caller reuses the observations map.
+func (s *Snapshot) InspectPoolContext(ctx context.Context, home, source string, p MachinePool) {
 	// Collect missing names before starting writers. Fallback pools may overlap.
 	var pending []string
 	for _, n := range p.Members {
@@ -119,19 +129,21 @@ func (s *Snapshot) InspectPool(home, source string, p MachinePool) {
 			pending = append(pending, n)
 		}
 	}
-	results := make(chan Observation, len(pending))
+	// Key by the requested name, not the identity asserted by the worker.
+	// A wrong machine must remain an identity mismatch, not a lost probe.
+	type reading struct {
+		name        string
+		observation Observation
+	}
+	results := make(chan reading, len(pending))
 	for _, name := range pending {
 		go func() {
-			o := s.Inventory.Inspect(home, name, source)
-			if o.Machine != name {
-				o = Observation{Machine: name}
-			}
-			results <- o
+			results <- reading{name, s.Inventory.inspect(ctx, home, name, source)}
 		}()
 	}
 	for range pending {
-		o := <-results
-		s.Observations[o.Machine] = o
+		r := <-results
+		s.Observations[r.name] = r.observation
 	}
 }
 
@@ -164,7 +176,9 @@ func poolBlockers(inv Inventory, name string, o Observation, now time.Time) []st
 
 func (s Snapshot) member(c MachinePools, name string, now time.Time, run bool) PoolMember {
 	m := PoolMember{Name: name, Blockers: poolBlockers(s.Inventory, name, s.Observations[name], now),
-		CanRun: name == s.Local || slices.Contains(c.RunFrom[name], s.Local)}
+		ProbeIssue:   s.Observations[name].ProbeIssue(),
+		ProbeTimeout: s.Observations[name].ProbeTimeout(),
+		CanRun:       name == s.Local || slices.Contains(c.RunFrom[name], s.Local)}
 	if run && !m.CanRun {
 		m.Blockers = append(m.Blockers, "remote_run_disabled")
 	}
@@ -182,13 +196,21 @@ func (s Snapshot) DirectRun(c MachinePools, name string, now time.Time) PoolRepo
 	return report
 }
 
-func (s Snapshot) RankPool(c MachinePools, name, prefer string, now time.Time, run bool, offset int) PoolReport {
+func (s Snapshot) RankPool(c MachinePools, name, prefer string, now time.Time, run bool, offset int, unpinned ...string) PoolReport {
 	p := c.Pools[name]
 	r := PoolReport{Pool: name, Strategy: p.Strategy, Members: []PoolMember{}}
 	best := math.Inf(-1)
 	for idx, n := range p.Members {
 		o := s.Observations[n]
 		m := s.member(c, n, now, run)
+		if slices.Contains(unpinned, n) {
+			m.ProbeIssue = ""
+			m.ProbeTimeout = ""
+			m.Blockers = []string{"receiver_not_pinned"}
+			if run && !m.CanRun {
+				m.Blockers = append(m.Blockers, "remote_run_disabled")
+			}
+		}
 		if len(m.Blockers) == 0 {
 			l := s.Machines[n].Limits
 			free := float64(l.Jobs-o.Jobs) / float64(l.Jobs)
@@ -230,11 +252,11 @@ func (s Snapshot) ChoosePool(home string, c MachinePools, name, prefer string) (
 	return s.choosePool(home, c, name, prefer, false, false)
 }
 
-func (s Snapshot) SelectForRun(home string, c MachinePools, name, prefer string, dry bool) (PoolReport, error) {
-	return s.choosePool(home, c, name, prefer, true, !dry)
+func (s Snapshot) SelectForRun(home string, c MachinePools, name, prefer string, dry bool, unpinned ...string) (PoolReport, error) {
+	return s.choosePool(home, c, name, prefer, true, !dry, unpinned...)
 }
 
-func (s Snapshot) choosePool(home string, c MachinePools, name, prefer string, run, advance bool) (PoolReport, error) {
+func (s Snapshot) choosePool(home string, c MachinePools, name, prefer string, run, advance bool, unpinned ...string) (PoolReport, error) {
 	p, ok := c.Pools[name]
 	if !ok {
 		return PoolReport{}, ErrPool
@@ -262,7 +284,7 @@ func (s Snapshot) choosePool(home string, c MachinePools, name, prefer string, r
 			}
 		}
 	}
-	r := s.RankPool(c, name, prefer, time.Now(), run, offset)
+	r := s.RankPool(c, name, prefer, time.Now(), run, offset, unpinned...)
 	if rotate && advance && r.Target != "" {
 		next := (slices.Index(p.Members, r.Target) + 1) % len(p.Members)
 		if err := writeAtomic(dir, path, fmt.Appendf(nil, "%d\n", next)); err != nil {

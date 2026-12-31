@@ -8,8 +8,11 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
+import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -29,7 +32,213 @@ print("ruído da admissão")
 """
 
 
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        target, digest = "darwin-arm64", "3" * 64
+        self.targets = {target: dict.fromkeys(fi.DIGESTS, digest)}
+        self.observed = dict(version="v1", role="client", target=target,
+                             observedAt="2026-12-29T12:00:00Z", bundleSha256=digest)
+        self.args = ["preview", "--json"]
+        for flag, version in (("from", "v1"), ("to", "v2")):
+            release = dict(format=1, kind="fleet-release", version=version, targets=self.targets)
+            self.args.extend(self.input(flag, release))
+        self.args.extend(self.input("metadata", dict(format=1, kind="fleet-machine-metadata",
+                                                      machines={"station": self.observed})))
+
+    def input(self, flag, value):
+        path = self.root / (flag + ".json")
+        path.write_text(json.dumps(value))
+        return ["--" + flag, str(path), "--" + flag + "-sha256", fi.sha256_file(path)]
+
+    def run_preview(self, code):
+        before = base.tree(self.root)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(machines, "Host", side_effect=AssertionError), \
+                mock.patch.object(machines.fi, "Layout", side_effect=AssertionError), \
+                mock.patch.object(machines.subprocess, "run", side_effect=AssertionError), \
+                mock.patch.object(machines.tempfile, "mkdtemp", side_effect=AssertionError), \
+                mock.patch.object(machines.fi.sqlite3, "connect", side_effect=AssertionError):
+            self.assertEqual(machines.main(self.args), code)
+        self.assertEqual(base.tree(self.root), before)
+        return json.loads(out.getvalue()) if code == 3 else None
+
+    def test_preview_uses_only_metadata_and_never_approves(self):
+        result = self.run_preview(3)
+        self.assertEqual(result["kind"], "fleet-machine-preview")
+        self.assertFalse(result["ok"] or result["applied"])
+        self.assertTrue(result["machines"][0]["sourceMatches"])
+        self.assertNotIn("rehearsal", result)
+        self.args[-4:] = self.input("metadata", dict(format=1, kind="fleet-machine-metadata",
+                                    machines={"old": dict(self.observed, version="v0")}))
+        self.assertFalse(self.run_preview(3)["machines"][0]["sourceMatches"])
+
+    def test_preview_rejects_bad_pin_link_unknown_role_or_extra_fields(self):
+        saved = self.args[:]
+        for i in (5, 9, 13):
+            self.args = saved[:]
+            self.args[i] = "f"*64
+            self.run_preview(2)
+        self.args = saved[:]
+        link = self.root / "other.json"
+        link.symlink_to(self.args[3])
+        self.args[3] = str(link)
+        self.run_preview(2)
+        self.args = saved[:]
+        for change in (dict(role="foreign"), dict(target="missing"), dict(path="/outside"),
+                       dict(version=True), dict(observedAt="2026-02-31T12:00:00Z")):
+            self.args[-4:] = self.input("metadata", dict(format=1, kind="fleet-machine-metadata",
+                                        machines={"old": dict(self.observed, **change)}))
+            self.run_preview(2)
+
+
 class MachinesTests(tr.RolloutBase):
+    def database(self, role="client", generation=1, running=False):
+        self.live = self.home / ".local/state/fleet/live/fleet.sqlite"
+        self.live.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.backup = self.home / "saved" / "fleet.sqlite"
+        self.backup.parent.mkdir(mode=0o700, exist_ok=True)
+        data = dict(version=1, simulated=False, operations={}, heartbeat="0001-01-01T00:00:00Z",
+                    generations={"lab": generation}, machines={}, links={})
+        if role == "manager":
+            data["leadership"] = dict(id="station", epoch=1, pulse=1, role="")
+            if running:
+                data["leadership"]["role"] = "primary"
+                data.update(owner="a"*24, heartbeat="2025-01-01T00:00:00Z")
+            self.policy(self.layout(), {"version": 1, "manager": {"id": "station"}})
+        raw = json.dumps(data, separators=(",", ":")).encode()
+        with closing(sqlite3.connect(self.live)) as db, db:
+            if not db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]:
+                db.executescript("PRAGMA application_id=0x464C5431;PRAGMA user_version=1;"
+                                 "CREATE TABLE state(id INTEGER PRIMARY KEY CHECK (id = 1), doc BLOB NOT NULL, sha256 TEXT NOT NULL)")
+            db.execute("INSERT OR REPLACE INTO state VALUES(1,?,?)", (raw, fi.sha256_bytes(raw)))
+        self.live.chmod(0o600)
+        if not self.backup.exists():
+            shutil.copy(self.live, self.backup)
+
+    def state(self, name="box", role="client", purpose="activate", code=0):
+        result = self.cli("reference", name, "--for", purpose, "--state-copy", self.backup,
+                          "--state-sha256", fi.sha256_file(self.backup),
+                          *(["--state-client"] if role == "client" else []), code=code)[0]
+        if not code:
+            return ["--state-ref", result["reference"]]
+
+    def test_state_reference_keeps_database_local_and_requires_fresh_rollback(self):
+        self.database()
+        ref = self.state()
+        saved = fi.sha256_file(self.live)
+        calls = []
+        stage = machines.Host.stage
+
+        @contextlib.contextmanager
+        def guarded(host, files):
+            self.assertTrue(set(files) <= set(machines.TOOLS) | {"old.tar.gz", "new.tar.gz", "rehearsal.json"})
+            self.assertTrue(all(b"SQLite format 3\x00" not in data for data in files.values()))
+            calls.append(set(files))
+            with stage(host, files) as folder:
+                yield folder
+
+        with mock.patch.object(machines.Host, "stage", guarded):
+            report = self.check("box=lab", *ref)[0]
+            self.assertEqual((report["plan"]["stateComparison"], report["plan"]["stateGuard"]), ("exact", "client"))
+            self.assertNotIn(ref[1].split("=")[1], json.dumps(report))
+            self.assertNotIn(str(self.backup), json.dumps(report))
+            self.cli("activate", "box=lab", *self.common, code=2)
+            self.cli("activate", "box=other", *self.common, *ref, code=2)
+            self.cli("activate", "box=lab", *self.common, *ref, "--apply")
+            after = self.tree()
+            for wrong in ([], ref):
+                self.cli("rollback", "box=lab", "--home", self.home, *wrong, "--apply", code=5)
+                self.assertEqual(self.tree(), after)
+            back = self.state(purpose="rollback")
+            marker = self.home / ".local/state/fleet/pool-receipts" / ("a"*64)
+            marker.mkdir(parents=True)
+            before = self.tree()
+            plan = self.cli("rollback", "box=lab", "--home", self.home, *back, code=3)[0]["machines"][0]
+            self.assertIn("recibo", " ".join(plan["blockers"]))
+            self.cli("rollback", "box=lab", "--home", self.home, *back, "--apply", code=5)
+            self.assertEqual(self.tree(), before)
+            marker.rmdir()
+            result = self.cli("rollback", "box=lab", "--home", self.home, *back, "--apply")[0]["machines"][0]
+        self.assertTrue(calls and result["applied"])
+        self.assertEqual(result["diagnosis"]["version"], "v1")
+        self.assertEqual(saved, fi.sha256_file(self.live))
+
+    def test_state_reference_cannot_change_machine_role_or_purpose(self):
+        self.database()
+        ref = self.state()[1]
+        before = self.tree()
+        role = ref.replace("=client:", "=manager:")
+        other = self.state("peer")[1].replace("peer=", "box=")
+        for bad in (role, other, self.state(purpose="rollback")[1]):
+            self.check("box=lab", "--state-ref", bad, code=5)
+        for args in (["--state-ref", ref, "--state-ref", ref], ["--state-ref", ref.replace("box=", "unknown=")]):
+            self.check("box=lab", *args, code=2)
+        self.assertEqual(before, self.tree())
+        self.state(role="manager", code=2)
+        self.policy(self.layout(), {"version": 1, "manager": {"id": "station"}})
+        self.state(code=2)
+
+    def test_state_reference_rechecks_files_and_current_data_before_activation(self):
+        self.database()
+        ref = self.state()
+        self.check("box=lab", *ref)
+        self.database(generation=2)
+        before = self.tree()
+        self.cli("activate", "box=lab", *self.common, *ref, "--apply", code=5)
+        self.assertEqual(before, self.tree())
+        self.state(code=2)
+        self.check("box=lab", code=5)
+
+    def test_same_bytes_in_another_file_after_plan_stop_both_operations(self):
+        self.database()
+        lock = tr.rollout.Machine.lock
+
+        @contextlib.contextmanager
+        def replaced(machine):
+            with lock(machine):
+                other = self.backup.with_suffix(".replacement")
+                shutil.copy(self.backup, other)
+                other.replace(self.backup)
+                yield
+
+        for cmd in ("activate", "rollback"):
+            target = [self.new["path"], "--sha256", self.new["sha"]] if cmd == "activate" else []
+            args = [cmd, *target, "--machine", "box", "--state-ref", self.state(purpose=cmd)[1].split("=")[1], "--apply"]
+            before = self.tree()
+            with mock.patch.object(tr.rollout.Machine, "lock", replaced):
+                result = self.run_rollout(*args, code=2)
+            self.assertIn("referência", result["reason"])
+            self.assertEqual(self.tree(), before)
+            args[-2] = self.state(purpose=cmd)[1].split("=")[1]
+            self.assertTrue(self.run_rollout(*args)["applied"])
+
+    def test_state_reference_requires_stopped_manager(self):
+        self.database("manager", running=True)
+        self.state(role="manager", code=2)
+        self.backup.unlink()
+        self.database("manager")
+        ref = self.state(role="manager")
+        self.state(role="client", code=2)
+        report = self.check("box=lab", *ref)[0]
+        self.assertEqual(report["plan"]["stateGuard"], "manager")
+        self.assertEqual(report["plan"]["stateComparison"], "exact")
+        self.cli("activate", "box=lab", *self.common, *ref, "--apply")
+        back = self.state(role="manager", purpose="rollback")
+        self.cli("rollback", "box=lab", "--home", self.home, *back, "--apply")
+
+    def test_preview_and_report_for_another_machine_cannot_authorise(self):
+        report = self.check("box=lab")[0]
+        path = self.reports / "box.json"
+        for change in (dict(kind="fleet-machine-preview"), dict(machine="peer"), dict(destination="0"*64)):
+            path.write_text(json.dumps({**report, **change}))
+            before = self.tree()
+            self.cli("activate", "box=lab", *self.common, "--apply", code=2)
+            self.assertEqual(before, self.tree())
+
     def setUp(self):
         super().setUp()
         self.agent_home()
@@ -70,9 +279,6 @@ class MachinesTests(tr.RolloutBase):
     def check(self, *hosts, code=0):
         return self.cli("check", *hosts, *self.common, "--from", self.dist["old"], *self.via, code=code)[0]["machines"]
 
-    def stages(self):
-        return set(Path("/tmp").glob("fleet-machines-*"))
-
     def test_unpublished_target_is_refused(self):
         host = machines.Host("box")
         with mock.patch.object(host, "sh", return_value=("Darwin x86_64\n", 0)):
@@ -80,7 +286,23 @@ class MachinesTests(tr.RolloutBase):
                 host.target()
 
     def test_check_activate_and_rollback_over_ssh(self):
-        stages, before = self.stages(), self.tree()
+        # Outra suite pode criar e retirar as suas próprias pastas em /tmp.
+        # Observa apenas os diretórios entregues a este cliente pelo condutor.
+        stage = machines.Host.stage
+        folders = []
+
+        @contextlib.contextmanager
+        def observed(host, files):
+            with stage(host, files) as folder:
+                self.assertTrue(Path(folder).is_dir())
+                folders.append(folder)
+                yield folder
+            self.assertFalse(os.path.lexists(folder), folder)
+
+        patcher = mock.patch.object(machines.Host, "stage", observed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        before = self.tree()
         report = self.check("box=lab")[0]
         self.assertEqual((report["blockers"], report["flags"], report["to"]), ([], ["--agent-home"], self.new["sha"]))
         self.assertEqual((self.reports / "box.json").stat().st_mode & 0o777, 0o600)
@@ -93,7 +315,7 @@ class MachinesTests(tr.RolloutBase):
         back = self.cli("rollback", "box=lab", "--home", self.home, "--apply")[0]["machines"][0]
         self.assertEqual(back["diagnosis"]["version"], "v1")
         self.assertEqual(self.tree(), before)
-        self.assertEqual(self.stages(), stages)
+        self.assertGreaterEqual(len(folders), 5)  # check e os planos e aplicações nos dois sentidos
 
     def test_nothing_changes_until_every_machine_is_ready(self):
         self.check("a")
@@ -126,11 +348,29 @@ class MachinesTests(tr.RolloutBase):
             self.cli("check", "c", *self.common, "--from", self.dist["old"], "--rehearsed-on", "a", code=2)
         self.cli("check", "c", *self.common, "--from", self.dist["old"], "--rehearsed-on", "nada", code=2)
 
+    def test_last_blocked_plan_stops_every_machine_before_apply(self):
+        self.check("a", "b")
+        for cmd in ("activate", "rollback"):
+            seen = []
+
+            def change(host, options, _):
+                self.assertFalse(options.apply)
+                seen.append(host.name)
+                return {"ok": host.name == "a"}
+
+            flags = self.common if cmd == "activate" else ["--home", self.home]
+            with mock.patch.object(machines, cmd, change):
+                err = self.cli(cmd, "a", "b", *flags, "--apply", code=2)[1]
+            self.assertEqual(seen, ["a", "b"])
+            self.assertIn("b: o plano atual está bloqueado", err)
+
     def test_first_failure_stops_the_next_machine(self):
         self.check("a", "b", "c")
         seen = []
 
-        def activate(host, *_):
+        def activate(host, options, _):
+            if not options.apply:
+                return {"ok": True}
             seen.append(host.name)
             if host.name == "b":
                 raise machines.Failed("b: avaria")

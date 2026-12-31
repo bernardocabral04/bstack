@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -355,22 +354,64 @@ func sameSet(a, b []string) bool {
 	return true
 }
 
-// sshOptions come before the user's ssh_config, where the first value wins.
+// SSH options come before the user's ssh_config, where the first value wins.
 // Each call opens and closes its own connection: a ControlMaster from the
 // user's configuration would outlive the command (ControlPersist) and keep
 // the heavy scope and its slot busy, or reuse a master opened elsewhere.
-var sshOptions = []string{"-oBatchMode=yes", "-oConnectTimeout=4", "-oStrictHostKeyChecking=yes",
-	"-oForwardAgent=no", "-oControlMaster=no", "-oControlPath=none", "-oControlPersist=no"}
-
-// sshArgs is the ssh argument list for one worker call.
-func sshArgs(destination, worker string) []string {
-	return append(append(slices.Clone(sshOptions), "--", destination), worker)
+// Pool operations, inspections and separate transfer connections may need
+// longer to connect. The overall deadlines and single attempt still apply.
+func sshArgs(destination, worker string, longerConnect bool) []string {
+	timeout := "-oConnectTimeout=4"
+	if longerConnect {
+		timeout = "-oConnectTimeout=12"
+	}
+	return []string{"-oBatchMode=yes", timeout, "-oStrictHostKeyChecking=yes",
+		"-oForwardAgent=no", "-oControlMaster=no", "-oControlPath=none", "-oControlPersist=no", "--", destination, worker}
 }
 
 // sshTransport runs the worker on the destination with host key checking,
 // batch mode, no agent forwarding and no connection sharing.
 func sshTransport(worker string, env []string) Transport {
+	return sshTransportContext(context.Background(), worker, env)
+}
+
+// InspectionTransport limits the lifetime of read-only probes. A wait for
+// capacity must never cancel or retry the command ultimately dispatched.
+func InspectionTransport(ctx context.Context, worker string) Transport {
+	send := sshTransportContext(ctx, worker, os.Environ())
 	return func(name string, m Machine, op string, request []byte) ([]byte, error) {
+		if op != "inspect" {
+			return nil, errors.New("Sonda reservada a leituras de capacidade.")
+		}
+		return send(name, m, op, request)
+	}
+}
+
+// Choose once, before opening SSH. Pool admission, execution and receipts
+// always use Machine.SSH directly, including when a transfer is refused.
+func (m Machine) workerDestination(worker, op string) (string, error) {
+	if m.TransferSSH == "" {
+		return m.SSH, nil
+	}
+	if worker != NativeWorker {
+		return "", ErrInventory
+	}
+	switch op {
+	case "inspect", "status":
+		return m.SSH, nil
+	case "gc", "preflight", "prepare", "collect", "finish":
+		return m.TransferSSH, nil
+	default:
+		return "", ErrInventory
+	}
+}
+
+func sshTransportContext(parent context.Context, worker string, env []string) Transport {
+	return func(name string, m Machine, op string, request []byte) ([]byte, error) {
+		destination, err := m.workerDestination(worker, op)
+		if err != nil {
+			return nil, err
+		}
 		timeout := 120 * time.Second
 		switch op {
 		case "status", "inspect", "health":
@@ -378,14 +419,28 @@ func sshTransport(worker string, env []string) Transport {
 		case "apply":
 			timeout = 1900 * time.Second
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "ssh", sshArgs(m.SSH, worker)...)
+		fileRoute := m.TransferSSH != "" && destination == m.TransferSSH
+		cmd := exec.CommandContext(ctx, "ssh", sshArgs(destination, worker, op == "inspect" || fileRoute)...)
+		if parent.Done() != nil || op == "inspect" {
+			cmd.WaitDelay = time.Second
+		}
 		cmd.Env = env
 		cmd.Stdin = bytes.NewReader(request)
+		if op == "inspect" {
+			reply, err := runProbe(ctx, cancel, cmd)
+			if parent.Err() != nil {
+				return nil, parent.Err()
+			}
+			return reply, err
+		}
 		var out, errOut bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errOut
-		err := cmd.Run()
+		err = cmd.Run()
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("%s sem resposta em %s.", name, timeout)
 		}

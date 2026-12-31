@@ -30,6 +30,15 @@ func (e *Engine) Submit(ctx context.Context, r Request, queue bool) (*Operation,
 }
 
 func (e *Engine) submit(ctx context.Context, r Request, queue, automaticProbe bool) (*Operation, error) {
+	return e.submitWith(ctx, r, submission{queue: queue, automaticProbe: automaticProbe})
+}
+
+type submission struct {
+	queue, automaticProbe bool
+	workload              string // only for a new operation bought to execute a specific job
+}
+
+func (e *Engine) submitWith(ctx context.Context, r Request, opts submission) (*Operation, error) {
 	if !idRE.MatchString(r.ID) {
 		return nil, ErrInput
 	}
@@ -44,6 +53,13 @@ func (e *Engine) submit(ctx context.Context, r Request, queue, automaticProbe bo
 		fp = p.Digest
 	}
 	key := hash([]any{r, fp})
+	if r.ArdiaPolicy != "" || opts.workload != "" {
+		release, err := e.holdInstallation(r.ID, true)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	var old bool
 	err = e.update(func(s *State) error {
 		if strings.HasPrefix(r.ID, "provision-") {
@@ -53,23 +69,34 @@ func (e *Engine) submit(ctx context.Context, r Request, queue, automaticProbe bo
 				}
 			}
 		}
+		if o := s.Operations[r.ID]; o != nil {
+			if o.Fingerprint != key || o.Workload != "" && opts.workload != "" && o.Workload != opts.workload {
+				return ErrConflict
+			}
+			// A pre-19 direct request can recover its mode only from the same
+			// intent. This records the binding without resuming or sending it.
+			if opts.workload != "" && o.Workload == "" && !terminal(o) && e.reservationMode(o) != "" {
+				o.Workload = opts.workload
+				if !s.validReservation(o) {
+					return ErrConflict
+				}
+			}
+			old = true
+			return nil
+		}
 		if r.JobID != "" {
 			if _, ok := s.Jobs[r.JobID]; ok {
 				return ErrConflict
 			}
-		}
-		if o := s.Operations[r.ID]; o != nil {
-			if o.Fingerprint != key {
-				return ErrConflict
-			}
-			old = true
-			return nil
 		}
 		p, err := e.plan(s, r)
 		if err != nil {
 			return err
 		}
 		p = e.amend(p)
+		if why := e.ownerRestriction(s, &Operation{Plan: p}); why != "" {
+			return ErrPolicy
+		}
 		if fp != "" && p.Resolved.Digest != fp {
 			return ErrConflict
 		}
@@ -85,15 +112,31 @@ func (e *Engine) submit(ctx context.Context, r Request, queue, automaticProbe bo
 				}
 			}
 		}
-		o := &Operation{Plan: p, Fingerprint: key, Created: e.now(), Stage: "admission", AutomaticProbe: automaticProbe}
+		// A preview cannot authorize a new paid request after a policy
+		// change. Existing operation IDs above remain status-only.
+		if (r.Action == "create" || r.Action == "verify") && !e.admissionPolicyCurrent(s) {
+			return ErrPolicy
+		}
+		// The last slot may have gone since the preview. Check under the
+		// writer lock, after matching any existing ID and before reservation.
+		if opts.workload != "" && e.executorFull(s, opts.workload) {
+			return ErrBusy
+		}
+		o := &Operation{Plan: p, Fingerprint: key, Created: e.now(), Stage: "admission", AutomaticProbe: opts.automaticProbe}
 		o.set("queued", "", e.now())
+		if !e.Simulated && opts.workload != "" {
+			o.Workload = opts.workload
+			if !s.validReservation(o) {
+				return ErrInput
+			}
+		}
 		s.Operations[r.ID] = o
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if old || queue || e.Policy.Manager != nil && e.leader == nil {
+	if old || opts.queue || e.Policy.Manager != nil && e.leader == nil {
 		return e.Get(r.ID)
 	}
 	return e.drive(ctx, r.ID, false)
@@ -168,6 +211,10 @@ func (s *State) projectResultPending(name string, generation int) bool {
 func (e *Engine) reserve(s *State, o *Operation) bool {
 	now := e.now()
 	m := s.Machines[o.Name]
+	if why := e.ownerRestriction(s, o); why != "" {
+		o.set("blocked", why, now)
+		return false
+	}
 	if isMesh(o.Action) {
 		return true
 	}
@@ -186,6 +233,9 @@ func (e *Engine) reserve(s *State, o *Operation) bool {
 	if e.withdrawDispatch(s, o) {
 		return false
 	}
+	if e.waitForExecutor(s, o) {
+		return false
+	}
 	if o.Action == "verify" && o.JobID != "" && o.Index == 0 && o.Pending == nil && !e.checkStillApproved(s, m, o) {
 		o.set("failed", "warm_check_withdrawn", now)
 		return false
@@ -202,6 +252,12 @@ func (e *Engine) reserve(s *State, o *Operation) bool {
 		report := e.cloudCandidates(s, o.Resolved)
 		o.Excluded = report.exclusions()
 		if selected := report.Selected; selected != "" {
+			// A generic executor job cannot become an OpenAI task when a
+			// previously unresolved provider becomes available on Resume.
+			if o.Workload != "" && selected == "openai" {
+				o.set("blocked", "server_required", now)
+				return false
+			}
 			o.Provider = selected
 			o.Cost = *e.Policy.Providers[selected].Cost
 			o.CostKnown = true
@@ -290,6 +346,13 @@ func identityConflict(o *Operation) bool {
 	return o.Status == "uncertain" && (o.Reason == "identity_mismatch" || o.Reason == "duplicate_environment" || o.Reason == "duplicate_identity" || o.Reason == "missing_identity")
 }
 
+// NeedsReconciliation identifies operations for which an immediate resume
+// cannot supply the missing evidence, even when the pending step is create.
+func (o *Operation) NeedsReconciliation() bool {
+	return identityConflict(o) || o.Status == "uncertain" && o.Reason == "manual_reconciliation_required" ||
+		o.Status == "blocked" && o.Reason == "workload_mode_required" && o.Workload == ""
+}
+
 func (e *Engine) inspectTurn(o *Operation) bool {
 	return o.Pending != nil && o.Pending.Source == nil && o.Provider == "anthropic" &&
 		filepath.Base(e.Policy.Providers[o.Provider].Path) == "fleet-anthropic-cli" &&
@@ -301,6 +364,12 @@ func (e *Engine) codexClient(o *Operation) bool {
 }
 
 func (e *Engine) inspectable(o *Operation) bool {
+	if ardiaArchivePending(o) {
+		return e.ardiaRetirement(o) && o.Pending.Action == "destroy" && o.Pending.Source == nil
+	}
+	if ardiaPending(o) {
+		return e.ardiaBound(o, o.Pending)
+	}
 	return canInspect(o) || e.inspectTurn(o) || o.Pending != nil && o.Pending.Source == nil &&
 		o.Pending.Action == "bootstrap" && e.codexClient(o)
 }
@@ -372,8 +441,11 @@ func (e *Engine) claim(id, ticket string, resume bool) (bool, error) {
 		if e.withdrawDispatch(s, o) {
 			return nil
 		}
+		if e.stopNewTurn(s, o) {
+			return nil
+		}
 		if o.Pending != nil {
-			if !e.inspectable(o) {
+			if !e.inspectable(o) || ardiaPending(o) && !e.ardiaApproved(s, o, o.Pending) {
 				o.set("uncertain", "manual_reconciliation_required", now)
 				return nil
 			}
@@ -391,6 +463,14 @@ func (e *Engine) claim(id, ticket string, resume bool) (bool, error) {
 }
 
 func (e *Engine) drive(ctx context.Context, id string, resume bool) (*Operation, error) {
+	release, err := e.holdInstallation(id, false)
+	if err == errInstalling && !resume {
+		return e.Get(id) // still queued for the next pass
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	ticket := NewID()
 	ok, err := e.claim(id, ticket, resume)
 	if err != nil {
@@ -402,6 +482,7 @@ func (e *Engine) drive(ctx context.Context, id string, resume bool) (*Operation,
 	var refresh *time.Ticker
 	for {
 		var call *Call
+		var owner string
 		var startRefresh bool
 		err = e.update(func(s *State) error {
 			o := s.Operations[id]
@@ -415,13 +496,39 @@ func (e *Engine) drive(ctx context.Context, id string, resume bool) (*Operation,
 			if e.withdrawDispatch(s, o) {
 				return nil
 			}
+			if why := e.ownerRestriction(s, o); why != "" {
+				if o.Pending != nil {
+					o.set("uncertain", why, now)
+				} else {
+					o.set("blocked", why, now)
+				}
+				return nil
+			}
 			if ctx.Err() != nil && o.Pending == nil {
 				o.set("queued", "interrupted", now)
 				return nil
 			}
 			if o.Pending != nil {
 				c := *o.Pending
-				if e.inspectTurn(o) {
+				if ardiaPending(o) {
+					if !e.ardiaApproved(s, o, o.Pending) {
+						o.set("uncertain", "manual_reconciliation_required", now)
+						return nil
+					}
+					if ardiaArchivePending(o) {
+						c.Action = "check_archive"
+					} else {
+						c.Action = attachmentAction(o)
+						if c.Action == continueWait && ctx.Err() != nil {
+							o.set("uncertain", "interrupted", now)
+							return nil
+						}
+						if c.Action != "check_bootstrap" && (o.ArdiaPolicy == "" || ctx.Err() != nil) {
+							o.set("uncertain", "attachment_unconfirmed", now)
+							return nil
+						}
+					}
+				} else if e.inspectTurn(o) {
 					c.Action = "check_" + c.Action
 				} else if c.Action == "create" || c.Action == "adopt" {
 					c.Action = "lookup"
@@ -438,8 +545,25 @@ func (e *Engine) drive(ctx context.Context, id string, resume bool) (*Operation,
 				}
 				o.Pending = call
 			}
+			if o.ArdiaPolicy != "" {
+				if !e.ownerCall(s, o, call) {
+					o.set("uncertain", "ardia_request_unconfirmed", now)
+					call = nil
+					return nil
+				}
+				owner = o.ArdiaPolicy
+			}
 			o.Until = now.Add(8 * time.Minute)
-			o.set("running", "", now)
+			switch call.Action {
+			case continueWait:
+				o.set("running", waitIssued, now)
+			case inspectAttachment:
+				o.set("running", checkStarted, now)
+			case startAttached:
+				o.set("running", startIssued, now)
+			default:
+				o.set("running", "", now)
+			}
 			startRefresh = refresh == nil && e.leader != nil && isWarmCreation(o) && len(e.presenceMembers(s)) > 1
 			return nil
 		})
@@ -455,7 +579,7 @@ func (e *Engine) drive(ctx context.Context, id string, resume bool) (*Operation,
 			defer refresh.Stop()
 		}
 		join := e.watchCreation(ctx, *call, refresh)
-		reply := e.call(ctx, *call)
+		reply := e.callAuthorized(ctx, *call, owner)
 		if e.leader != nil {
 			// Persist the provider's answer before waiting for a slow read.
 			err = e.saveReceipt(id, ticket, *call, reply)
@@ -500,6 +624,35 @@ func (e *Engine) applyReply(s *State, o *Operation, action string, reply Reply) 
 	if !valid(reply) {
 		reply = problem("uncertain", "invalid_receipt")
 	}
+	if o.ArdiaPolicy != "" {
+		if why := e.ownerRestriction(s, o); why != "" {
+			o.set("uncertain", why, e.now())
+			return
+		}
+		if o.Stage == "create" && !e.ownerCreation(o, reply) {
+			o.set("uncertain", "create_unconfirmed", e.now())
+			return
+		}
+	}
+	if ardiaArchivePending(o) {
+		if !e.archiveConfirmed(s, o, action, reply) {
+			o.set("uncertain", "archive_unconfirmed", e.now())
+			return
+		}
+	} else if ardiaPending(o) && !e.ardiaPrepared(s, o, action, reply) {
+		if e.advanceAttachment(s, o, action, reply) {
+			return
+		}
+		// A refused Git probe names the missing proof, not a result of the
+		// requested command. Keep the pending turn, including across reads.
+		if o.Task != nil && reply.Status == "failed" && reply.Reason == "probe_revision" {
+			reply = problem("uncertain", "probe_revision")
+		} else if reply.Status != "uncertain" || reply.Reason == "" {
+			reply = problem("uncertain", "turn_unconfirmed")
+		}
+		o.set("uncertain", reply.Reason, e.now())
+		return
+	}
 	if action == "check_recovery" && reply.Status != "ok" &&
 		!(reply.Status == "blocked" && reply.Reason == "interrupted_run" &&
 			reply.ExternalID == o.Pending.ExternalID && reply.EnvironmentID == o.Pending.EnvironmentID &&
@@ -515,11 +668,24 @@ func (e *Engine) applyReply(s *State, o *Operation, action string, reply Reply) 
 			o.Provider == "anthropic" && reply.Status == "blocked" && reply.Reason == "archive_manual")) {
 		reply = problem("uncertain", "archive_unconfirmed")
 	}
-	unsent := action == "lookup" && o.Pending.Action == "create" && e.codexClient(o) &&
+	unsent := action == "lookup" && o.Pending.Action == "create" && (e.codexClient(o) || o.ArdiaPolicy != "" && o.Stage == "create") &&
 		reply.Status == "failed" && reply.Reason == "not_created" && reply.ExternalID == "" &&
 		reply.EnvironmentID == "" && reply.BootID == "" && !reply.Verified
 	if action == "lookup" && !unsent && (reply.Reason == "archived" || reply.Status != "ok" || reply.ExternalID == "" || o.Pending.Action == "adopt" && !e.Simulated && reply.Reason != "adopted") {
 		reply = problem("uncertain", "lookup_inconclusive")
+	}
+	// The terminal has already received the revision task. A verification
+	// failure cannot decide its outcome or clear the intent needed to resume.
+	if o.Task != nil && action == "verify" {
+		m := s.Machines[o.Name]
+		switch {
+		case reply.Status != "ok":
+			reply = problem("uncertain", reply.Reason)
+		case !reply.Verified || reply.ExternalID == "" || reply.EnvironmentID == "" || reply.BootID == "":
+			reply = problem("uncertain", "invalid_receipt")
+		case m == nil || reply.BootID != m.BootID:
+			reply = problem("uncertain", "identity_mismatch")
+		}
 	}
 	e.accept(s, o, reply)
 	if m := s.Machines[o.Name]; action == "check_verify" && m != nil && o.Pending == nil && o.Status == "running" {
@@ -542,6 +708,9 @@ func (e *Engine) next(s *State, o *Operation) *Call {
 	m := s.Machines[o.Name]
 	for o.Index < len(o.Steps) {
 		stage := o.Steps[o.Index]
+		if !isPreflight(stage) && e.waitForExecutor(s, o) {
+			return nil
+		}
 		o.Stage = stage
 		switch stage {
 		case recoverIfRebooted:
@@ -567,7 +736,23 @@ func (e *Engine) next(s *State, o *Operation) *Call {
 			}
 		default:
 			// The Anthropic journal keys effects by request ID, including across stages.
-			c := &Call{Version: 1, ID: stepID(o, stage), Action: stage, Endpoint: &m.Endpoint, Target: m.Target, Profile: &o.Resolved}
+			c := &Call{Task: o.Task.wire(), Version: 1, ID: stepID(o, stage), Action: stage, Endpoint: &m.Endpoint, Target: m.Target, Profile: &o.Resolved}
+			if stage == "destroy" && e.ardiaRetirement(o) {
+				if j, ok := archiveJob(s, o); ok {
+					c.ID = e.archiveID(o, *c, j)
+					if r := e.archiveRecord(s, o, c); r == nil || r.Archive != "" || r.ArchiveProof != "" {
+						o.set("blocked", "archive_not_approved", now)
+						return nil
+					}
+				}
+			}
+			if stage == "bootstrap" && e.ardiaTurn(o) {
+				c.ID = e.ardiaID(o, *c)
+				if !e.ardiaApproved(s, o, c) {
+					o.set("blocked", "terminal_not_approved", now)
+					return nil
+				}
+			}
 			if isWarmRepair(o) {
 				c.BootID = m.BootID
 			}

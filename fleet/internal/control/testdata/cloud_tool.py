@@ -8,7 +8,7 @@ from types import SimpleNamespace
 root = Path("@REPO@") / "adapters/openai"
 sys.path[:0] = [str(root / "tests"), str(root)]
 from test_toolproof import Activity
-from fleet_openai.adapter import Adapter, main
+from test_adapter import Adapter, main
 
 home = Path.home()
 directory = home / "bin"

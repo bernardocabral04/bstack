@@ -5,7 +5,7 @@ import secrets
 import sys
 
 from . import cloudcli, codex, config, recovery, tasks, toolproof, profile as profiles
-from .protocol import Outcome, blocked, failed, parse, response, uncertain
+from .protocol import Outcome, blocked, failed, parse, require_emitter, response, uncertain
 from .state import Journal
 
 PREP_WAIT = 150
@@ -16,14 +16,29 @@ FOLLOW_WAIT = 235
 
 
 class Adapter:
-    def __init__(self, *, load_config=config.load, journal=None, browser=codex.chrome, log=None):
+    transport = None  # Existing Chrome and official CLI journals predate the optional owner.
+    revision_checks = False
+
+    def same_transport(self, rec):
+        if rec.get("transport") != self.transport:
+            raise blocked("transport_changed")
+
+    def __init__(self, *, load_config=config.load, journal=None, browser=codex.chrome, log=None, emitter=None):
         self.load_config = load_config
+        self.emitter = emitter
         self.journal = journal or Journal(config.state_dir())
         self.browser = browser
         self.runs = cloudcli.Runs(self.journal.root / "cli")
         self.log = log or (lambda *a: print("fleet-openai:", *a, file=sys.stderr, flush=True))
 
+    def require_turn(self, cfg, target):
+        # A browser, an approved adapter digest and a login are not permission
+        # to incur another turn. No ordinary entry point supplies an emitter.
+        require_emitter(self.emitter).check(cfg, target, self.browser)
+
     async def handle(self, req):
+        if req["action"] in ("check_bootstrap", "check_attachment", "continue_bootstrap", "continue_wait"):
+            raise blocked("terminal_action_unsupported")
         return await getattr(self, req["action"])(req)
 
     # Records -----------------------------------------------------------------
@@ -32,6 +47,7 @@ class Adapter:
         rec = self.journal.by_external(req["externalId"])
         if not rec:
             raise failed("not_found")
+        self.same_transport(rec)
         if rec["name"] != req["name"] or rec["generation"] != req["generation"]:
             raise failed("generation_mismatch")
         if rec.get("toolBinding") and req["target"] not in ("", rec["target"]):
@@ -73,6 +89,7 @@ class Adapter:
         with self.journal.lock():
             if self.journal.by_generation(req["name"], req["generation"]):
                 raise failed("generation_exists")
+        self.require_turn(cfg, tgt)
         if tgt.get("client"):
             cloudcli.check(cfg["codex"], tgt["client"])
         return "ok", "preflight_ready", {}
@@ -89,6 +106,7 @@ class Adapter:
         with self.journal.lock():
             rec = self.journal.get(req["requestId"])
             if rec:
+                self.same_transport(rec)
                 if toolproof.binding(cfg, tgt) != rec.get("toolBinding"):
                     raise blocked("target_changed")
                 if rec["args"] != args:
@@ -114,11 +132,14 @@ class Adapter:
                     if req["externalId"]:
                         return await self.reconcile(rec, req["externalId"], cfg, tgt)
                     raise uncertain("create_unconfirmed")
+                # Only a replay of an unsent intent can still need a turn.
+                self.require_turn(cfg, tgt)
             else:
                 if req["externalId"]:
                     raise failed("unknown_external_id")
                 if self.journal.by_generation(req["name"], req["generation"]):
                     raise failed("generation_exists")
+                self.require_turn(cfg, tgt)
                 rec = {"requestId": req["requestId"], "args": args, "name": req["name"],
                        "generation": req["generation"], "target": key,
                        "environment": tgt["environment"], "profile": prof,
@@ -135,6 +156,9 @@ class Adapter:
                 self.journal.put(rec)
             if rec.get("guest") and (rec["guest"] != recovery.DIGEST or not tgt["preserveState"]):
                 raise blocked("target_changed")
+            if not tgt["preserveState"]:
+                rec["startupProbe"] = 1
+                rec["startupSample"] = tgt["sampleHTTP"]
             if tgt["preserveState"]:
                 rec["guest"] = recovery.DIGEST
                 message = recovery.prepare(rec, tgt)
@@ -158,8 +182,9 @@ class Adapter:
                     async with self.tool_page(cfg) as page:
                         await toolproof.check_operator(page)
                 try:
-                    self.runs.launch(cfg["codex"], cloudcli.create_args(rec["environment"], rec["client"]),
-                                     message, rec["nonce"], tgt["turnLimit"], sending)
+                    argv = cloudcli.create_args(rec["environment"], rec["client"], version=cfg["codex"]["version"])
+                    self.runs.launch(cfg["codex"], argv,
+                                     message, rec["nonce"], tgt["turnLimit"], sending, emitter=self.emitter)
                 except cloudcli.NotStarted:
                     raise self.not_sent(rec, "codex_unavailable") from None
                 except Exception:
@@ -171,7 +196,7 @@ class Adapter:
             task = None
             try:
                 async with self.browser(cfg) as page:
-                    task = await codex.create_task(page, tgt["environment"], message, sending)
+                    task = await codex.create_task(page, tgt["environment"], message, sending, emitter=self.emitter)
             except Outcome as out:
                 if task is None and rec["phase"] == "sending" and out.status != "uncertain":
                     raise uncertain("create_unconfirmed") from None
@@ -292,6 +317,8 @@ class Adapter:
                 if self.runs.read(rec["reread"]["token"]).state != "unsent":
                     return rec
                 rec.pop("reread")
+            # Asking the model to quote a receipt would spend another turn.
+            self.require_turn(cfg, tgt)
             cloudcli.check(cfg["codex"], rec["client"])
             token = secrets.token_hex(16)
 
@@ -301,8 +328,9 @@ class Adapter:
 
             reason = "codex_unavailable"
             try:
-                self.runs.launch(cfg["codex"], cloudcli.resume_args(rec["externalId"], rec["client"]),
-                                 cloudcli.reread(token), token, tgt["turnLimit"], mark)
+                argv = cloudcli.resume_args(rec["externalId"], rec["client"], version=cfg["codex"]["version"])
+                self.runs.launch(cfg["codex"], argv,
+                                 cloudcli.reread(token), token, tgt["turnLimit"], mark, emitter=self.emitter)
                 run = await self.runs.wait(token, cloudcli.START_WAIT, lambda r: r.thread)
                 if run.state != "unsent":
                     return rec
@@ -320,14 +348,16 @@ class Adapter:
         steps = rec["steps"]
         wait = 25
         if step not in steps:
+            require_emitter(self.emitter)
             state, prep, _ = await self.read_log(rec, self.parser(rec), 0)
             if state != "result" or prep != rec["prep"]:
                 raise blocked("task_not_finished")
             cloudcli.check(cfg["codex"], rec["client"])
             message = recovery.follow(rec, step["token"], step["action"], tgt["resumeInterrupted"])
             try:
-                self.runs.launch(cfg["codex"], cloudcli.resume_args(rec["externalId"], rec["client"]),
-                                 message, step["token"], tgt["turnLimit"], mark)
+                argv = cloudcli.resume_args(rec["externalId"], rec["client"], version=cfg["codex"]["version"])
+                self.runs.launch(cfg["codex"], argv,
+                                 message, step["token"], tgt["turnLimit"], mark, emitter=self.emitter)
             except cloudcli.NotStarted:
                 steps.remove(step)
                 self.journal.put(rec)
@@ -376,6 +406,7 @@ class Adapter:
                 rec = hits[0] if hits else None
         if not rec:
             raise failed("not_found")
+        self.same_transport(rec)
         if rec["name"] != req["name"] or rec["generation"] != req["generation"]:
             raise failed("generation_mismatch")
         if rec["phase"] in ("intent", "sending") and rec.get("client"):
@@ -412,7 +443,8 @@ class Adapter:
             step = rec["steps"][-1] if rec.get("steps") else None
             return lambda s: recovery.result(rec, s, step)
         return lambda s: profiles.result(s, rec["nonce"], rec["profile"], cli=bool(rec.get("cli")),
-                                         first_task=rec.get("firstTask"))
+                                         first_task=rec.get("firstTask"), diagnostics=bool(rec.get("startupProbe")),
+                                         sample=rec.get("startupSample"))
 
     async def read(self, cfg, tgt, rec, parse, **kw):
         if rec.get("client"):
@@ -452,17 +484,27 @@ class Adapter:
         """The preparation turn is sent with create. Collect and record its result."""
         rec = self.record(req)
         self.same_profile(req, rec)
+        if rec.get("startupFailure"):
+            raise failed("probe_" + rec["startupFailure"]["state"])
         if rec.get("prep") and not rec.get("toolBinding"):
             self.first_task(rec, rec["prep"])
             return "ok", "prepared", self.prepared(rec)
         cfg, tgt = self.settings(rec)
-        try:
-            state, prep, evidence = await self.read(cfg, tgt, rec, self.parser(rec), wait=PREP_WAIT, expand=True)
-        except Outcome as out:
-            if not tgt.get("recoverTurn") or out.reason not in ("client_lost", "submission_unconfirmed"):
+        for attempt in range(2):
+            try:
+                state, prep, evidence = await self.read(cfg, tgt, rec, self.parser(rec), wait=PREP_WAIT, expand=True)
+                break
+            except Outcome as out:
+                if "startup" in out.fields and not rec.get("prep"):
+                    with self.journal.lock():
+                        if self.journal.get(rec["requestId"]) != rec:
+                            raise uncertain("record_changed")
+                        rec["startupFailure"] = out.fields["startup"]
+                        self.journal.put(rec)
+                if not attempt and tgt.get("recoverTurn") and out.reason in ("client_lost", "submission_unconfirmed"):
+                    rec = await self.reread(req, cfg, tgt)
+                    continue
                 raise
-            rec = await self.reread(req, cfg, tgt)
-            state, prep, evidence = await self.read(cfg, tgt, rec, self.parser(rec), wait=PREP_WAIT, expand=True)
         if state == "model_unavailable":
             raise failed("model_unavailable", externalId=rec["externalId"])
         if state == "running":
@@ -475,7 +517,7 @@ class Adapter:
             raise failed("preparation_missing", externalId=rec["externalId"])
         with self.journal.lock():
             current = self.journal.get(rec["requestId"])
-            if rec.get("toolBinding") and current != rec:
+            if current.get("archive") or current.get("startupFailure") or rec.get("toolBinding") and current != rec:
                 raise uncertain("record_changed")
             if current.get("prep") and current["prep"] != prep:
                 raise failed("result_changed")
@@ -567,6 +609,8 @@ class Adapter:
                   "recoverServer": "automatic" if tgt["preserveState"] else "disabled"}
         if tgt.get("toolEnvironment"):
             levels.update(commandOutput="conditional", archive="conditional")
+        if self.emitter is None:
+            levels.update(create="disabled", resume="disabled", reread="disabled", recoverServer="disabled")
         return "ok", "", {**cloudcli.references(tgt["client"], tgt["environment"]), "capabilities": levels}
 
     async def recover(self, req):
@@ -606,6 +650,9 @@ class Adapter:
                 # A lost directory, another boot or another identity does not change back.
                 raise Outcome(recovery.FAULTS[prep["fault"]], prep["fault"], **self.prepared(rec))
             else:
+                # Both restart and cleanup are model prompts. An existing step
+                # above can still be reconciled without issuing another one.
+                self.require_turn(cfg, tgt)
                 step = dict(id=req["requestId"], before=prep, action=action, token=secrets.token_hex(16))
 
             def mark():
@@ -623,7 +670,7 @@ class Adapter:
                         if step not in steps:
                             previous = self.parser(rec)
                             message = recovery.follow(rec, step["token"], action, tgt["resumeInterrupted"])
-                            await codex.follow_task(page, rec, previous, message, mark)
+                            await codex.follow_task(page, rec, previous, message, mark, emitter=self.emitter)
                             after = await codex.wait_follow(page, rec, parse)
                         else:
                             _, after, _ = await codex.read_task(page, rec["environment"], rec["externalId"],
@@ -654,6 +701,23 @@ class Adapter:
             return "blocked", "interrupted_run", fields
         return "ok", after.get("mode", ""), fields
 
+    def archive_proof(self, req, rec, cfg, tgt):
+        """Bind the pending click to its exact destroy, operator, target and task receipt."""
+        request = {k: v for k, v in req.items() if k != "action"}
+        receipt = {k: v for k, v in rec.items() if k not in ("archive", "archiveProof")}
+        account = {k: cfg[k] for k in ("mac", "chromeProfile", "operator")}
+        log = toolproof.journal(self.runs, rec)[0] if rec.get("toolBinding") else None
+        return toolproof.digest([request, receipt, account, tgt, log])
+
+    def confirm_archive(self, req, rec, cfg, tgt):
+        """Call with the journal locked. Never infer a click from a different operation."""
+        if self.journal.get(rec["requestId"]) != rec:
+            raise uncertain("record_changed")
+        if rec.get("archiveProof") != self.archive_proof(req, rec, cfg, tgt):
+            raise uncertain("archive_unconfirmed")
+        rec["archive"] = "done"
+        self.journal.put(rec)
+
     async def check_archive(self, req):
         rec = self.record(req)
         cfg, tgt = self.settings(rec)
@@ -669,16 +733,19 @@ class Adapter:
         if (not (tgt.get("archiveTask") or rec.get("client")) or req["environmentId"] != rec.get("prep", {}).get("environmentId", "")
                 or req["port"] != rec["args"]["port"] or rec.get("archive") not in ("sending", "done")):
             raise uncertain("archive_unconfirmed", **fields)
-        if rec["archive"] == "sending":
-            url = codex.task_url(rec["externalId"])
-            async with self.browser(cfg) as page:
-                await page.open(url)
-                await codex.archived(page, url, strict=bool(rec.get("toolBinding")))
-            with self.journal.lock():
-                if self.journal.get(rec["requestId"]) != rec:
-                    raise uncertain("record_changed", **fields)
-                rec["archive"] = "done"
-                self.journal.put(rec)
+        try:
+            if rec["archive"] == "sending" or "archiveProof" in rec:
+                if rec.get("archiveProof") != self.archive_proof(req, rec, cfg, tgt):
+                    raise uncertain("archive_unconfirmed")
+            if rec["archive"] == "sending":
+                url = codex.task_url(rec["externalId"])
+                async with self.browser(cfg) as page:
+                    await page.open(url)
+                    await codex.archived(page, url, strict=bool(rec.get("toolBinding")))
+                with self.journal.lock():
+                    self.confirm_archive(req, rec, cfg, tgt)
+        except Exception:
+            raise uncertain("archive_unconfirmed", **fields) from None
         return "ok", "archived", fields
 
     async def destroy(self, req):
@@ -689,7 +756,8 @@ class Adapter:
         fields = {"externalId": rec["externalId"]}
         if not tgt.get("archiveTask"):
             raise blocked("archive_manual", **fields)
-        if (req["environmentId"] != rec.get("prep", {}).get("environmentId", "")
+        if (req["target"] not in ("", rec["target"])
+                or req["environmentId"] != rec.get("prep", {}).get("environmentId", "")
                 or req["port"] != rec["args"]["port"]):
             raise blocked("archive_identity_missing", **fields)
         if rec.get("guest") and rec.get("prep") and not rec["prep"].get("closed"):
@@ -698,7 +766,7 @@ class Adapter:
             if not rec["prep"].get("closed"):
                 raise uncertain("cleanup_unconfirmed", **fields)
         if rec.get("archive") == "done":
-            return "ok", "archived", fields
+            return await self.check_archive(req)
         if rec.get("archive"):
             raise uncertain("archive_unconfirmed", **fields)
         if rec.get("toolBinding") and (not rec.get("toolVerified") or not rec.get("prep")):
@@ -709,6 +777,7 @@ class Adapter:
                 raise uncertain("record_changed", **fields)
 
             def mark():
+                current["archiveProof"] = self.archive_proof(req, current, cfg, tgt)
                 current["archive"] = "sending"
                 self.journal.put(current)
 
@@ -718,12 +787,11 @@ class Adapter:
                         await toolproof.observe(page, tgt, rec, self.runs, rec["prep"], mark)
                     else:
                         await codex.archive_task(page, rec, self.parser(rec), mark)
+                self.confirm_archive(req, current, cfg, tgt)
             except Exception:
                 if current.get("archive"):
                     raise uncertain("archive_unconfirmed", **fields) from None
                 raise blocked("archive_not_ready", **fields) from None
-            current["archive"] = "done"
-            self.journal.put(current)
         return "ok", "archived", fields
 
 
@@ -735,7 +803,7 @@ def main(raw, adapter=None):
                 raw = raw.decode()
             except UnicodeDecodeError:
                 raise failed("invalid_json") from None
-        req = parse(raw)
+        req = parse(raw, task=getattr(adapter, "revision_checks", False))
     except Outcome as out:
         return response(out.status, out.reason)
     adapter = adapter or Adapter()
@@ -747,6 +815,7 @@ def main(raw, adapter=None):
         # Effects are journaled before they happen, so a crash here is reported, not hidden.
         status, reason, fields = "failed", "internal_error", {}
     fields = {k: v for k, v in fields.items() if k in ("externalId", "environmentId", "bootId", "verified")
+              or req["action"] in ("check_bootstrap", "check_attachment", "continue_bootstrap", "continue_wait") and k == "probeId"
               or req["action"] == "capabilities" and k in ("accountRef", "projectRef", "capabilities")}
     if req["externalId"] and not fields.get("externalId") and req["action"] != "create":
         fields["externalId"] = req["externalId"]

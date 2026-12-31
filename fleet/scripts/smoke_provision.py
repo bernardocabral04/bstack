@@ -213,8 +213,9 @@ def exercise(tmp):
             else:
                 out = codex.main(raw, openai)
                 if req["action"] == "create" and json.loads(out)["status"] == "ok":
-                    nonce = journal.get(req["requestId"])["nonce"]
-                    chrome.result = f"FLEET_PREP {nonce} {codex.BOOT} 1000 t3=1 env={codex.ENV_ID} tools=git:1"
+                    rec = journal.get(req["requestId"])
+                    startup = " startup=100,200" if rec.get("startupProbe") else ""
+                    chrome.result = f"FLEET_PREP {rec['nonce']} {codex.BOOT} 1000 t3=1 env={codex.ENV_ID} tools=git:1{startup}"
             self.wfile.write(out.encode())
 
     # --- operator side: CLI policy, adapter configs, pinned tools

@@ -15,19 +15,32 @@ type CloudReport struct {
 	Reserved  int              `json:"reservedCents"`
 	Selected  string           `json:"selected,omitempty"`
 	Providers []CloudCandidate `json:"providers"`
+	Reuse     ReuseReport      `json:"reuse"`
+	// Only a policy with a cloud pool sets this. It never affects Selected.
+	Pool *CloudPoolReport `json:"cloudPool,omitempty"`
+}
+
+// ReuseReport counts distinct existing generations for at least one approved
+// task. It neither names those tasks nor reserves a slot for a particular one.
+type ReuseReport struct {
+	State string `json:"state"`
+	Ready int    `json:"ready"`
+	Slots int    `json:"slots"`
 }
 
 type CloudCandidate struct {
-	Provider  string   `json:"provider"`
-	Scope     string   `json:"scope"`
-	Mode      string   `json:"mode"`
-	Cost      *int     `json:"costCents"`
-	Limit     int      `json:"limit"`
-	Used      int      `json:"used"`
-	Uncertain int      `json:"uncertainOperations"`
-	Cleanup   int      `json:"cleanupPending"`
-	Obstacles []string `json:"obstacles"`
-	Warnings  []string `json:"warnings"`
+	Provider           string   `json:"provider"`
+	Scope              string   `json:"scope"`
+	Mode               string   `json:"mode"`
+	Cost               *int     `json:"costCents"`
+	Limit              int      `json:"limit"`
+	Used               int      `json:"used"`
+	Uncertain          int      `json:"uncertainOperations"`
+	Cleanup            int      `json:"cleanupPending"`
+	CleanupActive      int      `json:"cleanupActive"`
+	ArchivedUnverified int      `json:"archivedUnverified"`
+	Obstacles          []string `json:"obstacles"`
+	Warnings           []string `json:"warnings"`
 }
 
 // CloudDoctor deliberately avoids readSource, which can contact a remote
@@ -48,6 +61,8 @@ func (e *Engine) CloudDoctor(file, name string) (CloudReport, error) {
 		return CloudReport{}, err
 	}
 	report := e.cloudCandidates(s, p)
+	report.Reuse = e.reuseReport(s, p)
+	report.Pool = e.poolReport(s, p)
 	for i := range report.Providers {
 		c := &report.Providers[i]
 		for _, op := range s.Operations {
@@ -57,11 +72,62 @@ func (e *Engine) CloudDoctor(file, name string) (CloudReport, error) {
 				}
 				if op.Stage == "cleanup_pending" {
 					c.Cleanup++
+					m := s.Machines[op.Name]
+					if m != nil && m.Provider == c.Provider && m.Generation == op.Generation &&
+						op == retirement(s, m) && e.MachineView(s, m).ReleaseState == "archived_unverified" {
+						c.ArchivedUnverified++
+					} else {
+						c.CleanupActive++
+					}
 				}
 			}
 		}
 	}
 	return report, nil
+}
+
+func (e *Engine) reuseReport(s *State, profile profile.Profile) ReuseReport {
+	p := e.Policy.CloudPool
+	switch {
+	case p == nil:
+		return ReuseReport{State: "not_configured"}
+	case !p.valid():
+		return ReuseReport{State: "invalid_policy"}
+	case p.Profile != profile.Name:
+		return ReuseReport{State: "profile_mismatch"}
+	case p.turn():
+		return ReuseReport{State: "turn_scoped"}
+	case e.unconfirmedTurnDriver(e.Policy.Workloads.Compute):
+		return ReuseReport{State: providerTurnUnconfirmed}
+	}
+	ready := make(map[string]bool)
+	for _, cmd := range p.Commands {
+		args, _, dedicated := p.task(cmd)
+		if dedicated {
+			continue
+		}
+		if _, err := e.projectSource("compute", args); err != nil {
+			continue
+		}
+		for _, name := range e.poolTargets(s, p, args) {
+			m := s.Machines[name]
+			if !ready[name] && m != nil && m.Profile.Digest == profile.Digest && e.reusableTarget(s, p, name, "", args) {
+				ready[name] = true
+			}
+		}
+	}
+	r := ReuseReport{State: "ready_capacity_required", Ready: len(ready)}
+	if r.Ready == 0 {
+		return r
+	}
+	r.State, r.Slots = "ready", r.Ready
+	if !e.Simulated {
+		r.Slots = min(r.Ready, max(0, e.Policy.Workloads.Compute.Limit-e.executorUsage(s, "compute", nil)))
+		if r.Slots == 0 {
+			r.State = "compute_full"
+		}
+	}
+	return r
 }
 
 func (r CloudReport) exclusions() map[string][]string {
@@ -85,7 +151,14 @@ func (e *Engine) cloudCandidates(s *State, p profile.Profile) CloudReport {
 		if provider == "openai" {
 			c.Scope = "turn"
 		}
-		c.Obstacles, c.Warnings = e.obstacles(p, provider)
+		c.Obstacles, c.Warnings = e.admissionObstacles(p, provider, "create")
+		if provider == "openai" && !e.Simulated && ardiaDriver(d) {
+			// A pool-only controller cannot be selected by a generic create.
+			c.Obstacles = append(c.Obstacles, "ardia_pool_required")
+			if why := e.ownerObstacle(p); why != "" {
+				c.Obstacles = append(c.Obstacles, why)
+			}
+		}
 		c.Obstacles = append(c.Obstacles, e.turnScoped(p, provider)...)
 		if !configured {
 			c.Mode = "unconfigured"

@@ -126,6 +126,10 @@ func (e *Engine) followWarmCheck(ctx context.Context, p *CloudPool, id string, a
 // Rotation changes identities. Approve only the exact fixed task on a
 // controller-owned, currently eligible generation. Never grant a shell.
 func (e *Engine) warmBinding(s *State, j Job) bool {
+	return e.warmBound(s, j) && e.profileApproved(s, s.Machines[j.Name])
+}
+
+func (e *Engine) warmBound(s *State, j Job) bool {
 	w, p, m := e.Policy.Warm, e.Policy.CloudPool, s.Machines[j.Name]
 	if !w.Valid() || m == nil {
 		return false
@@ -136,7 +140,7 @@ func (e *Engine) warmBinding(s *State, j Job) bool {
 		w.Profile == p.Profile && j.Profile == p.Profile && j.Mode == "compute" &&
 		j.Intent == cloudIntent(p.Profile, j.Name, []string{firstTask}) && p.approves(j) &&
 		m.Provider == "anthropic" && m.Managed && m.Profile.Name == p.Profile &&
-		jobIdentity(m, j.ID) == bare(j.JobIdentity) && e.profileApproved(s, m) &&
+		jobIdentity(m, j.ID) == bare(j.JobIdentity) &&
 		j.Adapter == e.Policy.Workloads.Compute.SHA && e.fixedCloudDriver()
 }
 

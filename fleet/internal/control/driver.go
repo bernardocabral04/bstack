@@ -18,6 +18,8 @@ import (
 )
 
 type Call struct {
+	Task *TaskCall `json:"task,omitempty"`
+
 	BootID  string `json:"bootId,omitempty"`
 	Version int    `json:"version"`
 	Action  string `json:"action"`
@@ -67,19 +69,30 @@ func (w *limited) Write(b []byte) (int, error) {
 	return w.buf.Write(b)
 }
 func (e *Engine) call(ctx context.Context, c Call) Reply {
+	return e.callAuthorized(ctx, c, "")
+}
+
+func (e *Engine) callAuthorized(ctx context.Context, c Call, owner string) Reply {
+	if !e.Simulated {
+		d := e.driverFor(c)
+		if owner != "" || ardiaDriver(d) {
+			if c.Endpoint == nil || c.Provider != "openai" || c.Profile == nil || owner == "" ||
+				d.Path != e.Policy.Providers["openai"].Path || !ardiaDriver(d) || owner != e.ownerPolicy() {
+				return problem("blocked", "ardia_pool_required")
+			}
+			current, err := e.cloudCurrent(e.Policy.CloudPool)
+			if err != nil || current.ownerPolicy() != owner || current.ownerObstacle(*c.Profile) != "" {
+				return problem("blocked", "ardia_policy_changed")
+			}
+		}
+	}
 	if e.Invoke != nil {
 		return e.Invoke(ctx, c)
 	}
 	if e.Simulated {
 		return e.simulate(c)
 	}
-	d := e.Policy.Mesh
-	if c.Endpoint != nil {
-		d = e.Policy.Providers[c.Provider]
-	}
-	if c.Action == "integrations" || c.Action == stageIntegrationsPreflight {
-		d = e.Policy.Integrations
-	}
+	d := e.driverFor(c)
 	if !pinned(d) {
 		return problem("blocked", "adapter_not_approved")
 	}
@@ -105,6 +118,16 @@ func (e *Engine) call(ctx context.Context, c Call) Reply {
 		return problem("uncertain", "invalid_receipt")
 	}
 	return reply
+}
+
+func (e *Engine) driverFor(c Call) Driver {
+	if c.Action == "integrations" || c.Action == stageIntegrationsPreflight {
+		return e.Policy.Integrations
+	}
+	if c.Endpoint != nil {
+		return e.Policy.Providers[c.Provider]
+	}
+	return e.Policy.Mesh
 }
 
 // Separate state models effects that outlive a disconnected coordinator.

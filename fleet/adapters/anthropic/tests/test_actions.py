@@ -7,7 +7,7 @@ from support import load, make_home, request
 
 from fake_claude import FakeClaude
 from fleet_anthropic import journal
-from fleet_anthropic.actions import Adapter
+from anthropic_double import Adapter
 from fleet_anthropic.protocol import EXTERNAL_ID, blocked, parse_request
 
 LIMITS = {"load": 3, "session": 3, "confirm": 3, "turn": 6, "boot": 6, "step": 0.5}

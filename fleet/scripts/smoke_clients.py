@@ -1,4 +1,4 @@
-"""Offline cross-process checks for the installed Fleet CLI and its CLI-only adapters.
+"""Offline guard checks for the installed Fleet CLI, followed by two synthetic lifecycles.
 
 Use python3 -IB scripts/smoke_clients.py /path/to/fleet [release-directory].
 All provider programs and the two guests are fixtures. No credentials or MCP.
@@ -17,16 +17,29 @@ sys.path[:0] = [str(ROOT / "scripts/install"), str(ROOT / "adapters/anthropic/te
 
 from fake_cli import FakeClient  # noqa: E402
 from fleet_install import adapter_digest  # noqa: E402
+from launcher_anthropic import install as install_anthropic  # noqa: E402
+
+
+def install_openai(home, release):
+    source = ROOT / "adapters/openai/tests/launcher.py"
+    program = home / "test-openai"
+    src = source.read_text().replace('"@REPO@"', repr(str(ROOT)))
+    assert src.count("RELEASE = None") == 1
+    with program.open("x", encoding="utf-8") as file:
+        file.write(src.replace("RELEASE = None", f"RELEASE = {str(release)!r}"))
+    program.chmod(0o700)
+    return program
 
 
 def check(fleet, release, home):
     clients = FakeClient(home)
     config = home / ".config/fleet"
     config.mkdir(parents=True)
-    codex = home / "codex"
+    codex = home / "bin/codex"
+    codex.parent.mkdir(mode=0o700, exist_ok=True)
     codex.write_text(f"#!{sys.executable} -I\n" + (ROOT / "adapters/openai/tests/fake_codex.py").read_text())
     codex.chmod(0o700)
-    (home / "scenario.json").write_text("{}")
+    (codex.parent / "scenario.json").write_text("{}")
     profiles = ROOT / "examples/pilot.yaml"
     os_env = {"HOME": str(home), "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
     workspace = "11111111-1111-4111-8111-111111111111"
@@ -67,17 +80,22 @@ def check(fleet, release, home):
     policy = {"version": 1, "budgetCents": 2, "providers": {}, "profiles": {}}
     pairs = {"anthropic": "pilot", "openai": "openai-task"}
     for provider, profile in pairs.items():
-        exe = release / "adapters" / provider / ("fleet-" + provider + "-cli")
-        digest = run("adapter", "digest", exe)
-        assert digest == adapter_digest(exe)
         policy["profiles"][profile] = run("profile", "show", profile, "--file", profiles)["digest"]
         policy["providers"][provider] = {
-            "path": str(exe), "sha256": digest, "mode": "automatic", "limit": 1,
+            "mode": "automatic", "limit": 1,
             "costCents": 1, "supports": ["tool:git", "t3"],
         }
     policy["providers"]["openai"]["supports"].append("git-roundtrip-v1")
     policy["cloudPool"] = {"profile": "openai-task", "file": str(profiles), "provision": "openai",
                            "commands": [["git-roundtrip-v1"]]}
+    def select(provider, program):
+        digest = run("adapter", "digest", program)
+        assert digest == adapter_digest(program)
+        policy["providers"][provider].update(path=str(program), sha256=digest)
+
+    for provider in pairs:
+        select(provider, release / "adapters" / provider / ("fleet-" + provider + "-cli"))
+        (config / (provider + ".json")).write_text(json.dumps(targets[provider]))
     (config / "policy.json").write_text(json.dumps(policy))
     node = {"host": platform.node().split(".")[0].lower(), "ssh": "local.invalid", "environment": "test-env",
             "limits": {"jobs": 1, "reserve_gib": 0, "free_disk_gib": 0, "load_per_cpu": 1}}
@@ -90,6 +108,29 @@ def check(fleet, release, home):
     (home / ".local/state/fleet/inventory/machine-pools.json").write_text(
         json.dumps({"pools": {"cloud": {"members": [], "strategy": "capacity"}}}))
 
+    # First exercise the real policy and package names. A permissive preview
+    # fails the test before the actual creation request can be issued.
+    for provider, profile in pairs.items():
+        for suffix in ("-cli", ""):
+            program = release / "adapters" / provider / ("fleet-" + provider + suffix)
+            select(provider, program)
+            (config / "policy.json").write_text(json.dumps(policy))
+            name = "deny-" + provider + suffix
+            create = ["create", provider, "--name", name, "--file", profiles, "--profile", profile,
+                      "--request-id", name]
+            preview = run(*create, "--dry-run")
+            assert "provider_turn_unconfirmed" in preview["obstacles"], preview.get("obstacles")
+            refusal = run(*create, code=3)
+            assert refusal["reason"] == "provider_turn_unconfirmed", refusal.get("reason")
+            assert name not in run("list", "--managed")
+            assert not clients.calls() and not (codex.parent / "calls.jsonl").exists()
+            print("guard", program.name, refusal["reason"], flush=True)
+
+    # Only the test launchers can emit. Preserve delivery and reconciliation
+    # coverage without putting an override in a single production entry point.
+    select("anthropic", install_anthropic(home, release))
+    select("openai", install_openai(home, release))
+    (config / "policy.json").write_text(json.dumps(policy))
     for provider, profile in pairs.items():
         path = config / (provider + ".json")
         flags = ["--file", profiles, "--profile", profile]
@@ -123,11 +164,11 @@ def check(fleet, release, home):
         report = run("doctor", "cloud", *flags, code=3)
         entry = next(row for row in report["providers"] if row["provider"] == provider)
         assert entry["cleanupPending"] == 1 and entry["used"] == 1 and "capacity" in entry["obstacles"]
-        print(provider, phase, cleanup["stage"], flush=True)
+        print("synthetic", provider, phase, cleanup["stage"], flush=True)
     assert report["reservedCents"] == 2
     assert len(clients.posts()) == 4  # create, bootstrap, verify, stop
-    assert len((home / "calls.jsonl").read_text().splitlines()) == 1
-    print("ok · one creation per provider · both reservations retained")
+    assert len((codex.parent / "calls.jsonl").read_text().splitlines()) == 1
+    print("ok · four manager refusals · one simulated creation per provider · both test reservations retained")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@ import (
 // CloudPool is opt-in. The native "cloud" pool must also exist and be empty.
 // Existing targets require their own grants and are never retired by this path.
 type CloudPool struct {
+	// RevisionCheck approves one more finite task for the Ardia terminal. It
+	// never widens Commands and has no effect with another driver.
+	RevisionCheck *RevisionCheck `json:"revisionCheck,omitempty"`
+
 	ResumeProvisioned bool       `json:"resumeProvisioned,omitempty"`
 	VerifyOnDemand    bool       `json:"verifyOnDemand,omitempty"`
 	WakeOnDemand      bool       `json:"wakeOnDemand,omitempty"`
@@ -46,6 +50,9 @@ func (p *CloudPool) valid() bool {
 	if p.ResumeProvisioned && (p.Provision != "anthropic" || !p.allows([]string{firstTask}) && p.BunProjectSHA256 == "") {
 		return false
 	}
+	if p.RevisionCheck != nil && (!p.turn() || !p.RevisionCheck.valid()) {
+		return false
+	}
 	// A turn has no executor to reuse and holds a single fixed task.
 	if p.turn() && (len(p.Targets) > 0 || len(p.Commands) != 1 || !slices.Equal(p.Commands[0], []string{firstTask})) {
 		return false
@@ -76,8 +83,7 @@ func (e *Engine) poolTargets(s *State, p *CloudPool, args []string) []string {
 	if p.UseWarmProjects {
 		var names []string
 		for _, name := range e.WarmCandidates(s) {
-			identity := jobIdentity(s.Machines[name], "")
-			if e.Policy.Workloads.granted(Job{Mode: "compute", JobReply: JobReply{JobIdentity: identity}}) {
+			if e.projectGranted(s.Machines[name]) {
 				names = append(names, name)
 			}
 		}
@@ -89,8 +95,23 @@ func (e *Engine) poolTargets(s *State, p *CloudPool, args []string) []string {
 	return p.Targets
 }
 
+func (e *Engine) projectGranted(m *Machine) bool {
+	return e.Policy.Workloads.granted(Job{Mode: "compute", JobReply: JobReply{JobIdentity: jobIdentity(m, "")}})
+}
+
 func (p *CloudPool) allows(argv []string) bool {
-	return slices.ContainsFunc(p.Commands, func(v []string) bool { return slices.Equal(v, argv) })
+	return slices.ContainsFunc(p.commands(), func(v []string) bool { return slices.Equal(v, argv) })
+}
+
+// Doctor and run share this read-only preview. Admission under the writer
+// lock rechecks both the selected generation and the executor's limit.
+func (e *Engine) reusableTarget(s *State, p *CloudPool, name, id string, args []string) bool {
+	for _, check := range e.reuseChecks(s, p, s.Machines[name], id, args) {
+		if check() != notRefused {
+			return false
+		}
+	}
+	return true
 }
 
 // Bind the project revision before looking up either a creation or a receipt.
@@ -99,11 +120,14 @@ func (p *CloudPool) task(args []string) (argv []string, fixed, dedicated bool) {
 	if p.BunProjectSHA256 != "" && slices.Equal(args, []string{"bun", "test"}) {
 		return []string{"bun", "test", "sha256:" + p.BunProjectSHA256}, true, true
 	}
+	if p.RevisionCheck != nil && slices.Equal(args, p.RevisionCheck.command()) {
+		return p.RevisionCheck.bound(), true, false
+	}
 	return args, slices.Equal(args, []string{firstTask}), false
 }
 
 func (p *CloudPool) approves(j Job) bool {
-	for _, args := range p.Commands {
+	for _, args := range p.commands() {
 		if argv, fixed, _ := p.task(args); fixed && j.Intent == cloudIntent(p.Profile, j.Name, argv) {
 			return true
 		}
@@ -147,8 +171,9 @@ func (e *Engine) cloudAllowed(s *State, j Job) bool {
 }
 
 type CloudResult struct {
-	Job     JobReply   `json:"job"`
-	Cleanup *Operation `json:"cleanup,omitempty"`
+	Job     JobReply         `json:"job"`
+	Check   *RevisionReceipt `json:"revisionCheck,omitempty"`
+	Cleanup *Operation       `json:"cleanup,omitempty"`
 }
 
 func (e *Engine) retireCloud(ctx context.Context, s *State, j Job) (*Operation, error) {
@@ -174,7 +199,12 @@ func (e *Engine) retireCloud(ctx context.Context, s *State, j Job) (*Operation, 
 	if !e.Simulated && !allowed(s, j) {
 		return nil, ErrPolicy
 	}
-	return e.Submit(ctx, Request{ID: key, Action: "destroy", Name: m.Name, Generation: m.Generation}, false)
+	req := Request{ID: key, Action: "destroy", Name: m.Name, Generation: m.Generation}
+	if provider == "openai" {
+		src := s.Operations[provisionID(j.ID)]
+		req.ArdiaPolicy, req.Task = src.ArdiaPolicy, src.Task
+	}
+	return e.Submit(ctx, req, false)
 }
 
 func (e *Engine) cloudFinish(ctx context.Context, j JobReply, until time.Time) (any, error) {
@@ -210,7 +240,13 @@ func (e *Engine) cloudFinish(ctx context.Context, j JobReply, until time.Time) (
 	if err != nil {
 		return nil, err
 	}
-	return CloudResult{Job: j, Cleanup: op}, nil
+	if !until.IsZero() && e.ardiaRetirement(op) {
+		op, err = e.waitArchive(ctx, op, until)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return CloudResult{Job: j, Check: entry.Check, Cleanup: op}, nil
 }
 
 // cloudCurrent reloads the live policy before a new effect. The pool that
@@ -230,6 +266,21 @@ func (e *Engine) cloudCurrent(p *CloudPool) (*Engine, error) {
 // CloudRun chooses only explicitly listed, approved managed targets. No
 // fallback is attempted after a dispatch or an ambiguous provider response.
 func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry bool, until time.Time) (any, error) {
+	return e.cloudRun(ctx, id, args, dry, until, false, nil)
+}
+
+// ReuseCloud bounds the authority of this request, including when a preview
+// goes stale. It cannot reserve new capacity or refresh an expired observation.
+func (e *Engine) ReuseCloud(ctx context.Context, id string, args []string, dry bool, until time.Time) (any, error) {
+	return e.cloudRun(ctx, id, args, dry, until, true, nil)
+}
+
+// A diagnostic can reuse the state it has just read for every approved
+// command. No execution can ever use this snapshot to admit work.
+func (e *Engine) cloudRun(ctx context.Context, id string, args []string, dry bool, until time.Time, reuseOnly bool, snapshot *State) (any, error) {
+	if snapshot != nil && !dry {
+		return nil, ErrPolicy
+	}
 	p := e.Policy.CloudPool
 	if e.Simulated && p == nil {
 		p = &CloudPool{Profile: "default", Provision: "anthropic", Commands: [][]string{args}}
@@ -240,11 +291,20 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 	if err := validateJob("compute", p.Profile, "", id, args); err != nil {
 		return nil, err
 	}
-	s, err := e.Read()
-	if err != nil {
-		return nil, err
+	s := snapshot
+	var err error
+	if s == nil {
+		s, err = e.Read()
+		if err != nil {
+			return nil, err
+		}
 	}
 	args, fixed, dedicated := p.task(args)
+	key := provisionID(id)
+	previous := s.Operations[key]
+	if reuseOnly && (previous != nil || s.Jobs[id].Queue != nil) {
+		return nil, ErrConflict
+	}
 	if old, ok := s.Jobs[id]; ok {
 		if old.Intent != cloudIntent(p.Profile, old.Name, args) {
 			return nil, ErrConflict
@@ -258,27 +318,35 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 		}
 		return e.cloudFinish(ctx, j, until)
 	}
-	key := provisionID(id)
-	previous := s.Operations[key]
+	// A withdrawn grant is not a capacity miss. Do not select another
+	// target, verify a machine or provision a replacement under stale rules.
+	if previous == nil && !e.admissionPolicyCurrent(s) {
+		return nil, ErrPolicy
+	}
+	if previous == nil && !p.turn() && e.unconfirmedTurnDriver(e.Policy.Workloads.Compute) {
+		return Plan{Request: Request{ID: id, Action: "run", Profile: p.Profile}, Obstacles: []string{providerTurnUnconfirmed}}, nil
+	}
 	if previous == nil && !dedicated {
-		if p.UseWarmProjects {
-			if _, err := e.projectSource("compute", args); err != nil {
-				return nil, err
-			}
+		// Explicit targets and warm projects have the same requirements for
+		// pinning and collecting results, including during a dry run.
+		if _, err := e.projectSource("compute", args); err != nil {
+			return nil, err
 		}
 		for _, name := range e.poolTargets(s, p, args) {
-			m := s.Machines[name]
-			if !e.jobEligible(s, m, p.Profile) || !m.Managed || m.Provider != "anthropic" ||
-				s.heldForAnotherJob(m, id) || !e.profileApproved(s, m) || !e.warmReusable(s, m) ||
-				(e.warmClaim(s, m) != "" && e.warmClaim(s, m) != id) {
+			if !e.reusableTarget(s, p, name, id, args) {
 				continue
 			}
-			j := Job{Mode: "compute", Profile: p.Profile, Intent: cloudIntent(p.Profile, name, args), Adapter: e.Policy.Workloads.Compute.SHA, JobReply: JobReply{JobIdentity: jobIdentity(m, id)}}
-			if !e.jobAllowed(j) && !e.warmAdmission(s, j) {
-				continue
+			if reuseOnly && e.executorFull(s, "compute") {
+				break
 			}
 			if dry {
-				return Plan{Request: Request{ID: id, Action: "run", Name: name, Provider: m.Provider, Generation: m.Generation}, Resolved: m.Profile, Steps: []string{"compute"}}, nil
+				m := s.Machines[name]
+				plan := Plan{
+					Request:  Request{ID: id, Action: "run", Name: name, Provider: m.Provider, Generation: m.Generation},
+					Resolved: m.Profile, Steps: []string{"compute"},
+					CostKnown: true, CostBasis: "additional_reservation",
+				}
+				return e.computePlan(s, plan), nil
 			}
 			current, err := e.cloudCurrent(p)
 			if err != nil {
@@ -293,6 +361,22 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 			return e.cloudFinish(ctx, job, until)
 		}
 	}
+	if reuseOnly {
+		if dry {
+			plan := Plan{Request: Request{ID: id, Action: "run", Profile: p.Profile},
+				Obstacles: []string{"ready_capacity_required"}}
+			switch {
+			case p.turn():
+				plan.Obstacles = []string{"turn_scoped"}
+			case dedicated:
+				plan.Obstacles = []string{"dedicated_required"}
+			default:
+				plan.Reuse = e.reuseExclusions(s, p, id, args)
+			}
+			return plan, nil
+		}
+		return nil, ErrBusy
+	}
 	if previous != nil && previous.Action == "verify" {
 		return e.followWarmCheck(ctx, p, id, args, previous, dry, until)
 	}
@@ -306,14 +390,17 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 			if req.WakePolicy != "" {
 				plan.Warnings = append(plan.Warnings, "wake_consumes_turn", "recovery_may_consume_turn")
 			}
-			if dry || len(plan.Obstacles) > 0 {
+			if dry {
+				return e.computePlan(s, plan), nil
+			}
+			if len(plan.Obstacles) > 0 {
 				return plan, nil
 			}
 			current, err := e.cloudCurrent(p)
 			if err != nil {
 				return nil, err
 			}
-			op, err := current.Submit(ctx, req, false)
+			op, err := current.submitWith(ctx, req, submission{workload: "compute"})
 			if err != nil {
 				return nil, err
 			}
@@ -324,15 +411,32 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 		return nil, ErrBusy
 	}
 	if !e.Simulated && (!fixed || !p.turn() && !e.fixedCloudDriver()) {
+		// A target-only command cannot turn a temporary lack of capacity
+		// into a dedicated creation. Distinguish that case from a bad grant.
+		if !fixed && len(p.Targets) > 0 {
+			if r := e.reuseExclusions(s, p, id, args); r != nil && r.Occupied > 0 {
+				if !dry {
+					return nil, ErrBusy
+				}
+				return Plan{Request: Request{ID: id, Action: "run", Profile: p.Profile}, Reuse: r,
+					Obstacles: []string{"ready_capacity_required", "dedicated_not_approved"}}, nil
+			}
+		}
 		return nil, ErrPolicy
 	}
 	name := DefaultName("cloud", id)
 	binding := cloudBinding(cloudIntent(p.Profile, name, args))
 	req := Request{Action: "create", ID: key, Name: name, Provider: p.Provision, Profile: p.Profile, File: p.File, JobID: id, JobIntent: binding}
+	if p.turn() {
+		req.ArdiaPolicy, req.Task = e.ownerPolicy(), p.revision(args)
+	}
 	if p.ResumeProvisioned && fixed {
 		req.DispatchPolicy = e.dispatchPolicy()
 	}
 	if previous != nil {
+		if previous.ArdiaPolicy != req.ArdiaPolicy {
+			return dispatchBlocked(previous, "ardia_policy_changed"), nil
+		}
 		if previous.JobIntent != binding || previous.Name != name || previous.JobID != id || previous.Provider != p.Provision {
 			return nil, ErrConflict
 		}
@@ -343,7 +447,15 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 			return previous, nil
 		}
 	} else {
-		plan, err := e.ProvisionPreview(req)
+		var plan Plan
+		if snapshot == nil {
+			plan, err = e.ProvisionPreview(req)
+		} else {
+			plan, err = e.plan(snapshot, req)
+			if err == nil {
+				plan = e.amend(plan)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -360,8 +472,16 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 				}
 			}
 			plan.Warnings = append(plan.Warnings, "task_turn_scoped")
+			// A single Codex task cannot queue behind an unreleased generation.
+			// Keep the warning for old clients and the live ErrBusy contract.
+			if dry && slices.Contains(plan.Warnings, "capacity_queue") && !slices.Contains(plan.Obstacles, "capacity") {
+				plan.Obstacles = append(plan.Obstacles, "capacity")
+			}
 		} else if plan.Resolved.Server != "required" {
 			plan.Obstacles = append(plan.Obstacles, "server_required")
+		}
+		if dry && !p.turn() {
+			return e.computePlan(s, plan), nil
 		}
 		if dry || len(plan.Obstacles) > 0 {
 			return plan, nil
@@ -369,13 +489,29 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 		if slices.Contains(plan.Warnings, "capacity_queue") {
 			return nil, ErrBusy
 		}
-		previous, err = e.Submit(ctx, req, false)
+		var opts submission
+		if !p.turn() {
+			opts.workload = "compute"
+		}
+		previous, err = e.submitWith(ctx, req, opts)
 		if err != nil {
 			return nil, err
 		}
 	}
-	for previous.Status == "queued" || previous.Status == "running" || turnWaiting(previous) {
-		if turnWaiting(previous) {
+	for previous.Status == "queued" || previous.Status == "running" || turnWaiting(previous) || ardiaWaiting(previous) {
+		if ardiaWaiting(previous) {
+			if !e.inspectable(previous) || !waitForTurn(ctx, until) {
+				return previous, nil
+			}
+			if e, err = e.cloudCurrent(p); err != nil {
+				return nil, err
+			}
+			last := previous
+			previous, err = e.followArdia(ctx, last)
+			if err == nil && ardiaWaiting(previous) && len(previous.Events) == len(last.Events) {
+				return previous, nil // evidence or approval unavailable
+			}
+		} else if turnWaiting(previous) {
 			if !waitForTurn(ctx, until) {
 				return previous, nil
 			}
@@ -403,7 +539,7 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 		return nil, err
 	}
 	if p.turn() {
-		return e.turnFinish(ctx, previous)
+		return e.turnFinish(ctx, previous, until)
 	}
 	if previous.DispatchPolicy != "" {
 		if previous.DispatchPolicy != e.dispatchPolicy() {
@@ -422,6 +558,15 @@ func (e *Engine) CloudRun(ctx context.Context, id string, args []string, dry boo
 		return nil, err
 	}
 	return e.cloudFinish(ctx, job, until)
+}
+
+// A dry run diagnoses the same executor limit enforced in the admission
+// transaction. OpenAI turns never occupy a separate compute executor.
+func (e *Engine) computePlan(s *State, plan Plan) Plan {
+	if e.executorFull(s, "compute") {
+		plan.Obstacles = append(plan.Obstacles, "compute_full")
+	}
+	return plan
 }
 
 // A client may die after the receipt but before requesting release. Only

@@ -40,6 +40,10 @@ func (r *ProjectResult) valid(action, source string) bool {
 	case "pending":
 		return action == "collect" && *r == (ProjectResult{Status: r.Status})
 	case "unavailable":
+		if slices.Contains([]string{"supervisor_lost", "revoked", "expired"}, r.Reason) {
+			return action == "collect" && journalHash.MatchString(r.SHA) && r.Source == source && journalHash.MatchString(source) &&
+				*r == (ProjectResult{Status: r.Status, Reason: r.Reason, SHA: r.SHA, Source: r.Source})
+		}
 		return action == "collect" && reasonRE.MatchString(r.Reason) && *r == (ProjectResult{Status: r.Status, Reason: r.Reason})
 	case "collected":
 		for _, n := range []*int{r.Changes, r.Artifacts, r.Missing, r.Omitted} {
@@ -76,6 +80,34 @@ func (e *Engine) projectSource(mode string, args []string) (string, error) {
 }
 
 func (e *Engine) projectResult(ctx context.Context, s *State, j Job, action string) (JobReply, error) {
+	return e.projectResultWithLoss(ctx, s, j, action, "")
+}
+
+// DiscardLostProject requires a separate, explicit acknowledgement of the exact
+// terminal loss declaration. Ordinary discard never accepts a missing archive.
+func (e *Engine) DiscardLostProject(ctx context.Context, id, lossSHA string) (JobReply, error) {
+	if !idRE.MatchString(id) || !journalHash.MatchString(lossSHA) {
+		return JobReply{}, ErrInput
+	}
+	s, err := e.Read()
+	if err != nil {
+		return JobReply{}, err
+	}
+	j, ok := s.Jobs[id]
+	if !ok {
+		return JobReply{}, ErrMissing
+	}
+	if s.Mirror != nil && s.Mirror.Site == "reserve" && !s.Mirror.Promoted {
+		return JobReply{}, ErrBusy
+	}
+	return e.projectResultWithLoss(ctx, s, j, "discard", lossSHA)
+}
+
+func projectLossTerminal(r JobReply) bool {
+	return r.Status == "failed" && slices.Contains([]string{"operator_resolved", "revoked", "expired"}, r.Reason) && r.ExitCode == nil
+}
+
+func (e *Engine) projectResultWithLoss(ctx context.Context, s *State, j Job, action, lossSHA string) (JobReply, error) {
 	if j.active() {
 		return JobReply{}, ErrBusy
 	}
@@ -86,23 +118,48 @@ func (e *Engine) projectResult(ctx context.Context, s *State, j Job, action stri
 	if m == nil || m.Generation != j.Generation || m.ExternalID != j.External || m.EnvironmentID != j.Environment || m.BootID != j.Boot || !e.profileApproved(s, m) {
 		return JobReply{}, ErrConflict
 	}
-	ask := func(action string) JobReply {
-		return e.invokeJob(ctx, j, jobRequest{JobIdentity: j.JobIdentity, Action: action})
+	lost := projectLossTerminal(j.JobReply)
+	if lossSHA != "" && (!lost || j.ProjectClosed != "" && j.ProjectClosed != lossSHA) {
+		return JobReply{}, ErrConflict
 	}
 	// A prior collect can have been lost. The adapter verifies its local copy
 	// every time, including after a lost discard. Match both source and seal.
-	got := ask("collect")
-	if action == "collect" || got.Result == nil || got.Result.Status != "collected" {
+	got := e.invokeJob(ctx, j, jobRequest{JobIdentity: j.JobIdentity, Action: "collect"})
+	if got.Result == nil {
 		return got, nil
 	}
-	ended := ask("discard")
-	if ended.Result != nil && ended.Result.SHA != got.Result.SHA {
-		return JobReply{JobIdentity: j.JobIdentity, Status: "uncertain", Reason: "result_unconfirmed"}, nil
+	unknown := JobReply{JobIdentity: j.JobIdentity, Status: "uncertain", Reason: "result_unconfirmed"}
+	if lost || projectLossTerminal(got) || slices.Contains([]string{"supervisor_lost", "revoked", "expired"}, got.Result.Reason) {
+		expected := j.Reason
+		if expected == "operator_resolved" {
+			expected = "supervisor_lost"
+		}
+		if !lost || !projectLossTerminal(got) || got.Reason != j.Reason || got.Result.Status != "unavailable" || got.Result.Reason != expected ||
+			j.ProjectClosed != "" && got.Result.SHA != j.ProjectClosed {
+			return unknown, nil
+		}
+		if action == "collect" {
+			return got, nil
+		}
+		if lossSHA == "" {
+			return JobReply{}, ErrInput
+		}
+		if lossSHA != got.Result.SHA {
+			return JobReply{}, ErrConflict
+		}
+	} else if action == "collect" || got.Result.Status != "collected" {
+		return got, nil
+	}
+	ended := e.invokeJob(ctx, j, jobRequest{JobIdentity: j.JobIdentity, Action: "discard", LossSHA: lossSHA})
+	if ended.Result != nil && (ended.Result.SHA != got.Result.SHA || lost != projectLossTerminal(ended) || lost && ended.Reason != j.Reason) {
+		return unknown, nil
 	}
 	if ended.Result != nil {
 		err := e.update(func(s *State) error {
 			current, ok := s.Jobs[j.ID]
-			if !ok || current.JobIdentity != j.JobIdentity || current.Intent != j.Intent || current.active() || current.ProjectClosed != "" && current.ProjectClosed != ended.Result.SHA {
+			if !ok || current.JobIdentity != j.JobIdentity || current.Intent != j.Intent || current.active() ||
+				current.ProjectSource != j.ProjectSource || lost != projectLossTerminal(current.JobReply) || current.ProjectRevocation != j.ProjectRevocation || lost && current.Reason != j.Reason ||
+				current.ProjectClosed != "" && current.ProjectClosed != ended.Result.SHA {
 				return ErrConflict
 			}
 			current.ProjectClosed = ended.Result.SHA

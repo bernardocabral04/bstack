@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 )
 
 // Limits are the admission limits of one machine. The JSON names match the
@@ -23,8 +24,11 @@ type Machine struct {
 	// Host is the short host name. The worker reports it in `status`.
 	Host string `json:"host"`
 	// SSH is the destination given to ssh after `--`.
-	SSH    string `json:"ssh"`
-	Limits Limits `json:"limits"`
+	SSH string `json:"ssh"`
+	// Only the Fleet-owned inventory can select a separate transfer route.
+	// The legacy executor JSON contract cannot enable this option.
+	TransferSSH string `json:"-"`
+	Limits      Limits `json:"limits"`
 }
 
 // Inventory is the consumption contract between the inventory import and the
@@ -43,6 +47,7 @@ type Inventory struct {
 }
 
 var machineName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+var sshAlias = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$`)
 
 // ErrInventory reports an inventory that breaks the contract.
 var ErrInventory = errors.New("inventário do executor inválido")
@@ -61,6 +66,9 @@ func (i Inventory) Validate() error {
 			return fmt.Errorf("%w: host em falta ou repetido em %s", ErrInventory, name)
 		case m.SSH == "" || m.SSH[0] == '-':
 			return fmt.Errorf("%w: destino SSH inválido em %s", ErrInventory, name)
+		case m.TransferSSH != "" && (!i.Standalone || m.Environment == "" ||
+			!sshAlias.MatchString(m.SSH) || !sshAlias.MatchString(m.TransferSSH) || strings.EqualFold(m.SSH, m.TransferSSH)):
+			return fmt.Errorf("%w: destinos SSH de execução e transferência inválidos em %s", ErrInventory, name)
 		case m.Limits.Jobs <= 0 || m.Limits.LoadPerCPU <= 0 || m.Limits.ReserveGiB < 0 || m.Limits.FreeDiskGiB < 0:
 			return fmt.Errorf("%w: limites de %s", ErrInventory, name)
 		}

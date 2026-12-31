@@ -22,6 +22,7 @@ from vault import Refused, decode, digest, encode, identity, private, require
 # receiver_uncertain comes from a machine that is alive. transport_uncertain says nothing about it.
 UNCERTAIN = ("transport_uncertain", "receiver_uncertain", "turn_uncertain", "worker_busy")
 SOURCE = {"inspect": (), "seal": (), "fenced": ()}
+FORMATS = (thread_state.FORMAT, thread_state.TRANSFER_FORMAT)
 DESTINATION = {"prepare": ("provider", "t3Version"), "restore": ("sequence", "sha256"), "activate": (),
                "send": ("messageId", "text"), "turn": ("messageId",)}
 WAIT = 30      # Seconds for a server to start or to stop.
@@ -100,21 +101,32 @@ def stopped(cfg):
             raise
 
 
-def inspect(cfg):
-    if controller.call(cfg, "status")["sealed"]:
-        stopped(cfg)
-        return dict(state="sealed", provider=None, t3Version=version(cfg))
+def sealed_format(cfg, head):
+    stopped(cfg)
+    saved = controller.call(cfg, "read")
+    require(saved["sealed"] and all(saved[k] == head[k] for k in ("sequence", "sha256")), "checkpoint_changed")
+    return controller.checkpoint_format(saved)
+
+
+def inspect(cfg, sequence=None, sha256=None):
+    head = controller.call(cfg, "status")
+    if sequence is not None:
+        # A receipt lookup must never fall through to the live rehearsal, even if the vault changed.
+        require(head["sealed"] and (sequence, sha256) == (head["sequence"], head["sha256"]), "checkpoint_changed")
+        return dict(state="sealed", threadFormat=sealed_format(cfg, head), sequence=sequence, sha256=sha256)
+    if head["sealed"]:
+        return dict(state="sealed", provider=None, threadFormat=sealed_format(cfg, head), t3Version=version(cfg))
     # A complete rehearsal while T3 still runs. It also leaves a recent copy.
     done = controller.capture(cfg, "save", native=True)
-    return dict(state="open", provider=done["provider"], t3Version=version(cfg))
+    return dict(state="open", provider=done["provider"], threadFormat=done["threadFormat"], t3Version=version(cfg))
 
 
-def seal(cfg):
+def seal(cfg, threadFormat=thread_state.FORMAT):
     head = controller.call(cfg, "status")
     if head["sealed"]:
-        stopped(cfg)  # The answer was lost before. The seal was not.
+        require(sealed_format(cfg, head) == threadFormat, "thread_format_mismatch")
     else:
-        controller.capture(cfg, "save", native=True)  # Refuses before anything stops.
+        controller.capture(cfg, "save", native=True, expected_format=threadFormat)
         local(cfg, "stop", {"stopped": True})
         limit = time.monotonic() + WAIT
         while True:
@@ -125,7 +137,7 @@ def seal(cfg):
                 if time.monotonic() > limit:
                     raise
                 time.sleep(0.2)
-        head = controller.capture(cfg, "handoff", native=True)
+        head = controller.capture(cfg, "handoff", native=True, expected_format=threadFormat)
     return dict(sequence=head["sequence"], sha256=head["sha256"])
 
 
@@ -200,7 +212,7 @@ def prepare(cfg, provider, t3Version):
     settings(cfg)
     provider_ready(cfg)
     controller.call(cfg, "status", claiming=True)  # The receiver answers from here too.
-    return dict(provider=cfg["migration"]["provider"], t3Version=found)
+    return dict(provider=cfg["migration"]["provider"], t3Version=found, threadFormats=list(FORMATS))
 
 
 def restore(cfg, sequence, sha256):
@@ -318,6 +330,12 @@ def answer(filename, req):
     cfg = policy(filename)
     op = req["op"]
     expected = {**SOURCE, **DESTINATION}[op]
+    if op == "inspect" and "sequence" in req:
+        require(type(req["sequence"]) is int and req["sequence"] > 0 and type(req.get("sha256")) is str)
+        expected = ("sequence", "sha256")
+    if op == "seal" and "threadFormat" in req:
+        require(req["threadFormat"] == thread_state.TRANSFER_FORMAT)
+        expected = ("threadFormat",)
     require(req["version"] == 1 and set(req) == {"version", "op", *identity(cfg), *expected,
                                                  *(["machine"] if op in DESTINATION else [])})
     require(all(type(req[k]) is type(v) and req[k] == v for k, v in identity(cfg).items()), "identity_mismatch")

@@ -238,14 +238,26 @@ func (e *Engine) evidence(s *State, r EvidenceReview, resource string, commit bo
 	if now.Before(o.Created) {
 		return EvidenceReview{}, ErrConflict
 	}
-	if r.Kind == "released" {
-		if o.Stage != "cleanup_pending" || !idRE.MatchString(m.EnvironmentID) ||
-			r.ReleasedAt.Before(o.Created) || r.ReleasedAt.After(now) {
+	if r.Kind == "released" && (o.Stage != "cleanup_pending" || r.ReleasedAt.After(now)) {
+		return EvidenceReview{}, ErrConflict
+	}
+	if r.Kind == "released" && r.ReleasedAt.Before(o.Created) {
+		// Name the time only when nothing else stands in the way. Any other
+		// obstacle keeps the general conflict. Neither answer records anything.
+		if !idRE.MatchString(m.EnvironmentID) || s.busy(m.Name) || hasRelatedLink(s, m.Name) {
 			return EvidenceReview{}, ErrConflict
 		}
-		if s.busy(m.Name) || hasRelatedLink(s, m.Name) {
-			return EvidenceReview{}, ErrBusy
-		}
+		return EvidenceReview{}, ErrEarlyRelease
+	}
+	// The statement names this exact resource, so this is not a swapped
+	// document. It still cannot release anything without the environment. A
+	// bill would bind the archive to a reference that lacks it, and the identity
+	// could then never be completed. Bills recorded earlier returned above.
+	if o.Stage == "cleanup_pending" && !idRE.MatchString(m.EnvironmentID) {
+		return EvidenceReview{}, ErrIdentity
+	}
+	if r.Kind == "released" && (s.busy(m.Name) || hasRelatedLink(s, m.Name)) {
+		return EvidenceReview{}, ErrBusy
 	}
 	if !commit {
 		return r, nil

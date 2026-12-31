@@ -22,6 +22,9 @@ type Machine struct {
 	System      string `json:"system"`
 	Use         string `json:"use"`
 	SSH         string `json:"ssh"`
+	// Parsed only from a Fleet-owned definition. Legacy records can have
+	// arbitrary extensions, and the worker's machine report stays unchanged.
+	TransferSSH string `json:"-"`
 	T3          struct {
 		Host string `json:"host"`
 		Port int    `json:"port,omitempty"`

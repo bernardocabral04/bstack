@@ -95,7 +95,11 @@ func TestCloudPoolTurnCLI(t *testing.T) {
 	if err != nil || strings.Join(strings.Fields(string(calls)), " ") != "preflight create bootstrap verify destroy" {
 		t.Fatal(string(calls), err)
 	}
-	if r := command(t, 0, "job", "status", "ticket"); r.Status != "succeeded" {
+	r := command(t, 0, "job", "status", "ticket")
+	job, ok := r.Data.(map[string]any)
+	receipt, _ := job["receiptId"].(string)
+	if !ok || r.Status != "succeeded" || job["status"] != "succeeded" || job["reason"] != "task_verified" ||
+		job["requestId"] != "ticket" || receipt == "" || job["job"] != nil || job["exitCode"] != nil {
 		t.Fatal(r)
 	}
 }

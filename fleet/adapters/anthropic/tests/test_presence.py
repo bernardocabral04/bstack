@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from support import make_home, load, request
 from fleet_anthropic import claude, guest, journal, presence, protocol, work
-from fleet_anthropic.actions import Adapter
+from anthropic_double import Adapter
 
 
 class Presence(unittest.IsolatedAsyncioTestCase):

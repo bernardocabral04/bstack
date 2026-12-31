@@ -11,7 +11,8 @@ import re
 import time
 
 import controller
-from migrate_worker import UNCERTAIN, hold, write
+from migrate_worker import FORMATS, UNCERTAIN, hold, write
+from thread_state import FORMAT, TRANSFER_FORMAT
 from vault import Refused, config, decode, digest, encode, identity, private, require
 
 NAME = re.compile("[a-z0-9][a-z0-9-]{0,62}")  # The same names as the Go broker.
@@ -21,7 +22,7 @@ CHANNEL = 300
 # The machine is not suitable and nothing was done on it. Any other refusal waits for the operator.
 INELIGIBLE = {"destination_exists", "machine_mismatch", "t3_unavailable", "t3_version_mismatch",
               "provider_mismatch", "provider_settings_changed", "provider_disabled", "provider_not_ready",
-              "automatic_resume_enabled"}
+              "automatic_resume_enabled", "thread_format_unsupported"}
 
 
 def number(doc, key, low, high, default=None):
@@ -74,8 +75,16 @@ class Migration:
         if os.path.lexists(self.path):
             self.log = decode(private(self.path).read_bytes())
             require(self.log["binding"] == binding, "policy_changed")
-            if "origin" not in self.log and self.log["phase"] in ("reserve", "prepare", "release", "seal", "commit"):
-                self.log["phase"] = "inspect"  # An older journal. Nothing was claimed, so ask who the source is.
+            if self.log["phase"] in ("reserve", "prepare", "release", "seal", "commit"):
+                if "origin" not in self.log:
+                    self.log["phase"] = "inspect"  # No claim yet. Ask who the source is.
+                elif "seal" in self.log:
+                    # The old inspect format did not prove what the source eventually sealed.
+                    self.log["threadFormat"] = self.log.get("sealedFormat")
+                elif "threadFormat" not in self.log:
+                    # Older journals can assume v1 only after inspecting a live source.
+                    live = not self.log["abrupt"] and self.log.get("provider") is not None
+                    self.log["threadFormat"] = FORMAT if live else None
             require(cfg.get("sourceMachine") in (None, self.log.get("origin", cfg.get("sourceMachine"))),
                     "source_mismatch")
         else:
@@ -119,7 +128,8 @@ class Migration:
         else:
             extra["machine"] = self.log["machine"]["name"]
         reply = controller.remote(self.cfg[role], dict(who, version=1, op=op, **extra), None, CHANNEL)
-        require(reply.get("version") == 1 and all(reply.get(k) == v for k, v in who.items()), "identity_mismatch")
+        require(reply.get("version") == 1 and all(type(reply.get(k)) is type(v) and reply[k] == v
+                                                  for k, v in who.items()), "identity_mismatch")
         if role == "destination":
             require(reply.get("machine") == self.log["machine"], "machine_mismatch")
         else:
@@ -168,7 +178,10 @@ class Migration:
         head = self.head()
         try:
             seen = self.ask("source", "inspect")
-            self.log.update(origin=seen["machine"], provider=seen["provider"], t3Version=seen["t3Version"])
+            kind = seen.get("threadFormat", FORMAT)
+            require(kind in FORMATS, "thread_format_mismatch")
+            self.log.update(origin=seen["machine"], provider=seen["provider"], t3Version=seen["t3Version"],
+                            threadFormat=kind)
         except Refused as why:
             if str(why) != "transport_uncertain":
                 raise
@@ -177,7 +190,7 @@ class Migration:
             # It cannot say who it is, and it may be on the broker's list. Only the operator knows.
             require("sourceMachine" in self.cfg, "source_undeclared")
             self.log.update(origin=self.cfg["sourceMachine"], abrupt=not head["sealed"], provider=None,
-                            t3Version=None)
+                            t3Version=None, threadFormat=None)
         return "reserve"
 
     def do_reserve(self):
@@ -194,6 +207,7 @@ class Migration:
                 limits=dict(machines=1, creates=rules["maxCreates"], costCents=rules["maxCostCents"],
                             leaseSeconds=rules["leaseSeconds"]))
             self.log.pop("machine", None)
+            self.log.pop("threadFormats", None)  # A previous reservation cannot vouch for the next reader.
             self.save()
         limit = time.monotonic() + rules.get("waitSeconds", 600)
         reply = self.broker("acquire")
@@ -214,7 +228,24 @@ class Migration:
             return self.give_up("destination_is_source", exclude=True)
         return "prepare"
 
-    def do_prepare(self):
+    def compatible(self, formats):
+        # If the source is gone, leave the conversation in the vault and require a reader of both.
+        kind = self.log["threadFormat"]
+        return (type(formats) is list and all(type(f) is str for f in formats)
+                and (kind in formats if kind else all(f in formats for f in FORMATS)))
+
+    def prepare_reader(self):
+        reply = self.ask("destination", "prepare", provider=self.log["provider"], t3Version=self.log["t3Version"])
+        formats = reply.get("threadFormats", [FORMAT])
+        require(type(formats) is list and all(type(f) is str for f in formats)
+                and any(f in formats for f in FORMATS), "thread_format_unsupported")
+        self.log["threadFormats"] = [f for f in FORMATS if f in formats]
+        if "seal" in self.log and self.log["threadFormat"] is None:
+            # Decide whether to verify the exact seal using only this reader's current capabilities.
+            self.log["threadFormat"] = self.log["sealedFormat"] = self.confirm_format(self.log["seal"])
+        require(self.compatible(formats), "thread_format_unsupported")
+
+    def do_prepare(self, *, resuming_commit=False):
         # A machine may die right after it was reserved. Its silence proves nothing. The end of the
         # reservation, in the broker's own words, does: it was never told to restore, so another may be.
         lease = self.broker("status")
@@ -223,11 +254,14 @@ class Migration:
         require(lease["state"] in ("held", "committed") and lease.get("machine") == self.log["machine"],
                 "invalid_reservation")
         try:
-            self.ask("destination", "prepare", provider=self.log["provider"], t3Version=self.log["t3Version"])
+            self.prepare_reader()
         except Refused as why:
-            if str(why) not in INELIGIBLE:
+            if str(why) not in INELIGIBLE or (resuming_commit and lease["state"] == "committed"):
                 raise
+            require(lease["state"] != "committed", "reservation_committed")
             return self.give_up(str(why), exclude=True)
+        if resuming_commit:
+            return "restore" if lease["state"] == "committed" else "commit"
         return "seal"
 
     def do_release(self):
@@ -241,16 +275,34 @@ class Migration:
         require(self.log["attempt"] < self.rules["maxAttempts"], "reservation_exhausted")
         self.log["attempt"] += 1
 
+    def confirm_format(self, receipt):
+        """Only a read of this exact seal can narrow the required formats after a lost reply."""
+        if self.log["abrupt"] or self.log.get("threadFormats") == list(FORMATS):
+            return None
+        try:
+            saved = self.ask("source", "inspect", **receipt)
+        except Refused as why:
+            if str(why) in ("transport_uncertain", "receiver_uncertain", "invalid_request"):
+                return None  # Older workers cannot inspect a specific receipt.
+            raise
+        if (saved.get("state") == "sealed" and saved.get("threadFormat") in FORMATS
+                and all(type(saved.get(k)) is type(v) and saved[k] == v for k, v in receipt.items())):
+            return saved["threadFormat"]
+        return None
+
     def do_seal(self):
+        kind = self.log["threadFormat"]
+        if kind is None and "threadFormats" not in self.log:
+            return self.do_prepare()  # Confirm the existing reader after upgrading an older journal.
         lease = self.broker("status")
         if lease["state"] != "committed" and (lease["state"] != "held" or not self.bounded(lease)
                                               or lease["expiresAt"] < time.time() + MARGIN):
             return self.give_up("reservation_expired")
         require(lease["machine"] == self.log["machine"], "machine_mismatch")
         reply = lost = None
-        if not self.log["abrupt"]:
+        if not self.log["abrupt"] and kind is not None and "seal" not in self.log:
             try:
-                reply = self.ask("source", "seal")
+                reply = self.ask("source", "seal", **({"threadFormat": kind} if kind == TRANSFER_FORMAT else {}))
             except Refused as why:
                 lost = str(why)
                 if lost not in ("transport_uncertain", "receiver_uncertain"):
@@ -261,11 +313,23 @@ class Migration:
         else:
             require(head["sealed"], "checkpoint_changed")
         self.log["abrupt"] = not head["sealed"]
-        self.log["seal"] = dict(sequence=head["sequence"], sha256=head["sha256"])
-        require(reply is None or all(reply[k] == v for k, v in self.log["seal"].items()), "checkpoint_changed")
+        receipt = dict(sequence=head["sequence"], sha256=head["sha256"])
+        require(self.log.get("seal", receipt) == receipt, "checkpoint_changed")
+        if reply is not None:
+            require(all(type(reply.get(k)) is type(v) and reply[k] == v for k, v in receipt.items()),
+                    "checkpoint_changed")
+        elif "sealedFormat" not in self.log:
+            kind = self.confirm_format(receipt)
+        self.log.update(seal=receipt, threadFormat=kind, sealedFormat=kind)
+        if not self.compatible(self.log.get("threadFormats", [FORMAT])):
+            require(lease["state"] != "committed", "reservation_committed")
+            return self.give_up("thread_format_unsupported", exclude=True)
         return "commit"
 
     def do_commit(self):
+        if "sealedFormat" not in self.log or "threadFormats" not in self.log:
+            # A previous build may already have committed. Ask the broker before contacting its machine.
+            return self.do_prepare(resuming_commit=True)
         reply = self.broker("commit")
         if reply["state"] == "released":
             return self.give_up("reservation_expired")

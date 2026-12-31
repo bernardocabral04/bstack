@@ -1,0 +1,35 @@
+#!/usr/bin/env -S python3 -IB
+"""One opt-in Codex task action. No resident service or inherited browser."""
+import os
+import sys
+
+os.umask(0o077)
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.realpath(p) != HERE]
+
+from importlib import machinery, util  # noqa: E402
+
+
+class Approved(machinery.SourceFileLoader):
+    """Import only the sources that `fleet adapter digest` covers, never a cache or a neighbour."""
+
+    @classmethod
+    def find_spec(cls, name, path=None, target=None):
+        package, _, module = name.partition(".")
+        if package != "fleet_openai":
+            return None
+        file = os.path.join(HERE, package, (module or "__init__") + ".py")
+        if not os.path.isfile(file):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return util.spec_from_file_location(name, file, loader=cls(name, file))
+
+    def get_code(self, name):
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
+sys.meta_path.insert(0, Approved)
+
+from fleet_openai.ardia_controller import dispatch  # noqa: E402
+
+if __name__ == "__main__":
+    print(dispatch(sys.argv[1:], sys.stdin.buffer.read(65 * 1024)))

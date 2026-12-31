@@ -9,7 +9,7 @@ from support import load, make_home, request
 
 from fake_claude import CLOUD, FLEET, FakeClaude
 from fleet_anthropic import journal
-from fleet_anthropic.actions import Adapter
+from anthropic_double import Adapter
 from fleet_anthropic.protocol import parse_request
 from test_actions import LIMITS, Clock
 

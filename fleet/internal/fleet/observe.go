@@ -9,25 +9,35 @@ import (
 	"time"
 
 	"fleet/executor"
+	"fleet/internal/jsoncheck"
 )
 
 type Observation struct {
-	At          time.Time `json:"observedAt"`
-	Machine     string    `json:"machine"`
-	Host        string    `json:"host"`
-	Environment string    `json:"environment"`
-	Matches     bool      `json:"environment_matches"`
-	Cores       int       `json:"cores"`
-	Load        float64   `json:"load"`
-	RAM         float64   `json:"ram_gib"`
-	Available   float64   `json:"available_gib"`
-	Disk        float64   `json:"disk_free_gib"`
-	Jobs        int       `json:"heavy_jobs"`
-	Blockers    []string  `json:"blockers"`
-	Git         string    `json:"git,omitempty"`
-	Heavy       bool      `json:"heavy"`
-	Revision    string    `json:"agent_home,omitempty"`
+	At               time.Time `json:"observedAt"`
+	Machine          string    `json:"machine"`
+	Host             string    `json:"host"`
+	Environment      string    `json:"environment"`
+	Matches          bool      `json:"environment_matches"`
+	Cores            int       `json:"cores"`
+	Load             float64   `json:"load"`
+	RAM              float64   `json:"ram_gib"`
+	Available        float64   `json:"available_gib"`
+	Disk             float64   `json:"disk_free_gib"`
+	Jobs             int       `json:"heavy_jobs"`
+	Blockers         []string  `json:"blockers"`
+	Git              string    `json:"git,omitempty"`
+	Heavy            bool      `json:"heavy"`
+	Revision         string    `json:"agent_home,omitempty"`
+	PoolAdmission    int       `json:"pool_admission,omitempty"`
+	PoolVerification int       `json:"pool_verification,omitempty"`
+	PoolOutputDrain  int       `json:"pool_output_drain,omitempty"`
+	probeIssue       executor.ProbeIssue
+	probeTimeout     executor.ProbeTimeout
 }
+
+// Neither a worker nor a saved snapshot can supply these hints.
+func (o Observation) ProbeIssue() executor.ProbeIssue     { return o.probeIssue }
+func (o Observation) ProbeTimeout() executor.ProbeTimeout { return o.probeTimeout }
 
 // A missing measurement must not silently become zero load or zero running jobs.
 // Reject incomplete probes independently so an urgent local fallback can still work.
@@ -66,6 +76,13 @@ func output(timeout time.Duration, program string, args ...string) ([]byte, erro
 // A local measurement and an SSH measurement use the same worker protocol.
 // Never retry a failed request using a different transport.
 func (i Inventory) Inspect(home, name, source string) Observation {
+	return i.inspect(context.Background(), home, name, source)
+}
+
+func (i Inventory) inspect(ctx context.Context, home, name, source string) Observation {
+	if ctx.Err() != nil {
+		return Observation{}
+	}
 	start := time.Now().UTC()
 	inv, err := i.ExecutionInventory()
 	if err != nil || inv.Local == "" {
@@ -75,16 +92,27 @@ func (i Inventory) Inspect(home, name, source string) Observation {
 	if err != nil {
 		return Observation{}
 	}
-	e, err := executor.New(executor.Config{Home: home, Inventory: inv, RemoteWorker: worker})
+	cfg := executor.Config{Home: home, Inventory: inv, RemoteWorker: worker}
+	if ctx.Done() != nil {
+		cfg.Transport = executor.InspectionTransport(ctx, worker)
+	}
+	e, err := executor.New(cfg)
 	if err != nil {
 		return Observation{}
 	}
 	b, err := e.Call(name, "inspect", nil)
 	var o Observation
-	if err != nil || json.Unmarshal(b, &o) != nil {
-		return Observation{}
+	if err != nil || !jsoncheck.Unique(b) || json.Unmarshal(b, &o) != nil {
+		if name == inv.Local {
+			return Observation{}
+		}
+		issue, timeout := executor.ProbeFailure(err)
+		return Observation{Machine: name, probeIssue: issue, probeTimeout: timeout}
 	}
 	o.At = start
+	if name != inv.Local && i.Check(name, o, start) == "unconfirmed" {
+		return Observation{Machine: name, probeIssue: executor.WorkerReply}
+	}
 	return o
 }
 

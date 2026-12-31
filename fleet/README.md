@@ -1,6 +1,6 @@
 # Fleet
 
-O Fleet gere máquinas, distribui tarefas e monitoriza recursos. Esta pasta inclui a CLI, os adaptadores, o instalador e o serviço de métricas. Os relatórios históricos de laboratório continuam na origem.
+O Fleet gere máquinas, distribui tarefas e monitoriza recursos. Esta pasta do BStack é a origem da CLI, dos adaptadores, do instalador, da skill e do serviço de métricas. Usa a raiz `fleet/` para desenvolver, testar e preparar versões. Os inventários, as autorizações e os relatórios das instalações ficam fora deste repositório público.
 
 A partir desta pasta, com Go 1.23 ou posterior, compila e consulta a frota.
 
@@ -15,6 +15,14 @@ go build -o bin/fleet ./cmd/fleet
 - `list` distingue as máquinas de execução dos dispositivos físicos e assinala a origem reconhecida.
 - `inspect` verifica a identidade, mostra a idade da leitura e os bloqueios de recursos. Uma máquina ocupada pode ser inspecionada.
 - `route` recomenda `local`, `remote` ou `wait`. A escolha é feita em Go. Com o inventário ativo, a sonda de recursos corre no próprio Fleet. Ver [regras, JSON e testes de equivalência](docs/queries.md).
+
+## Verificar a instalação e os projetos
+
+`fleet version --json` identifica o executável instalado e os resumos do pacote. A publicação das fontes não altera a instalação. Para ativar uma versão segue o [guia de instalação](docs/install.md). As referências a instalações anteriores nos guias são históricas.
+
+- Consulta a [skill de operação](plugin/skills/manage/SKILL.md) para confirmar a admissão e acompanhar uma execução pelo recibo.
+- `fleet cloud-check status` consulta a política local de verificações de projetos. O envio de trabalho depende da autorização do operador em `~/.config/fleet/cloud-checks.json`. Mantém esse ficheiro privado.
+- Para ensaios offline usa os simuladores e os programas de teste dos adaptadores. Os lançadores de teste ficam fora dos pacotes de instalação.
 
 ## Experimentar a gestão
 
@@ -42,5 +50,8 @@ Os testes Go usam pastas temporárias privadas. O verificador precisa do Go 1.26
 ```sh
 (umask 077 && go test -timeout 25m ./...)
 python3 -B -m unittest discover -s monitoring/tests
+python3 -B -m unittest discover -s scripts/install
+python3 -B -m unittest discover -s adapters/openai/tests
+python3 -B -m unittest discover -s adapters/anthropic/tests
 python3 -B scripts/install/build_release.py check --committed
 ```

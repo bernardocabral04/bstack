@@ -81,13 +81,15 @@ type envelope struct {
 }
 
 type machine struct {
-	Generation int       `json:"generation"`
-	Provider   string    `json:"provider"`
-	Phase      string    `json:"phase"`
-	Reason     string    `json:"reason"`
-	Observed   time.Time `json:"observedAt"`
-	Cost       int       `json:"costCents"`
-	Managed    bool      `json:"managed"`
+	Generation     int       `json:"generation"`
+	Provider       string    `json:"provider"`
+	Phase          string    `json:"phase"`
+	Reason         string    `json:"reason"`
+	Observed       time.Time `json:"observedAt"`
+	Cost           int       `json:"costCents"`
+	Managed        bool      `json:"managed"`
+	ReleaseState   string    `json:"releaseState"`
+	ReleaseBlocker string    `json:"releaseBlocker"`
 }
 type job struct {
 	Name       string    `json:"name"`
@@ -128,14 +130,16 @@ type cloudData struct {
 	Budget    *int `json:"budgetCents"`
 	Reserved  *int `json:"reservedCents"`
 	Providers []struct {
-		Provider  string   `json:"provider"`
-		Mode      string   `json:"mode"`
-		Cost      *int     `json:"costCents"`
-		Limit     int      `json:"limit"`
-		Used      int      `json:"used"`
-		Uncertain int      `json:"uncertainOperations"`
-		Cleanup   int      `json:"cleanupPending"`
-		Obstacles []string `json:"obstacles"`
+		Provider           string   `json:"provider"`
+		Mode               string   `json:"mode"`
+		Cost               *int     `json:"costCents"`
+		Limit              int      `json:"limit"`
+		Used               int      `json:"used"`
+		Uncertain          int      `json:"uncertainOperations"`
+		Cleanup            int      `json:"cleanupPending"`
+		CleanupActive      *int     `json:"cleanupActive"`
+		ArchivedUnverified *int     `json:"archivedUnverified"`
+		Obstacles          []string `json:"obstacles"`
 	} `json:"providers"`
 }
 type daemonData struct {

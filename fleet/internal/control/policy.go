@@ -60,6 +60,34 @@ type Policy struct {
 }
 
 func Home(sim bool) (*Engine, error) {
+	e, err := homePolicy(sim)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.selectPair(); err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+// A caller may have waited for stdin or a writer. Check the effective
+// policy against the same snapshot used for admission, without opening
+// another SQLite reader. A change requires a new plan for the whole request.
+func (e *Engine) admissionPolicyCurrent(s *State) bool {
+	if !e.livePolicy {
+		return true
+	}
+	current, err := homePolicy(false)
+	if err != nil || current.Path != e.Path {
+		return false
+	}
+	current.selectRecordedPair(s.Mirror)
+	return hash(current.Policy) == hash(e.Policy)
+}
+
+// Read the file and local driver pins without opening the management store.
+// Resolving a replacement replica pair requires a separate database read.
+func homePolicy(sim bool) (*Engine, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
 		return nil, ErrPolicy
@@ -108,9 +136,6 @@ func Home(sim bool) (*Engine, error) {
 	if e.Policy.Protection != nil && !e.Policy.Protection.valid(e.Policy.Replica, e.Policy.Manager) {
 		return nil, ErrPolicy
 	}
-	if err := e.selectPair(); err != nil {
-		return nil, err
-	}
 	return e, nil
 }
 
@@ -132,8 +157,36 @@ func Simulation() Policy {
 	return Policy{Version: 1, Revision: "simulation", Providers: map[string]Driver{"local": d, "ssh": d, "anthropic": d, "openai": d}, Mesh: d}
 }
 
+// strayPython reports importable code at path, or anywhere below it. Python
+// cannot import a name with a leading dot. The official launchers compile their
+// own sources, so bytecode in __pycache__ is harmless, and never import tests.
+func strayPython(path string) bool {
+	name := filepath.Base(path)
+	if strings.HasPrefix(name, ".") || name == "__pycache__" || name == "tests" {
+		return false
+	}
+	for _, suffix := range []string{".py", ".pyc", ".so"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	if !st.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(path)
+	return err != nil || slices.ContainsFunc(entries, func(f os.DirEntry) bool {
+		return strayPython(filepath.Join(path, f.Name()))
+	})
+}
+
 // AdapterDigest includes the fixed probe and imported Python sources of the
-// bundled drivers. A standalone executable is hashed as a single file.
+// bundled drivers. A standalone executable is hashed as a single file. The
+// official cloud drivers are refused beside Python code that the digest does
+// not cover, or a lock file from which uv would choose their dependencies.
 func AdapterDigest(path string) (string, error) {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil || !filepath.IsAbs(path) || real != path {
@@ -146,9 +199,23 @@ func AdapterDigest(path string) (string, error) {
 		files = append(files, filepath.Join(dir, "fleet_compute.py"), filepath.Join(dir, "agent.py"))
 	case "fleet-host":
 		files = append(files, filepath.Join(dir, "fleet_host.py"), filepath.Join(dir, "probe.sh"))
-	case "fleet-openai", "fleet-anthropic", "fleet-openai-cli", "fleet-anthropic-cli":
-		name := strings.TrimSuffix(filepath.Base(path), "-cli")
+	case "fleet-openai", "fleet-anthropic", "fleet-openai-cli", "fleet-anthropic-cli", ardiaLauncher:
+		name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(path), "-cli"), "-ardia")
 		pkg := filepath.Join(dir, strings.ReplaceAll(name, "-", "_"))
+		if name == filepath.Base(path) { // Started by uv.
+			if _, err := os.Lstat(path + ".lock"); !os.IsNotExist(err) {
+				return "", ErrPolicy
+			}
+		}
+		beside, err := os.ReadDir(dir)
+		if err != nil {
+			return "", ErrPolicy
+		}
+		for _, f := range beside {
+			if other := filepath.Join(dir, f.Name()); other != pkg && strayPython(other) {
+				return "", ErrPolicy
+			}
+		}
 		entries, err := os.ReadDir(pkg)
 		if err != nil {
 			return "", ErrPolicy
@@ -156,6 +223,8 @@ func AdapterDigest(path string) (string, error) {
 		for _, f := range entries {
 			if strings.HasSuffix(f.Name(), ".py") {
 				files = append(files, filepath.Join(pkg, f.Name()))
+			} else if strayPython(filepath.Join(pkg, f.Name())) {
+				return "", ErrPolicy
 			}
 		}
 		if len(files) == 1 {
@@ -274,11 +343,24 @@ func (e *Engine) obstacles(p profile.Profile, provider string) ([]string, []stri
 	return bad, warn
 }
 func (e *Engine) plan(s *State, r Request) (Plan, error) {
+	p, err := e.planRequest(s, r)
+	if err == nil {
+		if reason := e.ownerRestriction(s, &Operation{Plan: p}); reason != "" {
+			p.Obstacles = append(p.Obstacles, reason)
+		}
+	}
+	return p, err
+}
+
+func (e *Engine) planRequest(s *State, r Request) (Plan, error) {
 	plan := Plan{Request: r, Obstacles: []string{}, Warnings: []string{}}
 	if !idRE.MatchString(r.ID) || !nameRE.MatchString(r.Name) || r.Generation < 0 {
 		return plan, ErrInput
 	}
 	if r.Fault != "" && (!e.Simulated || !slices.Contains([]string{"lost-reply", "auth", "failure", "identity", "offline", "stopped"}, r.Fault)) {
+		return plan, ErrInput
+	}
+	if r.Task != nil && (!r.Task.valid() || r.JobID == "" && r.Action == "create" || r.Action != "create" && r.Action != "destroy") {
 		return plan, ErrInput
 	}
 	m := s.Machines[r.Name]
@@ -385,7 +467,7 @@ func (e *Engine) plan(s *State, r Request) (Plan, error) {
 			return plan, nil
 		}
 	}
-	plan.Obstacles, plan.Warnings = e.obstacles(plan.Resolved, plan.Provider)
+	plan.Obstacles, plan.Warnings = e.admissionObstacles(plan.Resolved, plan.Provider, r.Action)
 	if r.Action == "recover" && plan.Provider == "openai" && !e.Simulated && !slices.Contains(e.Policy.Providers["openai"].Supports, "recover") {
 		plan.Obstacles = append(plan.Obstacles, "unsupported:recover")
 	}

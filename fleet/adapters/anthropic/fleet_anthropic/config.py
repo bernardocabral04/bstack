@@ -378,6 +378,11 @@ def load(environ=None, home=None):
         raw = json.loads(path.read_text())
     except (OSError, ValueError):
         blocked("config_invalid")
+    return parse(raw, home, environ)
+
+
+def parse(raw, home, environ):
+    """Validate a previously read configuration without reopening its pathname."""
     if not isinstance(raw, dict) or raw.get("version") != 1 or not set(raw) <= TOP_KEYS:
         blocked("config_invalid")
     targets = raw.get("targets")

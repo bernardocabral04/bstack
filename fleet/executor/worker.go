@@ -92,13 +92,25 @@ func (e *Executor) receive(req Request) (any, error) {
 		}
 		git, _ := output("git", "--version")
 		heavy, err := os.Stat(filepath.Join(e.home, ".local", "bin", "heavy"))
+		// The Agent Home compatibility worker cannot accept a native admission.
+		var nativeV1 int
+		if e.inv.Standalone {
+			nativeV1 = 1
+		}
 		return struct {
 			Status
-			Environment string `json:"environment"`
-			Matches     bool   `json:"environment_matches"`
-			Git         string `json:"git,omitempty"`
-			Heavy       bool   `json:"heavy"`
-		}{st, m.Environment, true, git, err == nil && heavy.Mode().IsRegular() && heavy.Mode()&0111 != 0}, nil
+			Environment  string `json:"environment"`
+			Matches      bool   `json:"environment_matches"`
+			Git          string `json:"git,omitempty"`
+			Heavy        bool   `json:"heavy"`
+			Admission    int    `json:"pool_admission,omitempty"`
+			Verification int    `json:"pool_verification,omitempty"`
+			OutputDrain  int    `json:"pool_output_drain,omitempty"`
+		}{
+			Status: st, Environment: m.Environment, Matches: true, Git: git,
+			Heavy:     err == nil && heavy.Mode().IsRegular() && heavy.Mode()&0111 != 0,
+			Admission: nativeV1, Verification: nativeV1, OutputDrain: nativeV1,
+		}, nil
 	case "status":
 		return e.Probe()
 	case "gc":

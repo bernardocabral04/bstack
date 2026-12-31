@@ -1,11 +1,18 @@
-"""Operator commands of the official route. Each prints one JSON object. None sends a message.
+"""Operator commands for Anthropic. Each prints one JSON object.
 
-check [TARGET]                 every condition of a create, with what is missing. Exit 0 when ready
+session-project                session-project-v1 on stdin. Reconcile or quarantine, new sends blocked
+session-evidence               read the recorded events of one session on stdin. Offline, never allows a send
+session-request                keep one cloud request to one send, from plan to evidence. JSON on stdin, never sends
+session-copy                   make a disposable copy of chosen files, or read back its one commit as a diff. Offline
+session-send                   check a recorded request on the page, on stdin. Sending needs an emitter, not supplied here
+cloud-check status|run|finish  run an authorised project check in a hosted session. See check_auto.py
+eligibility [TARGET]           diagnostic only. Never grants a turn or starts a cloud session
+check [TARGET]                 creation gate, currently blocked. Use eligibility for read-only diagnostics
 receive [TARGET]               run the receiver in the foreground, for own runners or for `delivery`
 runner-kit FOLDER URL          write the runner's hooks into a new folder. Installs nothing
 evidence NAME GENERATION       what is proven about the closing of a machine, from local records
 orchestrator-kit FOLDER [TARGET]  write the spawn-runner hook into a new folder. Starts nothing
-handoff NAME GENERATION CHECKOUT [TARGET]  the command with which a person creates a hosted session, once
+handoff NAME GENERATION CHECKOUT [TARGET]  the production adapter refuses to generate a new prompt
 adopt NAME GENERATION [SESSION]  tie that session, or one found after a lost answer. `create` then only binds it
 reply NAME GENERATION          store the FLEET_ lines of a hosted session, copied by a person to stdin
 machines [TARGET]              the containers that exist now. Exit 0 when none is left over
@@ -21,7 +28,13 @@ import shlex
 import sys
 import urllib.parse
 
+from . import turns
 from . import claude_code, config, delivery, handoff, hosting, journal, receiver
+from .session_copy import command as session_copy
+from .session_evidence import command as session_evidence
+from .session_projects import command as session_project
+from .session_requests import command as session_request
+from .session_send import command as session_send
 from .protocol import NAME, Stop, blocked, failed
 
 HOOKS = {"UserPromptSubmit": 10, "PermissionRequest": 10, "Stop": 30, "StopFailure": 30}
@@ -35,9 +48,10 @@ def _target(args):
     return cfg, target.cli
 
 
-def check(args):
+def check(args, *, emitter=None):
     cfg, cli = _target(args)
-    checks, days = claude_code.Remote(cli, cfg.stateDir).survey()
+    turns.require(emitter)
+    checks, days = claude_code.Remote(cli, cfg.stateDir, emitter=emitter).survey()
     # A send works without the receiver and the runner checks, so they are reported and not required.
     create = "own_environment" if cli.create else "routine" if cli.routine else "person"
     ready = create != "person" and all(v in ("ok", "not_configured") for v in checks.values())
@@ -89,9 +103,9 @@ def _machine(args):
     return args[0], args[1]
 
 
-def hand_over(args):
+def hand_over(args, *, emitter=None):
     name, number = _machine(args)
-    return handoff.prepare(config.load(), args[3] if len(args) > 3 else "", name, int(number), args[2])
+    return handoff.prepare(config.load(), args[3] if len(args) > 3 else "", name, int(number), args[2], emitter=emitter)
 
 
 def adopt(args):
@@ -196,13 +210,21 @@ def spawn(args):
     return 0
 
 
-COMMANDS = {"check": (check, 0, 1), "receive": (receive, 0, 1), "runner-kit": (runner_kit, 2, 2),
+COMMANDS = {"session-project": (session_project, 0, 0), "session-evidence": (session_evidence, 0, 0), "session-request": (session_request, 0, 0), "session-send": (session_send, 0, 0), "session-copy": (session_copy, 0, 0), "check": (check, 0, 1), "receive": (receive, 0, 1), "runner-kit": (runner_kit, 2, 2),
             "evidence": (evidence, 2, 2), "handoff": (hand_over, 3, 4),
             "adopt": (adopt, 2, 3), "reply": (reply, 2, 2), "orchestrator-kit": (orchestrator_kit, 1, 2),
             "machines": (machines, 0, 1), "cancel": (cancel, 1, 2)}
 
 
 def run(args):
+    if args[0] == "eligibility":
+        from . import eligibility
+        code, result = eligibility.run(args[1:])
+        print(json.dumps(result, separators=(",", ":")))
+        return code
+    if args[0] == "cloud-check":
+        from . import check_auto
+        return check_auto.main(args[1:])
     if args[0] == "machine-spawn" and len(args) == 2:
         return spawn(args[1:])
     command, low, high = COMMANDS.get(args[0], (None, 0, 0))

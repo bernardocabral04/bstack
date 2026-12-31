@@ -252,6 +252,9 @@ class Hosting:
                 "--memory", f"{spec.memoryMiB}m", "--cpus", str(spec.cpus),
                 "--env", SECRET, "--env", "FLEET_MACHINE=" + name, *self.network(), spec.image,
                 "claude", "self-hosted-runner", "--capacity", "1", "--drain-grace-sec", "0",
+                # Keep the image's workspace policy. Forcing trust off also drops project hooks
+                # and the repository's ban on Auto mode. Enforce the independent guard instead.
+                "--confine-repo-settings", "enforce", "--nested-model-access", "false",
                 "--release-idle-session-min", "0", "--exit-if-unused-min", str(UNUSED), "--kill-session-after-min", str(spec.maxMinutes),
                 "--hooks-dir", HOOKS, "--health-port", "0", "--client-label", name]
 

@@ -41,6 +41,8 @@ def receipt(prompt, scenario):
     if "guest.py" in prompt:
         return f"FLEET_STATE {nonce} {BOOT} 1000 {ENV_ID} {KEY} 93 199 {tools}"
     line = f"FLEET_PREP {nonce} {BOOT} 1000 t3=1 env={ENV_ID} tools={tools}"
+    if "FLEET_STARTUP" in prompt:
+        line += " startup=120,260"
     task = re.search(r"'(fleet git-roundtrip-v1 nonce=[^']*)'", prompt)
     if task:
         raw = task[1].encode() + b"\n"

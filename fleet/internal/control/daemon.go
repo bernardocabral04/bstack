@@ -6,7 +6,13 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"fleet/internal/store"
 )
+
+// Cover a six-machine reserve without scaling the optional work with the
+// size of the inventory. All other receipts still get the normal first read.
+const promotedProjectLimit = 6
 
 // Only daemon observations can expire. Never infer ownership from a request
 // ID: even a user-supplied "probe-..." has a durable idempotency guarantee.
@@ -72,12 +78,23 @@ func (e *Engine) Tick(ctx context.Context, owner string) error {
 	// Recover prior admissions before unrelated pending operations can
 	// stall the queue. The promoted scheduler must not rely on the previous
 	// host's wall clock or need the original command to query a receipt.
+	var follow []Job
+	var due time.Time
 	if e.leader != nil {
 		for _, id := range slices.Sorted(maps.Keys(s.Jobs)) {
 			j := s.Jobs[id]
 			if j.active() && j.ReceiptID != "" && j.CheckedEpoch != e.leader.Epoch {
-				if _, err := e.QueryJob(ctx, "status", id); err != nil {
+				r, err := e.QueryJob(ctx, "status", id)
+				if err != nil {
 					return err
+				}
+				// CheckedEpoch consumes the opportunity even if this pass
+				// is interrupted. Allow each selected receipt a full second
+				// to settle without adding one wait per job.
+				if len(follow) < promotedProjectLimit && s.Leadership.Role == "standby" && e.followProject(j, r) {
+					j.JobReply, j.CheckedEpoch = r, e.leader.Epoch
+					follow = append(follow, j)
+					due = time.Now().Add(time.Second)
 				}
 			}
 		}
@@ -103,6 +120,9 @@ func (e *Engine) Tick(ctx context.Context, owner string) error {
 	s, err = e.Read()
 	if err != nil {
 		return err
+	}
+	for i := range follow {
+		follow[i].Updated = s.Jobs[follow[i].ID].Updated
 	}
 	head := s.warmHead()
 	for _, id := range slices.Sorted(maps.Keys(s.Jobs)) {
@@ -187,8 +207,128 @@ func (e *Engine) Tick(ctx context.Context, owner string) error {
 	if err := e.releasePass(ctx); err != nil {
 		return err
 	}
-	return e.resumeTurn(ctx)
+	if err := e.resumeTurn(ctx); err != nil || len(follow) == 0 {
+		return err
+	}
+	return e.confirmPromotedProjects(ctx, follow, due)
 }
+
+func (e *Engine) followProject(j Job, r JobReply) bool {
+	w := e.Policy.Workloads
+	// A lost submit reply can leave an accepted command marked uncertain.
+	// Only the mandatory observation of that exact receipt can establish
+	// that it is running. The optional pass can never submit the command.
+	awaitingReply := j.Status == "uncertain" && j.ExitCode == nil &&
+		(j.Reason == "unconfirmed_job" || j.Reason == "submission_pending")
+	// A publishing source must finish its two-store commit. It cannot safely
+	// abandon an optional write on the local observation deadline.
+	return !e.Simulated && !e.source() && e.Policy.Protection == nil && j.ReceiptID != "" &&
+		j.Mode == "compute" && j.ProjectSource != "" && j.ProjectRevocation == "" &&
+		j.Authority == "" && w.Authority == nil && w.Recovery == nil && w.Compute.projects() &&
+		!e.unconfirmedTurnDriver(w.Compute) && w.granted(j) && (j.Status == "running" || awaitingReply) &&
+		r.JobIdentity == j.JobIdentity && r.Status == "running" && r.ExitCode == nil && (r.Reason == "" || r.Reason == "running")
+}
+
+// Wait once, outside the writer transaction and after normal queue work.
+// Serial reads share a deadline. An exhausted budget is not a failed tick.
+func (e *Engine) confirmPromotedProjects(ctx context.Context, jobs []Job, due time.Time) error {
+	if left := time.Until(due); left > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(left):
+		}
+	}
+	quick, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for _, j := range jobs {
+		if quick.Err() != nil {
+			return ctx.Err()
+		}
+		if err := e.confirmPromotedProject(quick, j); err != nil {
+			// A missed lock or an expired pre-write observation can wait
+			// for the regular pass. Never suppress an uncertain commit.
+			if err == store.ErrBusy || err == quick.Err() {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// Each read needs its own approval and leadership check. An inconclusive
+// reply must leave this job's original observation time unchanged.
+func (e *Engine) confirmPromotedProject(ctx context.Context, expected Job) error {
+	if !e.followProject(expected, expected.JobReply) {
+		return ErrPolicy
+	}
+	// Avoid opening a second SQLite transaction when rechecking the file
+	// under the writer lock. A new protection policy must fail comparison.
+	policy := *e
+	if policy.reload == nil {
+		policy.reload = func() (*Engine, error) { return homePolicy(false) }
+	}
+	stillApproved := func() bool {
+		current, err := policy.currentManager()
+		return err == nil && current.Path == e.Path && !current.Simulated &&
+			hash(current.Policy) == hash(e.Policy) && current.jobAllowed(expected)
+	}
+	if !stillApproved() {
+		return ErrPolicy
+	}
+	s, err := e.readLocal(ctx)
+	if err != nil {
+		return err
+	}
+	if e.leader == nil || !e.leader.matches(s) || s.Leadership.Role != "standby" {
+		return ErrConflict
+	}
+	if s.Jobs[expected.ID] != expected {
+		return nil
+	}
+	// The SQLite read may have waited for a writer. Re-read the approval
+	// before contacting the adapter, even when the job has not changed.
+	if !stillApproved() {
+		return ErrPolicy
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Use only the freshly approved compute driver, without any alternative
+	// dispatch, cloud lookup or recovery path.
+	r := callJob(ctx, expected, jobRequest{JobIdentity: expected.JobIdentity, Action: "status"}, e.Policy.Workloads.Compute.Path)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.Status != "succeeded" && r.Status != "failed" {
+		return nil
+	}
+	if !stillApproved() {
+		return ErrPolicy
+	}
+	record := func(s *State) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.Leadership.Role != "standby" {
+			return ErrConflict
+		}
+		// A client may have revoked or reconciled the job during the read.
+		if s.Jobs[expected.ID] == expected {
+			if !stillApproved() {
+				return ErrPolicy
+			}
+			expected.JobReply, expected.Updated = r, e.now()
+			s.Jobs[expected.ID] = expected
+		}
+		return nil
+	}
+	// In rollback-journal mode a reader can block COMMIT even after BEGIN
+	// IMMEDIATE. Wait for those readers before the final policy check.
+	return store.UpdateExclusiveContext(ctx, e.Path, e.mutation(record, false, false))
+}
+
 func (e *Engine) Daemon(ctx context.Context, once bool) error {
 	if e.Policy.Manager != nil {
 		if err := e.settle(); err != nil {

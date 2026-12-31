@@ -35,10 +35,10 @@ var turnNonce = regexp.MustCompile("^[0-9a-f]{32}$")
 func (p *CloudPool) turn() bool { return p.Provision == "openai" }
 
 // turnOperation recognises the creation of a pool turn. Its only task is
-// fixed, so the operation alone determines the expected binding.
+// fixed by the request, so the operation alone determines the expected binding.
 func turnOperation(o *Operation) bool {
 	return o != nil && o.Action == "create" && o.Provider == "openai" && o.JobID != "" && o.ID == provisionID(o.JobID) &&
-		o.JobIntent == cloudBinding(cloudIntent(o.Request.Profile, o.Name, []string{firstTask}))
+		o.JobIntent == cloudBinding(cloudIntent(o.Request.Profile, o.Name, o.turnTask()))
 }
 
 // turnObstacles are known before a turn is spent. The operator declares the
@@ -71,6 +71,11 @@ func (e *Engine) turnAllowed(s *State, j Job) bool {
 		return true
 	}
 	p, d, m := e.Policy.CloudPool, e.Policy.Providers["openai"], s.Machines[j.Name]
+	original := s.Operations[provisionID(j.ID)]
+	if original == nil || original.ArdiaPolicy != e.ownerPolicy() || original.ArdiaPolicy != "" && e.ownerObstacle(original.Resolved) != "" ||
+		e.revisionObstacle(original) != "" {
+		return false
+	}
 	return p != nil && p.turn() && p.Profile == j.Profile && p.approves(j) && cloudOwner(s, j) &&
 		d.Mode == "automatic" && d.Limit > 0 && slices.Contains(d.Supports, firstTask) && d.SHA == j.Adapter && pinned(d) &&
 		m != nil && m.Managed && m.Provider == "openai" && jobIdentity(m, j.ID) == bare(j.JobIdentity) &&
@@ -82,10 +87,25 @@ func bare(i JobIdentity) JobIdentity {
 	return i
 }
 
+// ResumeRevisionCheck allows a client to request another verification of a
+// previously submitted task. Identity conflicts require separate reconciliation.
+func (o *Operation) ResumeRevisionCheck() bool {
+	return o.Task != nil && o.Status == "uncertain" && o.Stage == "verify" && o.Pending != nil &&
+		o.Pending.Action == "verify" && o.Pending.Source == nil && !identityConflict(o)
+}
+
 // turnWaiting reports a turn whose answer is not visible yet. For this
 // adapter, resuming these stages only reads the original task again.
 func turnWaiting(o *Operation) bool {
-	return turnOperation(o) && o.Status == "blocked" && o.Pending == nil && (o.Stage == "bootstrap" || o.Stage == "verify") &&
+	if !turnOperation(o) {
+		return false
+	}
+	// A revision keeps its verification intent until the second frame
+	// can be read. Only this known, transient outcome is auto-resumable.
+	if o.ResumeRevisionCheck() {
+		return o.Reason == "result_not_visible" && o.Pending.ID == stepID(o, "verify")
+	}
+	return o.Status == "blocked" && o.Pending == nil && (o.Stage == "bootstrap" || o.Stage == "verify") &&
 		(o.Reason == "turn_running" || o.Reason == "result_not_visible")
 }
 
@@ -100,6 +120,9 @@ func turnDue(o *Operation) time.Time {
 // would replace the reason that marks the turn as waiting, so a policy
 // restored later could no longer resume it.
 func (e *Engine) turnResumable(s *State, op *Operation) bool {
+	if ardiaWaiting(op) {
+		return !e.now().Before(turnDue(op)) && e.ardiaApproved(s, op, op.Pending)
+	}
 	if !turnWaiting(op) || e.now().Before(turnDue(op)) {
 		return false
 	}
@@ -110,7 +133,7 @@ func (e *Engine) turnResumable(s *State, op *Operation) bool {
 		return false
 	}
 	bad, _ := e.obstacles(op.Resolved, op.Provider)
-	if len(bad) > 0 || len(e.turnObstacles(op.Resolved)) > 0 {
+	if len(bad) > 0 || len(e.turnObstacles(op.Resolved)) > 0 || e.revisionObstacle(op) != "" {
 		return false
 	}
 	if e.Simulated {
@@ -149,7 +172,7 @@ func (e *Engine) resumeTurn(ctx context.Context) error {
 		return nil
 	}
 	// A client may have moved the operation meanwhile. Only a turn that still
-	// waits enters the queue, never an uncertain or otherwise blocked one.
+	// waits or has an explicitly bound terminal inspection enters the queue.
 	queued := false
 	err = worker.update(func(s *State) error {
 		queued = worker.turnResumable(s, s.Operations[id])
@@ -180,12 +203,26 @@ func waitForTurn(ctx context.Context, until time.Time) bool {
 // turnRecord is the part of the adapter's private journal that proves the
 // first task. The adapter writes it before and after each effect.
 type turnRecord struct {
+	// Check repeats the exact request of a revision check, and Script names
+	// the body announced to its task. A round trip has neither.
+	Check  *TaskCall `json:"task"`
+	Script string    `json:"scriptSha256"`
+
+	Transport    string `json:"transport"`
+	ConfigPin    string `json:"ardiaConfigSha256"`
+	BeforeSend   string `json:"beforeSend"`
+	RefusalProof string `json:"refusalProof"`
+	Args         struct {
+		Port int `json:"port"`
+	} `json:"args"`
 	ID           string `json:"requestId"`
 	Name         string `json:"name"`
 	Generation   int    `json:"generation"`
 	Nonce        string `json:"nonce"`
 	Phase        string `json:"phase"`
 	External     string `json:"externalId"`
+	Archive      string `json:"archive"`
+	ArchiveProof string `json:"archiveProof"`
 	Task         string `json:"firstTask"`
 	Account      string `json:"accountRef"`
 	Project      string `json:"projectRef"`
@@ -203,14 +240,25 @@ type turnRecord struct {
 		Tools       map[string]bool `json:"tools"`
 		Window      []int64         `json:"window"`
 		Task        *struct {
-			ID   string `json:"id"`
-			Blob string `json:"blob"`
+			ID    string `json:"id"`
+			Blob  string `json:"blob"`
+			State string `json:"state"`
+			Exit  *int   `json:"exitCode"`
+			Tree  string `json:"tree"`
 		} `json:"firstTask"`
 	} `json:"prep"`
 }
 
 // readTurn looks up the exact request sent by Go. It never searches by name.
 func readTurn(o *Operation) *turnRecord {
+	r := readTurnJournal(o)
+	if r == nil || r.Phase != "created" || (r.Transport == ardiaOwner) != (o.ArdiaPolicy != "") {
+		return nil
+	}
+	return r
+}
+
+func readTurnJournal(o *Operation) *turnRecord {
 	id := stepID(o, "create")
 	path := filepath.Join(os.Getenv("HOME"), ".local", "state", "fleet", "openai", "requests", id+".json")
 	st, err := os.Lstat(path)
@@ -218,10 +266,15 @@ func readTurn(o *Operation) *turnRecord {
 		st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || st.Size() > 256<<10 {
 		return nil
 	}
+	if o.ArdiaPolicy != "" {
+		if real, err := filepath.EvalSymlinks(path); err != nil || real != path || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return nil
+		}
+	}
 	raw, err := os.ReadFile(path)
 	var r turnRecord
 	if err != nil || !jsoncheck.Unique(raw) || json.Unmarshal(raw, &r) != nil || r.ID != id ||
-		r.Name != o.Name || r.Generation != o.Generation || r.Phase != "created" || !turnNonce.MatchString(r.Nonce) {
+		r.Name != o.Name || r.Generation != o.Generation || !turnNonce.MatchString(r.Nonce) {
 		return nil
 	}
 	return &r
@@ -246,8 +299,19 @@ func turnPinned(supports []string, r *turnRecord) bool {
 		if want, ok := strings.CutPrefix(s, "project:"); ok && (r == nil || want == "" || want != r.Project) {
 			return false
 		}
+		if want, ok := strings.CutPrefix(s, ardiaConfigPin); ok && (r == nil || !journalHash.MatchString(want) || r.Transport != ardiaOwner || want != r.ConfigPin) {
+			return false
+		}
 	}
 	return true
+}
+
+// identified requires a finished turn and one identity across the coordinator,
+// the external task and the prepared terminal.
+func (r *turnRecord) identified(m *Machine) bool {
+	p := r.Prep
+	return p != nil && m.Phase == "task_verified" && m.EnvironmentID != "" && m.BootID != "" && r.External == m.ExternalID &&
+		p.Environment == m.EnvironmentID && p.Boot == m.BootID
 }
 
 // verdict requires the same identity in the coordinator and in the journal.
@@ -257,8 +321,7 @@ func (r *turnRecord) verdict(m *Machine) (status, reason string) {
 		return "uncertain", "first_task_unproven"
 	}
 	p := r.Prep
-	if p == nil || m.Phase != "task_verified" || m.EnvironmentID == "" || m.BootID == "" || r.External != m.ExternalID ||
-		p.Environment != m.EnvironmentID || p.Boot != m.BootID {
+	if !r.identified(m) {
 		return "uncertain", "identity_mismatch"
 	}
 	switch {
@@ -266,7 +329,7 @@ func (r *turnRecord) verdict(m *Machine) (status, reason string) {
 		return "uncertain", "tool_output_unconfirmed"
 	case r.Task == "" || p.Task == nil:
 		return "failed", "first_task_missing"
-	case r.Task != firstTask || p.Task.ID != firstTask || p.Task.Blob != r.blob():
+	case !r.runs(nil) || p.Task.ID != firstTask || p.Task.Blob != r.blob():
 		return "failed", "first_task_mismatch"
 	case p.UID <= 0 || !p.T3 || !p.Tools["git"]:
 		return "failed", "receipts_missing"
@@ -292,6 +355,11 @@ func (r *turnRecord) toolConfirmed() bool {
 func (r *turnRecord) identify(s *State, m *Machine) {
 	if r == nil || r.Prep == nil || m.EnvironmentID != "" || r.External != m.ExternalID ||
 		!idRE.MatchString(r.Prep.Environment) || !idRE.MatchString(r.Prep.Boot) {
+		return
+	}
+	// A bill recorded without the environment is bound to that identity.
+	// Changing it here would write a state that no manager can read.
+	if o := retirement(s, m); o != nil && o.Retirement != nil {
 		return
 	}
 	for _, other := range s.Machines {
@@ -329,7 +397,7 @@ func (e *Engine) settleTurn(id string) (*JobReply, error) {
 		if !turnOperation(op) || op.Status != "completed" && op.Status != "failed" {
 			return ErrConflict
 		}
-		intent := cloudIntent(op.Request.Profile, op.Name, []string{firstTask})
+		intent := cloudIntent(op.Request.Profile, op.Name, op.turnTask())
 		if old, ok := s.Jobs[id]; ok {
 			if old.Intent != intent {
 				return ErrConflict
@@ -346,7 +414,7 @@ func (e *Engine) settleTurn(id string) (*JobReply, error) {
 			r.identify(s, m)
 		} else if e.Simulated {
 			status, reason = "succeeded", "task_verified"
-		} else {
+		} else if op.Task == nil {
 			status, reason = r.verdict(m)
 		}
 		j := Job{JobReply: JobReply{JobIdentity: jobIdentity(m, id), Status: status, Reason: reason},
@@ -354,7 +422,10 @@ func (e *Engine) settleTurn(id string) (*JobReply, error) {
 		if !e.turnAllowed(s, j) {
 			return ErrPolicy
 		}
-		if status == "succeeded" && r != nil {
+		if op.Task != nil && op.Status == "completed" {
+			j.settleRevision(r, op.Task, m)
+			status = j.Status
+		} else if status == "succeeded" && r != nil {
 			// The turn reports no exit code. The digest names the evidence.
 			proof := []any{"turn-v1", j.JobIdentity, intent, j.Adapter, r.blob()}
 			if r.Account != "" || r.Project != "" {
@@ -414,7 +485,7 @@ func (e *Engine) reconcileTurns(ctx context.Context, s *State) (bool, error) {
 	return changed, nil
 }
 
-func (e *Engine) turnFinish(ctx context.Context, op *Operation) (any, error) {
+func (e *Engine) turnFinish(ctx context.Context, op *Operation, until time.Time) (any, error) {
 	j, err := e.settleTurn(op.JobID)
 	if err != nil {
 		return nil, err
@@ -425,7 +496,7 @@ func (e *Engine) turnFinish(ctx context.Context, op *Operation) (any, error) {
 	if j.Status == "uncertain" {
 		return CloudResult{Job: *j}, nil
 	}
-	return e.cloudFinish(ctx, *j, time.Time{})
+	return e.cloudFinish(ctx, *j, until)
 }
 
 // CancelTurn asks the adapter to interrupt the turn of this request. Only the

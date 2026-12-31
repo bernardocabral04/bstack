@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from fleet_openai import codex, config, profile as profiles, protocol  # noqa: E402
-from fleet_openai.adapter import Adapter, main  # noqa: E402
+from fleet_openai.adapter import Adapter as InstalledAdapter, main  # noqa: E402
 from fleet_openai.state import Journal  # noqa: E402
 
 UUID = "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -112,6 +112,48 @@ class FakeChrome:
         return [c[0] for c in self.calls]
 
 
+class FakeEmitter:
+    """Only these fixtures can reach the old send paths. Never invoke a real provider."""
+
+    @staticmethod
+    def client(codex):
+        executable = Path(codex["path"])
+        if (executable != Path.home().resolve() / "bin/codex" or executable.resolve() != executable
+                or not executable.is_file() or executable.stat().st_nlink != 1):
+            raise AssertionError("not a disposable client")
+        first, _, source = executable.read_bytes().partition(b"\n")
+        if (not first.startswith(b"#!") or not Path(first[2:].decode().removesuffix(" -I")).samefile(sys.executable)
+                or source != (HERE / "fake_codex.py").read_bytes()):
+            raise AssertionError("unapproved fixture")
+
+    def check(self, cfg, target, browser):
+        if target.get("client") and Path(cfg["codex"]["path"]).exists():
+            self.client(cfg["codex"])
+        if not target.get("client") or target.get("toolEnvironment"):
+            self.chrome = getattr(browser, "__self__", None)
+            if not isinstance(self.chrome, FakeChrome):
+                raise AssertionError("a fake page is required")
+
+    async def click(self, page, target, mark):
+        if page._call != self.chrome.call:
+            raise AssertionError("page changed")
+        mark()
+        await page.call("browser_click", target=target)
+
+    def launch(self, mark, base, limit, grace, command, **options):
+        self.client({"path": command[0]})
+        mark()
+        subprocess.Popen([sys.executable, "-IB", str(HERE / "supervise.py"), str(base),
+                          str(limit), str(grace), "--", *command], **options)
+
+
+class Adapter(InstalledAdapter):
+    """Tests opt in at construction time. Neither production launcher imports this file."""
+
+    def __init__(self, **options):
+        super().__init__(**options, emitter=FakeEmitter())
+
+
 class AdapterCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -131,7 +173,7 @@ class AdapterCase(unittest.TestCase):
 
     def line(self, env=ENV_ID, t3=1, tools="claude:1,codex:0,git:1"):
         nonce = self.journal.get("op-1")["nonce"]
-        return f"FLEET_PREP {nonce} {BOOT} 1000 t3={t3} env={env} tools={tools}"
+        return f"FLEET_PREP {nonce} {BOOT} 1000 t3={t3} env={env} tools={tools} startup=120,260"
 
     def created(self):
         out = self.run_req("create")
@@ -195,7 +237,9 @@ class CreateTests(AdapterCase):
     def test_prompt_contains_only_fixed_commands(self):
         self.created()
         self.assertIn("command -v", self.chrome.typed)
-        self.assertIn("--host 127.0.0.1 --port 18900", self.chrome.typed)
+        self.assertIn('"--host", "127.0.0.1",', self.chrome.typed)
+        self.assertIn('"--port", str(port)', self.chrome.typed)
+        self.assertIn('python3 -IB - "$t3" 18900 0', self.chrome.typed)
         self.assertNotIn("approved-executors", self.chrome.typed)
         self.assertNotIn("full-access", self.chrome.typed)
 
@@ -452,6 +496,8 @@ class LifecycleTests(AdapterCase):
         cfg["targets"]["dev"]["archiveTask"] = True
         self.adapter.load_config = lambda: cfg
         rec = self.journal.get("op-1")
+        req = protocol.parse(request("destroy", externalId=UUID, environmentId=ENV_ID))
+        rec["archiveProof"] = self.adapter.archive_proof(req, rec, cfg, cfg["targets"]["dev"])
         rec["archive"] = "sending"
         self.journal.put(rec)
         self.chrome.calls.clear()
@@ -543,7 +589,7 @@ class ProfileTests(unittest.TestCase):
         prof = profiles.normalize({"tools": {"git": "required"}})
         body = profiles.script(nonce="0"*32, name="demo", generation=1, port=19000,
                                t3_path="/usr/local/bin/t3", profile=prof, t3_version="0.1.16", sample=True)
-        self.assertIn("for i in {1..10}", body)
+        self.assertIn("for _ in range(10)", body)
         self.assertIn("window=$first-$last", body)
         self.assertIsNone(profiles.result(body, "0"*32, prof))
         receipt = (f"FLEET_PREP {'0'*32} {BOOT} 1000 t3=1 env={ENV_ID} tools=git:1"

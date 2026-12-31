@@ -128,8 +128,9 @@ func TestRunOnHeavyMachineUsesHeavy(t *testing.T) {
 	heavy := filepath.Join(e.home, ".local", "bin", "heavy")
 	// Only slots are blocked, and a suite may queue.
 	code, _, errOut := runCLI(e, "", "--suite", "--runtime-seconds=90", "--", "make", "test")
-	want := []string{heavy, heavy, "-L", "-q", "-t", "90s", "--", "make", "test"}
-	if code != 1 || !slices.Equal(got, want) || errOut != "fim do teste\n" {
+	want := []string{heavy, heavy, "-L", "-q", "-t", "90s", "--", "/bin/sh", "-c"}
+	if code != 1 || len(got) <= len(want)+2 || !slices.Equal(got[:len(want)], want) ||
+		!slices.Equal(got[len(got)-2:], []string{"make", "test"}) || errOut != "fim do teste\n" {
 		t.Fatalf("%d %q %q", code, got, errOut)
 	}
 	got = nil

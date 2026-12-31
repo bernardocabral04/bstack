@@ -35,6 +35,7 @@ TERM_GRACE = 5
 DRAIN_SECONDS = 2
 JOB_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ACTIVE = ("starting", "running")
+STOPPED_PROJECT = ("revoked", "expired")
 
 PROJECT = "project-v1"
 SOURCE_FORMAT = "fleet-project-source-v1"
@@ -310,6 +311,10 @@ def fingerprint(op):
 def describe(record, ident):
     """Converte o registo no estado do protocolo. Sem prova de fim, nunca liberta a vaga."""
     state = record["state"]
+    if state in STOPPED_PROJECT:
+        if alive(record.get("observerPid"), record.get("observerStart")):
+            return "running", "revocation_pending", None
+        return "failed", state, None
     if state == "exited":
         code = record.get("exitCode")
         if record.get("reason") == "succeeded":
@@ -321,9 +326,15 @@ def describe(record, ident):
         return "failed", "operator_resolved", None
     if record.get("bootId") != ident["bootId"]:
         return "uncertain", "interrupted", None
+    if record.get("projectRevocation"):
+        if alive(record.get("observerPid"), record.get("observerStart")):
+            return "running", "revocation_pending", None
+        return "uncertain", "revocation_unconfirmed", None
     if record.get("supervisorPid"):
         if alive(record["supervisorPid"], record.get("supervisorStart")):
             return "running", state, None
+        if record.get("closing") and alive(record.get("observerPid"), record.get("observerStart")):
+            return "running", "running", None
         return "uncertain", "supervisor_lost", None
     if alive(record.get("agentPid"), record.get("agentStart")):
         return "running", "starting", None
@@ -375,7 +386,11 @@ def admission(op, ident, root, fp):
     if record is not None:
         if record.get("fingerprint") != fp or record.get("receiptId") != op.get("receiptId"):
             return result("blocked", "request_conflict", ident)
+        if record["state"] in STOPPED_PROJECT:
+            confirmed_loss(root, record, ident)
         return from_record(record, ident)
+    if op.get("revokeProjects") and op["receiptId"] in index(root, "project-receipts.json", {}):
+        return result("blocked", "receipt_conflict", ident)
     if op["bootId"] != ident["bootId"]:
         return result("blocked", "boot_mismatch", ident)
     if op["generation"] < index(root, "fence.json", {}).get(op["name"], 0):
@@ -394,12 +409,27 @@ def admission(op, ident, root, fp):
     return None
 
 
+def stage_owner():
+    """Uma identificação incompleta impede preparar um projeto novo."""
+    try:
+        start = proc_start(os.getpid())
+    except (IndexError, UnicodeError):
+        # Leitura truncada de /proc ou texto ilegível de ps.
+        start = None
+    if not start:
+        raise Stop("blocked", "process_identity_unavailable")
+    return start
+
+
 def op_submit(op):
     ident = identify(op)
     root = state_root()
     fp = fingerprint(op)
-    project, base, stage = op.get("project"), None, None
+    project, base, stage, owner = op.get("project"), None, None, None
     if project:
+        if op.get("revokeProjects") and (not op.get("receiptId") or op.get("identity") != "host"
+                                        or not revocation_supported()):
+            raise Stop("blocked", "revocation_unavailable")
         stream = sys.stdin.buffer
         manifest, data = stream.read(project["manifestBytes"]), stream.read(project["bytes"])
         # Um pedido repetido ou sem vaga é respondido antes de escrever a revisão.
@@ -407,8 +437,9 @@ def op_submit(op):
             answer = admission(op, ident, root, fp)
         if answer:
             return answer
+        owner = stage_owner()
         source, files = open_source(manifest, data, project["sha256"])
-        stage = stage_source(root, files)
+        stage = stage_source(root, files, owner)
         base = {p: (mode, blob, sha, len(body)) for p, (mode, blob, sha, body) in files.items()}
         project = {k: project[k] for k in ("name", "sha256", "artifacts", "changes", "toolPath",
                                            "resultBytes")}
@@ -419,7 +450,7 @@ def op_submit(op):
             answer = admission(op, ident, root, fp)
             if answer:
                 return answer
-            record = admit(op, ident, root, fp, project)
+            record = admit(op, ident, root, fp, project, owner)
             if stage:
                 os.rename(stage, work_dir(root, op["requestId"]))
                 stage = None
@@ -434,8 +465,11 @@ def op_submit(op):
     return from_record(record, ident, None)
 
 
-def admit(op, ident, root, fp, project):
+def admit(op, ident, root, fp, project, owner):
     """Com o bloqueio: fixa a geração e prepara o registo e a pasta privada do pedido."""
+    start = stage_owner() if project else proc_start(os.getpid())
+    if project and start != owner:
+        raise Stop("blocked", "process_identity_unavailable")
     fence = index(root, "fence.json", {})
     fence[op["name"]] = max(fence.get(op["name"], 0), op["generation"])
     set_index(root, "fence.json", fence)
@@ -444,11 +478,16 @@ def admit(op, ident, root, fp, project):
                                  "keepLogs")}
     record.update(version=VERSION, fingerprint=fp, state="starting",
                   bootId=ident["bootId"], createdAt=int(time.time()),
-                  agentPid=os.getpid(), agentStart=proc_start(os.getpid()))
+                  agentPid=os.getpid(), agentStart=start)
     if "receiptId" in op:
         record["receiptId"] = op["receiptId"]
     if project:
         record.update(project=project, logReplyBytes=op["logReplyBytes"])
+        if op.get("revokeProjects"):
+            record["revokeProjects"] = True
+            receipts = index(root, "project-receipts.json", {})
+            receipts[record["receiptId"]] = record["requestId"]
+            set_index(root, "project-receipts.json", receipts)
     try:
         # Uma pasta sem registo resulta de um agente interrompido antes de gravar.
         os.mkdir(job_dir(root, op["requestId"]), 0o700)
@@ -466,6 +505,15 @@ def launch(root, record, base=None):
             os.close(read_end)
             os.setsid()
             if os.fork() == 0:
+                # O observador e o supervisor têm de fechar o canal do agente.
+                # Só o supervisor conserva o descritor de confirmação de arranque.
+                detach(write_end)
+                if record.get("project") and record.get("receiptId") and subreaper():
+                    observe_project(root, record, write_end, base)
+                    os._exit(0)
+                if record.get("revokeProjects"):
+                    finish(root, record["requestId"], state="spawn_failed")
+                    os._exit(0)
                 supervise(root, record, write_end, base)
         finally:
             os._exit(0)
@@ -578,8 +626,14 @@ def private_child(root, name):
 
 def remove_tree(path):
     """Apaga uma pasta deste adaptador. As caches podem deixar pastas só de leitura."""
-    if not os.path.lexists(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
         return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        return False
     try:
         os.chmod(path, 0o700)
         for base, dirs, _ in os.walk(path):
@@ -593,11 +647,6 @@ def remove_tree(path):
     return not os.path.lexists(path)
 
 
-def process_mark():
-    start = proc_start(os.getpid()) or ""
-    return "%d-%s" % (os.getpid(), hashlib.sha256(start.encode()).hexdigest()[:16])
-
-
 def sweep(root):
     """Com o bloqueio: retira pastas de pedidos terminados ou de agentes interrompidos."""
     work = private_child(root, "work")
@@ -605,20 +654,34 @@ def sweep(root):
         path = os.path.join(work, name)
         if SEALED.fullmatch(name):
             record = read_json(os.path.join(root, "jobs", name, "job.json"), None)
-            if record is None or record.get("state") not in ACTIVE:
+            # Ausência de recibo ou perda do supervisor nunca equivalem a descarte.
+            if record and record.get("state") in ("exited", "spawn_failed") and not record.get("terminalLoss"):
                 remove_tree(path)
-        elif re.fullmatch(r"stage-[0-9]+-[0-9a-f]{16}", name):
-            _, pid, mark = name.split("-")
-            start = proc_start(int(pid))
-            if not start or hashlib.sha256(start.encode()).hexdigest()[:16] != mark:
+        elif re.fullmatch(r"stage-[1-9][0-9]{0,9}-[0-9a-f]{16}", name):
+            # Uma falha de ps ou de /proc não demonstra que o dono saiu.
+            # Em caso de reutilização do PID, adiar a limpeza é seguro.
+            pid = int(name.split("-")[1])
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
                 remove_tree(path)
+            except (OSError, OverflowError):
+                pass
 
 
-def stage_source(root, files):
+def stage_source(root, files, owner):
     """Escreve a revisão numa pasta nova, sem seguir ligações nem substituir ficheiros."""
-    stage = os.path.join(private_child(root, "work"), "stage-" + process_mark())
+    mark = hashlib.sha256(owner.encode()).hexdigest()[:16]
+    stage = os.path.join(private_child(root, "work"), f"stage-{os.getpid()}-{mark}")
     try:
-        for part in ("", "src", "home", "tmp"):
+        os.mkdir(stage, 0o700)
+    except OSError:
+        # Nenhuma pasta preexistente pertence a esta tentativa.
+        raise Stop("blocked", "workspace_unavailable") from None
+    try:
+        for part in ("src", "home", "tmp"):
             os.mkdir(os.path.join(stage, part), 0o700)
         for path, (mode, _, _, body) in files.items():
             target = os.path.join(stage, "src", path)
@@ -736,7 +799,7 @@ def gather(top, base, project):
         "missing": missing, "omitted": names[:MAX_OMITTED], "omittedCount": len(names)}
 
 
-def seal(root, record, base, log, reason, exit_code):
+def seal(root, record, base, log_bytes, reason, exit_code):
     """Guarda o resultado fora da pasta do pedido. Devolve (razão final, registo do resultado)."""
     project, rid = record["project"], record["requestId"]
     target = os.path.join(private_child(root, "results"), os.path.basename(job_dir(root, rid)))
@@ -749,7 +812,7 @@ def seal(root, record, base, log, reason, exit_code):
             format=RESULT_FORMAT, reason=reason, exitCode=exit_code, argv=record["argv"],
             revision=project["revision"], baseTree=project["tree"], sourceSha256=project["sha256"],
             log={"size": len(text), "sha256": hashlib.sha256(text).hexdigest(),
-                 "truncated": log.total > len(text)},
+                 "truncated": log_bytes > len(text)},
             **{k: record[k] for k in ("requestId", "name", "generation", "environmentId",
                                       "externalId", "bootId")})
         doc["receiptId"] = record.get("receiptId", "")
@@ -878,40 +941,241 @@ class Log:
 
 def finish(root, request_id, **fields):
     with Lock(root):
-        record = load_record(root, request_id)
-        record.update(fields, finishedAt=int(time.time()))
+        finish_locked(root, load_record(root, request_id), **fields)
+
+
+def finish_locked(root, record, **fields):
+    request_id = record["requestId"]
+    record.pop("closing", None)
+    record.update(fields, finishedAt=int(time.time()))
+    save_record(root, record)
+    set_index(root, "active.json",
+              [r for r in index(root, "active.json", []) if r != request_id])
+    finished = [*index(root, "finished.json", []), request_id]
+    keep = record.get("keepLogs", 100)
+    for old in finished[:-keep]:
+        folder = job_dir(root, old)
+        for name in ("log", "log.1"):
+            try:
+                os.unlink(os.path.join(folder, name))
+            except FileNotFoundError:
+                pass
+        expired = load_record(root, old)
+        if expired is not None:
+            expired["logsExpired"] = True
+            save_record(root, expired)
+    set_index(root, "finished.json", finished[-keep:])
+
+
+def detach(ack):
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    keep = sorted({0, 1, 2, ack})
+    for low, high in zip(keep, [*keep[1:], 65536]):
+        os.closerange(low + 1, high)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    os.umask(0o077)
+
+
+def subreaper():
+    """Só oferece prova terminal se o próprio kernel confirmar a adoção de órfãos."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None).prctl
+        prctl.argtypes = [ctypes.c_int]
+        enabled, zero = ctypes.c_int(), ctypes.c_ulong(0)
+        # PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER (linux/prctl.h).
+        return (prctl(36, ctypes.c_ulong(1), zero, zero, zero) == 0
+                and prctl(37, ctypes.byref(enabled), zero, zero, zero) == 0 and enabled.value == 1)
+    except (ImportError, AttributeError, OSError):
+        return False
+
+
+def revocation_supported():
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        pid = os.getpid()
+        with open(f"/proc/self/task/{pid}/children") as stream:
+            stream.read(1)
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, 0)
+        finally:
+            os.close(fd)
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def child_start(pid):
+    """O chamador só pode controlar um filho direto, ainda por recolher."""
+    try:
+        with open(f"/proc/{pid}/stat") as stream:
+            fields = stream.read().rpartition(")")[2].split()
+        if fields[0] not in ("Z", "X") and int(fields[1]) == os.getpid():
+            return fields[19]
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    return None
+
+
+def signal_project_child(pid, start, sig):
+    if not start or child_start(pid) != start:
+        return False
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            if child_start(pid) != start:
+                return False
+            signal.pidfd_send_signal(fd, sig)
+            return True
+        finally:
+            os.close(fd)
+    except ProcessLookupError:
+        return False
+
+
+def project_stop_order(root, record, decision=None):
+    """Com o bloqueio. Uma ordem já aceite, a expiração ou o selo vencem uma só vez."""
+    if not record.get("revokeProjects") or record["state"] != "running" or record.get("projectSealing"):
+        return None
+    order = record.get("projectRevocation")
+    if order:
+        loss_require(order["identity"] == loss_identity(record)
+                     and order["sourceSha256"] == record["project"]["sha256"]
+                     and order["reason"] in STOPPED_PROJECT)
+        if decision and order["id"] != decision and order["reason"] != "expired":
+            raise Stop("blocked", "revocation_conflict")
+        return order
+    now = time.monotonic_ns()
+    expired = now >= record["deadlineNs"]
+    if not decision and not expired:
+        return None
+    identity = loss_identity(record)
+    loss_require(all(identity.values()) and not record.get("terminalLoss")
+                 and record["fingerprint"] == fingerprint(record)
+                 and record["argv"][:3] == [PROJECT, record["project"]["name"], "sha256:"+record["project"]["sha256"]]
+                 and index(root, "project-receipts.json", {}).get(record["receiptId"]) == record["requestId"]
+                 and index(root, "active.json", []).count(record["requestId"]) == 1
+                 and index(root, "fence.json", {}).get(record["name"]) == record["generation"])
+    if expired:
+        decision = hashlib.sha256(canonical(["expired", identity, record["deadlineNs"]])).hexdigest()
+    order = dict(id=decision, requestedAtNs=now, reason="expired" if expired else "revoked",
+                 identity=identity, sourceSha256=record["project"]["sha256"])
+    record["projectRevocation"] = order
+    save_record(root, record)
+    fd = os.open(job_dir(root, record["requestId"]), os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return order
+
+
+def requested_stop(root, rid):
+    with Lock(root):
+        return project_stop_order(root, load_record(root, rid))
+
+
+def reap_project_children(root, record, supervisor):
+    """O subreaper adota também netos que mudaram de sessão. Nunca sinaliza o supervisor."""
+    status, sent = None, {}
+    controlled = record.get("revokeProjects")
+    while True:
+        try:
+            # Linux __WALL inclui filhos clone com outro sinal de saída.
+            pid, code = os.waitpid(-1, 0x40000000 | (os.WNOHANG if controlled else 0))
+        except ChildProcessError:
+            return status
+        if pid:
+            sent.pop(pid, None)
+            if pid == supervisor and status is None and (os.WIFEXITED(code) or os.WIFSIGNALED(code)):
+                status = code
+            continue
+        if requested_stop(root, record["requestId"]):
+            with open(f"/proc/self/task/{os.getpid()}/children") as stream:
+                children = [int(value) for value in stream.read().split()]
+            for child in children:
+                if child == supervisor and status is None:
+                    continue
+                start = child_start(child)
+                if start and child not in sent:
+                    if signal_project_child(child, start, signal.SIGTERM):
+                        sent[child] = (start, time.monotonic())
+                elif child in sent and time.monotonic() >= sent[child][1] + TERM_GRACE:
+                    signal_project_child(child, sent[child][0], signal.SIGKILL)
+        time.sleep(.05)
+
+
+def observe_project(root, record, ack, base):
+    """Fica acima do supervisor. Um filho destacado também tem de terminar."""
+    rid = record["requestId"]
+    with Lock(root):
+        if load_record(root, rid) != record:
+            return
+        record.update(observerPid=os.getpid(), observerStart=proc_start(os.getpid()))
         save_record(root, record)
-        set_index(root, "active.json",
-                  [r for r in index(root, "active.json", []) if r != request_id])
-        finished = [*index(root, "finished.json", []), request_id]
-        keep = record.get("keepLogs", 100)
-        for old in finished[:-keep]:
-            folder = job_dir(root, old)
-            for name in ("log", "log.1"):
-                try:
-                    os.unlink(os.path.join(folder, name))
-                except FileNotFoundError:
-                    pass
-            expired = load_record(root, old)
-            if expired is not None:
-                expired["logsExpired"] = True
-                save_record(root, expired)
-        set_index(root, "finished.json", finished[-keep:])
+    reader, writer = os.pipe()
+    start, ready = os.pipe()
+    supervisor = os.fork()
+    if supervisor == 0:
+        os.close(reader)
+        os.close(ready)
+        if os.read(start, 1) != b"1":
+            os._exit(1)
+        os.close(start)
+        supervise(root, record, ack, base, writer)
+    os.close(start)
+    os.close(writer)
+    os.close(ack)
+    record.update(supervisorPid=supervisor, supervisorStart=proc_start(supervisor))
+    os.write(ready, b"1")
+    os.close(ready)
+    status = reap_project_children(root, record, supervisor)
+    completion = os.read(reader, 4096)
+    os.close(reader)
+    if record.get("revokeProjects"):
+        with Lock(root):
+            current = load_record(root, rid)
+            if (not current or current["state"] != "running" or status is None
+                    or any(current.get(k) != v for k, v in record.items() if k != "state")):
+                return
+            if project_stop_order(root, current):
+                finish_revoked_project(root, current, status)
+                return
+            # Fechar a janela de revogação antes de ler o primeiro artefacto.
+            current["projectSealing"] = True
+            save_record(root, current)
+    if status == 0 and completion:
+        # Este canal privado fecha no exec do programa. Só o supervisor envia
+        # o fim. Nenhum dado do projeto é lido até desaparecer o último filho.
+        with Lock(root):
+            current = load_record(root, rid)
+            if (not current or not current.get("closing") or current["state"] != "running"
+                    or any(current.get(k) != v for k, v in record.items() if k != "state")):
+                return
+        close_project(root, record, base, **json.loads(completion))
+    elif status is not None:
+        record_loss(root, record, supervisor, status)
 
 
-def supervise(root, record, ack, base=None):
+def close_project(root, record, base, log_bytes, reason, exit_code, stopped):
+    rid = record["requestId"]
+    reason, result_info = seal(root, record, base, log_bytes, reason, exit_code)
+    clean = remove_tree(work_dir(root, rid)) and stopped
+    finish(root, rid, state="exited", exitCode=exit_code, reason=reason, result=result_info, clean=clean)
+
+
+def supervise(root, record, ack, base=None, writer=None):
     """Nunca regressa. Corre o argv sem shell, limita os logs e regista o fim."""
     try:
-        devnull = os.open(os.devnull, os.O_RDWR)
-        for fd in (0, 1, 2):
-            os.dup2(devnull, fd)
-        keep = sorted({0, 1, 2, ack})
-        for low, high in zip(keep, [*keep[1:], 65536]):
-            os.closerange(low + 1, high)
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-        os.umask(0o077)
         rid = record["requestId"]
         with Lock(root):
             current = load_record(root, rid)
@@ -960,9 +1224,12 @@ def supervise(root, record, ack, base=None):
             current = load_record(root, rid)
             current.update(state="running", jobPid=child, jobStart=proc_start(child),
                            startedAt=int(time.time()))
+            if current.get("revokeProjects"):
+                current["deadlineNs"] = time.monotonic_ns() + current["maxSeconds"] * 1_000_000_000
             save_record(root, current)
         os.close(ack)
-        code, timed_out = pump(child, out_r, log, record["maxSeconds"])
+        control = (root, rid, current["jobStart"]) if current.get("revokeProjects") else None
+        code, timed_out = pump(child, out_r, log, record["maxSeconds"], control)
         log.close()
         if os.WIFEXITED(code):
             exit_code = os.WEXITSTATUS(code)
@@ -972,18 +1239,24 @@ def supervise(root, record, ack, base=None):
             reason = "signaled"
         if timed_out:
             reason = "time_limit"
-        extra = {}
         if token:
-            stopped = stop_leftovers(token)
-            reason, extra["result"] = seal(root, record, base, log, reason, exit_code)
-            # A vaga só fica livre depois da limpeza. O que resistir é repetido na admissão.
-            extra["clean"] = remove_tree(work_dir(root, rid)) and stopped
-        finish(root, rid, state="exited", exitCode=exit_code, reason=reason, **extra)
+            end = dict(log_bytes=log.total, reason=reason, exit_code=exit_code,
+                       stopped=True if control else stop_leftovers(token))
+            if writer is not None:
+                with Lock(root):
+                    current = load_record(root, rid)
+                    current["closing"] = True
+                    save_record(root, current)
+                os.write(writer, canonical(end))
+            else:
+                close_project(root, record, base, **end)
+        else:
+            finish(root, rid, state="exited", exitCode=exit_code, reason=reason)
     finally:
         os._exit(0)
 
 
-def pump(child, out_r, log, max_seconds):
+def pump(child, out_r, log, max_seconds, control=None):
     deadline = time.monotonic() + max_seconds
     term_at = None
     open_out = True
@@ -1002,13 +1275,21 @@ def pump(child, out_r, log, max_seconds):
         if os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT):
             break
         now = time.monotonic()
-        if term_at is None and now >= deadline:
+        if control:
+            root, rid, start = control
+            if term_at is None and requested_stop(root, rid):
+                if signal_project_child(child, start, signal.SIGTERM):
+                    term_at = now
+            elif term_at is not None and now >= term_at + TERM_GRACE:
+                signal_project_child(child, start, signal.SIGKILL)
+        elif term_at is None and now >= deadline:
             kill_group(child, signal.SIGTERM)
             term_at = now
         elif term_at is not None and now >= term_at + TERM_GRACE:
             kill_group(child, signal.SIGKILL)
     # Processos deixados pelo trabalho no mesmo grupo não continuam a ocupar a vaga.
-    kill_group(child, signal.SIGTERM)
+    if not control:
+        kill_group(child, signal.SIGTERM)
     end = time.monotonic() + DRAIN_SECONDS
     while open_out and time.monotonic() < end:
         ready, _, _ = select.select([out_r], [], [], 0.1)
@@ -1017,7 +1298,8 @@ def pump(child, out_r, log, max_seconds):
             if not data:
                 break
             log.write(data)
-    kill_group(child, signal.SIGKILL)
+    if not control:
+        kill_group(child, signal.SIGKILL)
     os.close(out_r)
     _, code = os.waitpid(child, 0)
     return code, term_at is not None
@@ -1029,6 +1311,175 @@ def kill_group(pgid, sig):
     except OSError as error:
         if error.errno not in (errno.ESRCH, errno.EPERM):
             raise
+
+
+# ------------------------------------------ projeto sem supervisor, Linux
+
+
+def loss_require(condition):
+    if not condition:
+        raise Stop("uncertain", "loss_unconfirmed")
+
+
+def loss_dirs(root, rid):
+    name = os.path.basename(job_dir(root, rid))
+    for area in ("work", "results"):
+        safe_dir(os.path.join(root, area), private=True)
+    return {area: os.path.join(root, area, name) for area in ("work", "results")}
+
+
+def loss_tree(path):
+    """Vincula o descarte à árvore observada sem abrir ou exportar ficheiros parciais."""
+    def fail(_):
+        raise Stop("uncertain", "loss_unconfirmed")
+
+    try:
+        root = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    safe_dir(path, private=True)
+    digest = hashlib.sha256()
+    count = 0
+
+    def include(name, info):
+        nonlocal count
+        count += 1
+        loss_require(count <= MAX_ENTRIES and info.st_dev == root.st_dev and info.st_uid == os.geteuid()
+                     and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+        digest.update(canonical([name, info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                                 info.st_mtime_ns, info.st_ctime_ns]))
+
+    include(".", root)
+    for folder, dirs, files, fd in os.fwalk(path, onerror=fail, follow_symlinks=False):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            include(os.path.relpath(os.path.join(folder, name), path),
+                    os.stat(name, dir_fd=fd, follow_symlinks=False))
+    loss_require(count > 0 and os.path.samestat(os.lstat(path), root))
+    return digest.hexdigest()
+
+
+def loss_identity(record):
+    fields = ("requestId", "name", "generation", "environmentId", "externalId", "bootId",
+              "receiptId", "fingerprint", "observerPid", "observerStart", "supervisorPid",
+              "supervisorStart", "jobPid", "jobStart", "startedAt")
+    bound = {key: record[key] for key in fields}
+    bound["workdirSha256"] = hashlib.sha256(os.fsencode(record["workdir"])).hexdigest()
+    return bound
+
+
+def record_loss(root, original, supervisor, code):
+    """Único escritor da declaração. A vaga fica ocupada até à resolução explícita."""
+    rid = original["requestId"]
+    with Lock(root):
+        record = load_record(root, rid)
+        if (not record or record["state"] != "running" or record.get("supervisorPid") != supervisor
+                or "terminalLoss" in record or "result" in record or "exitCode" in record
+                or any(record.get(k) != v for k, v in original.items() if k != "state")
+                or not all(loss_identity(record).values())):
+            return
+        write_loss(root, record, code, "supervisor_lost")
+        save_record(root, record)
+
+
+def write_loss(root, record, code, reason):
+    rid = record["requestId"]
+    folder = job_dir(root, rid)
+    safe_dir(folder, private=True)
+    proof = dict(version=1, reason=reason, identity=loss_identity(record),
+                 supervisorWaitStatus=code, sourceSha256=record["project"]["sha256"],
+                 descendantsExited=True, trees={k: loss_tree(path) for k, path in loss_dirs(root, rid).items()})
+    if reason in STOPPED_PROJECT:
+        proof["projectRevocation"] = record["projectRevocation"]
+    raw = canonical(proof)
+    fd = os.open(os.path.join(folder, "loss.json"),
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    record["terminalLoss"] = hashlib.sha256(raw).hexdigest()
+
+
+def finish_revoked_project(root, record, code):
+    """Chamado só pelo observador, sob o bloqueio e após ECHILD."""
+    order = record["projectRevocation"]
+    loss_require(record["observerPid"] == os.getpid() and record["state"] == "running"
+                 and not record.get("terminalLoss") and "result" not in record and "exitCode" not in record
+                 and order["identity"] == loss_identity(record) and order["reason"] in STOPPED_PROJECT)
+    write_loss(root, record, code, order["reason"])
+    finish_locked(root, record, state=order["reason"])
+
+
+def confirmed_loss(root, record, ident):
+    """Com o bloqueio. Uma nova geração, outro arranque ou dados trocados invalidam a prova."""
+    rid, digest = record["requestId"], record.get("terminalLoss")
+    loss_require(record["state"] in ("running", "resolved", *STOPPED_PROJECT) and digest and record.get("receiptId")
+                 and "exitCode" not in record and "result" not in record
+                 and record["bootId"] == ident["bootId"] and record["externalId"] == ident["externalId"]
+                 and index(root, "fence.json", {}).get(record["name"]) == record["generation"]
+                 and not any(alive(record.get(k + "Pid"), record.get(k + "Start"))
+                             for k in ("observer", "supervisor", "job")))
+    folder = job_dir(root, rid)
+    safe_dir(folder, private=True)
+    try:
+        fd = os.open(os.path.join(folder, "loss.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(fd)
+            loss_require(stat.S_ISREG(info.st_mode) and info.st_size < 16384 and info.st_uid == os.geteuid()
+                         and info.st_nlink == 1 and not info.st_mode & 0o077)
+            raw = handle.read(16384)
+        loss_require(hashlib.sha256(raw).hexdigest() == digest)
+        proof = json.loads(raw)
+    except (OSError, ValueError):
+        raise Stop("uncertain", "loss_unconfirmed") from None
+    expected = record["state"] if record["state"] in STOPPED_PROJECT else "supervisor_lost"
+    loss_require(isinstance(proof, dict) and canonical(proof) == raw
+                 and proof.get("version") == 1 and proof.get("reason") == expected
+                 and proof.get("descendantsExited") is True and proof.get("identity") == loss_identity(record)
+                 and proof.get("sourceSha256") == record["project"]["sha256"])
+    if expected in STOPPED_PROJECT:
+        order = record.get("projectRevocation")
+        loss_require(record.get("revokeProjects") is True and order and order == proof.get("projectRevocation")
+                     and order["reason"] == expected and order["identity"] == proof["identity"]
+                     and order["sourceSha256"] == proof["sourceSha256"])
+    paths = loss_dirs(root, rid)
+    for key, path in paths.items():
+        actual = loss_tree(path)
+        if record.get("lossDiscarded") == digest:
+            loss_require(actual is None)
+        elif record.get("lossDiscarding") != digest or actual is not None:
+            loss_require(actual == proof["trees"][key])
+    return paths
+
+
+def loss_result(root, record, ident, op, forget):
+    paths = confirmed_loss(root, record, ident)
+    digest = record["terminalLoss"]
+    loss_require(record["requestId"] not in index(root, "active.json", []))
+    if not forget:
+        reason = record["state"] if record["state"] in STOPPED_PROJECT else "supervisor_lost"
+        return {"status": "unavailable", "reason": reason, "sha256": digest,
+                "sourceSha256": record["project"]["sha256"]}
+    if op.get("lossSha256") != digest or "resultSha256" in op:
+        raise Stop("blocked", "loss_approval_required")
+    if record.get("lossDiscarded") != digest:
+        loss_require(shutil.rmtree.avoids_symlink_attacks)
+        # A autorização persistida cobre a perda da resposta ou uma interrupção
+        # entre as duas pastas. Uma árvore alterada volta a exigir intervenção.
+        record["lossDiscarding"] = digest
+        save_record(root, record)
+        for path in paths.values():
+            if os.path.lexists(path):
+                try:
+                    shutil.rmtree(path)
+                except OSError:
+                    raise Stop("uncertain", "discard_incomplete") from None
+        loss_require(not any(os.path.lexists(path) for path in paths.values()))
+        record.pop("lossDiscarding")
+        record["lossDiscarded"] = digest
+        save_record(root, record)
+    return {"status": "discarded", "sha256": digest}
 
 
 # ------------------------------------------------------------------ consultas
@@ -1043,18 +1494,55 @@ def existing(op, ident, root):
             raise Stop("blocked", "request_conflict")
     if record.get("generation") != op["generation"]:
         raise Stop("blocked", "generation_mismatch")
-    if op["op"] != "resolve" and (record.get("receiptId") != op.get("receiptId") or
-                                  "receiptId" in op and (op["bootId"] != record.get("bootId") or
-                                                         op["workdir"] != record.get("workdir"))):
-        raise Stop("uncertain", "receipt_mismatch")
+    if "project" not in record and (record.get("observerPid") or record.get("terminalLoss")
+                                    or (record.get("argv") or [None])[0] == PROJECT):
+        raise Stop("uncertain", "loss_unconfirmed")
+    if op["op"] != "resolve" or "project" in record or "receiptId" in op:
+        if (record.get("receiptId") != op.get("receiptId")
+                or "receiptId" in op and (op["bootId"] != record.get("bootId")
+                                          or op["workdir"] != record.get("workdir"))):
+            raise Stop("uncertain", "receipt_mismatch")
+    if record.get("terminalLoss") and record["state"] not in ("running", "resolved", *STOPPED_PROJECT):
+        raise Stop("uncertain", "loss_unconfirmed")
+    if record["state"] in STOPPED_PROJECT and (not record.get("terminalLoss") or not record.get("project")):
+        raise Stop("uncertain", "revocation_unconfirmed")
     return record
+
+
+def op_revoke_project(op):
+    ident = identify(op)
+    root = state_root()
+    with Lock(root):
+        record = existing(op, ident, root)
+        if (op.get("argv") is not None or not op.get("receiptId") or op.get("identity") != "host"
+                or not record.get("revokeProjects") or not record.get("project")
+                or op.get("projectSource") != record["project"]["sha256"]
+                or not re.fullmatch(r"[a-f0-9]{64}", op.get("projectRevocation", ""))
+                or index(root, "fence.json", {}).get(record["name"]) != record["generation"]
+                or ident["bootId"] != record["bootId"] or ident["externalId"] != record["externalId"]):
+            raise Stop("blocked", "revocation_not_allowed")
+        if record["state"] in STOPPED_PROJECT:
+            confirmed_loss(root, record, ident)
+            if record["state"]=="revoked" and record["projectRevocation"]["id"] != op["projectRevocation"]:
+                raise Stop("blocked", "revocation_conflict")
+        elif record["state"] == "running" and not record.get("projectSealing"):
+            if not alive(record.get("observerPid"), record.get("observerStart")) or record.get("terminalLoss"):
+                raise Stop("uncertain", "revocation_unconfirmed")
+            project_stop_order(root, record, op["projectRevocation"])
+        elif record["state"] not in ("exited", "spawn_failed") and not record.get("projectSealing"):
+            raise Stop("uncertain", "revocation_unconfirmed")
+        return from_record(record, ident)
 
 
 def op_status(op):
     ident = identify(op)
     root = state_root()
     with Lock(root):
-        return from_record(existing(op, ident, root), ident)
+        record = existing(op, ident, root)
+        if ("project" in record and record["state"] in ("resolved", *STOPPED_PROJECT)
+                and describe(record, ident)[0] == "failed"):
+            confirmed_loss(root, record, ident)
+        return from_record(record, ident)
 
 
 def tail_bytes(folder, limit):
@@ -1081,6 +1569,9 @@ def op_logs(op):
     with Lock(root):
         record = existing(op, ident, root)
         status, reason, code = describe(record, ident)
+        if "project" in record and (status == "uncertain" or record["state"] == "resolved"
+                                    or record.get("projectRevocation")):
+            return with_receipt(record, result(status, reason, ident, code, ""))
     if record.get("logsExpired"):
         return with_receipt(record, result(status, "logs_expired", ident, code, ""))
     logs = tail(job_dir(root, op["requestId"]), op["logReplyBytes"])
@@ -1097,10 +1588,15 @@ def sealed(op, forget):
         doc = with_receipt(record, result(status, reason, ident, code))
         info = record.get("result") or {}
         folder = os.path.join(root, "results", os.path.basename(job_dir(root, op["requestId"])))
+        if "lossSha256" in op and (not forget or record["state"] not in ("resolved", *STOPPED_PROJECT)
+                                   or "project" not in record):
+            raise Stop("blocked", "result_mismatch")
         if status not in ("succeeded", "failed"):
             doc["result"] = {"status": "pending"}
         elif "project" not in record:
             doc["result"] = {"status": "unavailable", "reason": "not_project"}
+        elif record["state"] in ("resolved", *STOPPED_PROJECT) and record.get("terminalLoss"):
+            doc["result"] = loss_result(root, record, ident, op, forget)
         elif not info.get("sha256"):
             doc["result"] = {"status": "unavailable", "reason": info.get("refused", "no_result")}
         elif info.get("discarded"):
@@ -1147,6 +1643,35 @@ def op_check(op):
     return out
 
 
+def repair_stopped_slot(root, record, ident):
+    """Com o bloqueio. Uma paragem comprovada pode ter precedido a escrita da vaga."""
+    confirmed_loss(root, record, ident)
+    rid = record["requestId"]
+    receipts = index(root, "project-receipts.json", {})
+    active = index(root, "active.json", None)
+    order, deadline = record["projectRevocation"], record.get("deadlineNs")
+    when = order.get("requestedAtNs")
+    loss_require(type(deadline) is int and deadline > 0 and type(when) is int and when > 0
+                 and type(record.get("finishedAt")) is int and "closing" not in record
+                 and "projectSealing" not in record and all(loss_identity(record).values())
+                 and (when >= deadline) == (record["state"] == "expired")
+                 and re.fullmatch(r"[a-f0-9]{64}", order.get("id", "")))
+    if record["state"] == "expired":
+        expected = hashlib.sha256(canonical(["expired", order["identity"], deadline])).hexdigest()
+        loss_require(order["id"] == expected)
+    loss_require(isinstance(receipts, dict) and receipts.get(record["receiptId"]) == rid
+                 and list(receipts.values()).count(rid) == 1
+                 and record["fingerprint"] == fingerprint(record)
+                 and record["argv"][:3] == [PROJECT, record["project"]["name"], "sha256:"+record["project"]["sha256"]]
+                 and isinstance(active, list) and all(isinstance(item, str) and item for item in active)
+                 and len(set(active)) == len(active))
+    if rid in active:
+        loss_require("lossDiscarding" not in record and "lossDiscarded" not in record)
+        # Não repetir finish_locked: não há novo fim, rotação de logs, sinal ou descarte.
+        set_index(root, "active.json", [item for item in active if item != rid])
+    return from_record(record, ident)
+
+
 def op_resolve(op):
     """Só pelo operador: fecha um trabalho incerto cujo processo já não existe."""
     ident = identify(op)
@@ -1154,20 +1679,34 @@ def op_resolve(op):
     with Lock(root):
         record = existing(op, ident, root)
         status, reason, code = describe(record, ident)
+        if "project" in record:
+            if record["state"] in STOPPED_PROJECT:
+                loss_require(op.get("identity") == "host")
+                return repair_stopped_slot(root, record, ident)
+            if record["state"] == "resolved":
+                confirmed_loss(root, record, ident)
+                if op["requestId"] in index(root, "active.json", []):
+                    finish_locked(root, record, state="resolved")
+                return from_record(record, ident)
+            if status != "uncertain" or reason != "supervisor_lost":
+                return from_record(record, ident)
+            confirmed_loss(root, record, ident)
+            loss_require(index(root, "active.json", []).count(op["requestId"]) == 1)
+            finish_locked(root, record, state="resolved")
+            return from_record(record, ident)
+        if "receiptId" in op:
+            raise Stop("blocked", "not_project")
         if status != "uncertain" or reason == "not_found":
             return result(status, reason, ident, code)
         same_boot = record.get("bootId") == ident["bootId"]
         if same_boot and alive(record.get("jobPid"), record.get("jobStart")):
             return result("uncertain", "job_alive", ident)
-    finish(root, op["requestId"], state="resolved")
-    if "project" in record:
-        remove_tree(work_dir(root, op["requestId"]))
-        remove_tree(os.path.join(root, "results",
-                                 os.path.basename(job_dir(root, op["requestId"]))))
+        finish_locked(root, record, state="resolved")
     return result("failed", "operator_resolved", ident)
 
 
 OPS = {"submit": op_submit, "status": op_status, "logs": op_logs,
+       "revoke-project": op_revoke_project,
        "check": op_check, "resolve": op_resolve, "collect": op_collect, "discard": op_discard}
 
 

@@ -59,12 +59,14 @@ type Quota struct {
 	Reason string `json:"reason"`
 }
 type ProviderCapacity struct {
-	Provider  string   `json:"provider"`
-	Used      int      `json:"used"`
-	Limit     int      `json:"limit"`
-	Uncertain int      `json:"uncertain"`
-	Cleanup   int      `json:"cleanupPending"`
-	Obstacles []string `json:"obstacles"`
+	Provider           string   `json:"provider"`
+	Used               int      `json:"used"`
+	Limit              int      `json:"limit"`
+	Uncertain          int      `json:"uncertain"`
+	Cleanup            int      `json:"cleanupPending"`
+	CleanupActive      *int     `json:"cleanupActive"`
+	ArchivedUnverified *int     `json:"archivedUnverified"`
+	Obstacles          []string `json:"obstacles"`
 }
 type ReserveCapacity struct {
 	Ready    int `json:"ready"`
@@ -82,6 +84,8 @@ type Work struct {
 	JobsRunning        *int `json:"jobsRunning"`
 	JobsUncertain      *int `json:"jobsUncertain"`
 	Releases           *int `json:"releasesPending"`
+	CleanupActive      *int `json:"cleanupActive"`
+	ArchivedUnverified *int `json:"archivedUnverified"`
 	LinkRevocations    *int `json:"linkRevocationsPending"`
 	RequestRevocations *int `json:"transportRevocationsPending"`
 	CPARevocations     *int `json:"cpaRevocationsPending"`
@@ -170,8 +174,16 @@ func report(r *readings, open, closed []Alert, tracked bool) *Report {
 		w.Queued, w.Running, w.Blocked, w.Uncertain = tally("queued"), tally("running"), tally("blocked"), tally("uncertain")
 		w.JobsRunning, w.JobsUncertain = jobs("running"), jobs("uncertain")
 		w.LinkRevocations = count("link_revocation_pending")
-		if r.ok("operations") {
+		if r.ok("status") && r.ok("operations") {
 			w.Releases = count("release_pending")
+			archived := 0
+			for _, a := range open {
+				if a.Code == "release_pending" && a.State == stateActive && a.Severity == Info && a.Evidence.Reason == "archived_unverified" {
+					archived++
+				}
+			}
+			active := *w.Releases - archived
+			w.CleanupActive, w.ArchivedUnverified = &active, &archived
 		}
 	}
 	if r.ok("transport") {
@@ -223,7 +235,11 @@ func (d *Report) money(r *readings) {
 			known++
 		}
 		c.Providers = append(c.Providers, v)
-		d.Capacity.Providers = append(d.Capacity.Providers, ProviderCapacity{v.Provider, p.Used, p.Limit, p.Uncertain, p.Cleanup, codes(p.Obstacles)})
+		d.Capacity.Providers = append(d.Capacity.Providers, ProviderCapacity{
+			Provider: v.Provider, Used: p.Used, Limit: p.Limit, Uncertain: p.Uncertain,
+			Cleanup: p.Cleanup, CleanupActive: p.CleanupActive, ArchivedUnverified: p.ArchivedUnverified,
+			Obstacles: codes(p.Obstacles),
+		})
 	}
 	switch {
 	case known+unknown == 0:
@@ -255,6 +271,9 @@ func (d *Report) render(w io.Writer, r Result) {
 		reserved += " no mínimo"
 	}
 	fmt.Fprintf(w, "Orçamento %s · reserva %s · despesa real desconhecida · quota desconhecida\n", cents(d.Cost.Budget), reserved)
+	if d.Work.CleanupActive != nil && d.Work.ArchivedUnverified != nil {
+		fmt.Fprintf(w, "Limpezas ativas %d · arquivos sem confirmação %d\n", *d.Work.CleanupActive, *d.Work.ArchivedUnverified)
+	}
 	for _, s := range d.Sources {
 		if s.Status == sourceFailed {
 			fmt.Fprintf(w, "Fonte %s sem leitura · %s\n", s.Name, s.Reason)

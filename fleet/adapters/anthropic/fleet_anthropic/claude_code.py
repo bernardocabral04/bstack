@@ -22,7 +22,8 @@ import stat
 import subprocess
 import time
 
-from . import claude, delivery, guest, hosting, receiver, routine
+from . import turns
+from . import claude, delivery, guest, hosting, receiver, routine, usage
 from .protocol import Refused, Stop, blocked, uncertain
 
 # Loads no project settings, MCP servers or Chrome integration from the machine that sends.
@@ -69,7 +70,8 @@ def _refusal(stderr, doc):
 class Client:
     """The pinned executable, always with an environment built here."""
 
-    def __init__(self, cli, state_dir):
+    def __init__(self, cli, state_dir, *, emitter=None):
+        self.emitter = emitter
         self.cli = cli
         self.cwd = Path(state_dir) / "cli-empty"
 
@@ -81,9 +83,15 @@ class Client:
                 "CLAUDE_CONFIG_DIR": str(self.cli.configDir)}
 
     def run(self, args, *, text="", timeout=CHECK_TIMEOUT, cwd=None):
-        if cwd is None:
-            self.cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
-            cwd = self.cwd
+        # This primitive can only execute these three read-only forms. A message
+        # must go through the injected sender, including calls from Python.
+        if text or cwd is not None or args not in (["--version"], ["auth", "status", "--json"], list(usage.ARGS)):
+            blocked("provider_turn_unconfirmed")
+        if args == list(usage.ARGS):
+            # Real quota reads use eligibility_client and its isolated, pinned launcher.
+            turns.require(self.emitter)
+        self.cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cwd = self.cwd
         return subprocess.run([str(self.cli.path), *args], input=text, capture_output=True, text=True,
                               errors="replace", timeout=timeout, cwd=cwd, env=self.environ(),
                               start_new_session=True)
@@ -146,28 +154,13 @@ class Client:
             blocked("cli_login_expired")
         return left.days
 
-    def quota(self):
-        """The plan can pay for a turn now. Reads the official `/usage` report, which uses no model.
-
-        A spent quota says nothing about what the target can do, so it has reasons of its own."""
+    def quota(self, *, for_turn=False, timeout=SEND_TIMEOUT):
+        """Check general quota for diagnostics or all applicable limits before a new hosted turn."""
         try:
-            done = self.run(["-p", "/usage", "--output-format", "stream-json", "--verbose",
-                             "--no-session-persistence", *QUIET[2:]], timeout=SEND_TIMEOUT)
-            found = [m["usage_report"] for m in map(json.loads, done.stdout.splitlines()) if m.get("usage_report")]
-            limits, rows = found[0]["rate_limits"], found[0]["rate_limits"]["limits"]
-            # Without rows the client is repeating an old answer. Rows with a scope limit one model only.
-            used = [r["percent"] for r in rows if r.get("kind") and not r.get("scope")]
-            credits = (limits.get("extra_usage") or {}).get("is_enabled")
-            known = done.returncode == 0 and len(found) == 1 and used and all(
-                type(p) in (int, float) and 0 <= p <= 100 for p in used)
-        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            done = self.run(list(usage.ARGS), timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
             blocked("quota_unconfirmed")
-        if not known:
-            blocked("quota_unconfirmed")
-        if max(used) >= 100:
-            blocked("quota_exhausted")
-        if credits is not False:
-            blocked("credits_available" if credits is True else "credits_unconfirmed")
+        usage.validate(done.stdout, done.returncode, now=datetime.now(timezone.utc), for_turn=for_turn)
 
     def repository(self):
         """The checkout that names the repository of a new session must still be the approved one."""
@@ -188,7 +181,8 @@ class Client:
     def post(self, args, text, *, unconfirmed, timeout, cwd=None):
         """Run one request whose intent is already recorded. Only a documented refusal is retryable."""
         try:
-            done = self.run([*args, *QUIET], text=text, timeout=timeout, cwd=cwd)
+            sender = turns.require(self.emitter)
+            done = sender.post(self, [*args, *QUIET], text=text, timeout=timeout, cwd=cwd)
         except subprocess.TimeoutExpired:
             uncertain(unconfirmed)
         except OSError:
@@ -355,10 +349,12 @@ class Replies:
 class Remote:
     """One target's sessions. Reading replies never needs the client or a valid login."""
 
-    def __init__(self, cli, state_dir, *, sleep=asyncio.sleep, clock=time.monotonic, limits=None, deadline=None):
+    def __init__(self, cli, state_dir, *, sleep=asyncio.sleep, clock=time.monotonic, limits=None,
+                 deadline=None, emitter=None):
+        self.emitter = emitter
         self.cli = cli
         self.state_dir = state_dir
-        self.client = Client(cli, state_dir)
+        self.client = Client(cli, state_dir, emitter=emitter)
         self.replies = Replies(cli.replies)
         self.runners = Runners(cli.runners)
         self.hosting = hosting.Hosting(cli, state_dir) if cli.machines else None
@@ -369,7 +365,7 @@ class Remote:
         self.deadline = deadline
         self.session = None
 
-    def check(self, *, create=False):
+    def check(self, *, create=False, for_turn=False):
         self.replies.check()
         if self.cli.receiver:
             receiver.check(self.cli)
@@ -380,8 +376,8 @@ class Remote:
             self.client.repository()
         if create and self.cli.routine:
             routine.token(self.cli.routine)
-        if create and self.cli.hosted:
-            self.client.quota()
+        if (create or for_turn) and self.cli.hosted:
+            self.client.quota(for_turn=for_turn, timeout=self.budget())
         if self.cli.runners:
             self.runners.check(self.cli.create.environmentId)
         if self.hosting and create:
@@ -427,9 +423,10 @@ class Remote:
 
     async def new_session(self, text, mark, marker=None):
         """Create one session, in the configured self-hosted environment or by the routine. Returns its id."""
-        self.check(create=True)
+        sender = turns.require(self.emitter)
+        self.check(create=True, for_turn=True)
         if self.cli.routine:
-            self.session = await routine.fire(self.cli.routine, marker, mark, self.budget())
+            self.session = await sender.routine(self.cli.routine, marker, mark, self.budget())
             return self.session
         new, timeout = self.cli.create, self.budget()
         await mark()
@@ -451,9 +448,13 @@ class Remote:
 
     async def send(self, text, marker, mark):
         """Queue one message in the open session. Success proves delivery only."""
+        turns.require(self.emitter)
         if self.hosting and self.hosting.retired(self.session):
             blocked("machine_retired")  # no machine would ever read it
-        self.check()
+        self.check(for_turn=True)
+        # A delivery key belongs to a message that has passed the quota check.
+        if callable(text):
+            text = text()
         timeout = self.budget()
         await mark()
         doc = self.client.post(["-p", "--cloud", self.session], text, unconfirmed="send_unconfirmed",

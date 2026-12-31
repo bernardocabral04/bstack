@@ -102,6 +102,9 @@ class BuildReleaseTests(base.Base):
             digest, name = line.split("  ")
             self.assertEqual(fi.sha256_file(self.result / name), digest)
         names = set(json.loads(sources.read_text())["files"])
+        client = "scripts/install/clients.py"
+        self.assertIn(client, names)
+        self.assertEqual((self.result / "src" / client).read_bytes(), (self.src / client).read_bytes())
         self.assertTrue({"cmd/fleet/os_darwin.go", "cmd/fleet/os_linux.go", "go.sum", BUILDER,
                          "adapters/issuer/fleet-issuer", fi.SERVICE_SOURCE} <= names)
         self.assertLessEqual(set(fi.CONTROLLER), names)
@@ -125,11 +128,13 @@ class BuildReleaseTests(base.Base):
         self.assertEqual(before, base.tree(self.home))
 
         self.assertEqual(self.run_builder("drift", sources).returncode, 0)
+        base.write(self.src / client, "# revisão diferente\n")
         base.write(self.src / "adapters/mesh/fleet-mesh", "#!/bin/sh\n# novo\n", 0o755)
         base.write(self.src / "adapters/openai/fleet_openai/novo.py", "# novo\n")
         r = self.run_builder("drift", sources)
         self.assertEqual(r.returncode, 5, r.stderr)
         self.assertIn("changed: adapters/mesh/fleet-mesh\n", r.stdout)
+        self.assertIn("changed: scripts/install/clients.py\n", r.stdout)
         self.assertIn("added: adapters/openai/fleet_openai/novo.py\n", r.stdout)
 
     def test_declared_schema_must_match_the_go_sources(self):

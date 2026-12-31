@@ -10,6 +10,77 @@ import (
 	"testing"
 )
 
+func TestJobDiscardLossConfirmation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	pin := strings.Repeat("a", 64)
+	for _, action := range []string{"status", "logs", "reconcile", "collect", "cancel-queued", "cancel-turn"} {
+		r := command(t, 2, "job", action, "missing", "--loss-sha256", pin, "--simulate")
+		if len(r.Reasons) == 0 || r.Reasons[0].Code != "invalid_arguments" {
+			t.Fatal(r)
+		}
+	}
+	for _, value := range []string{"", strings.ToUpper(pin), pin[1:], "sha256:" + pin, strings.Repeat("g", 64), pin} {
+		r := command(t, 2, "job", "discard", "missing", "--loss-sha256", value, "--simulate")
+		want := "invalid_arguments"
+		if value == pin {
+			want = "not_found"
+		}
+		if len(r.Reasons) == 0 || r.Reasons[0].Code != want {
+			t.Fatal(r)
+		}
+	}
+	command(t, 2, "job", "discard", "missing", "--loss-sha256", pin, "--loss-sha256", pin, "--simulate")
+	command(t, 2, "job", "discard", "missing", "--loss-sha256", pin, "--confirm", pin, "--simulate")
+}
+
+func TestJobRevokeProjectReceipt(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	pin := strings.Repeat("a", 64)
+	for _, action := range []string{"status", "collect", "cancel-turn", "reconcile", "discard"} {
+		command(t, 2, "job", action, "missing", "--receipt", pin, "--simulate")
+	}
+	for _, flags := range [][]string{
+		{}, {"--receipt", ""}, {"--receipt", pin[1:]}, {"--receipt", strings.ToUpper(pin)},
+		{"--receipt", "sha256:" + pin}, {"--receipt", pin, "--receipt", pin},
+		{"--loss-sha256", pin}, {"--receipt", pin, "--loss-sha256", pin},
+	} {
+		r := command(t, 2, append([]string{"job", "revoke-project", "missing", "--simulate"}, flags...)...)
+		if len(r.Reasons) == 0 || r.Reasons[0].Code != "invalid_arguments" {
+			t.Fatal(flags, r)
+		}
+	}
+	var out, stderr bytes.Buffer
+	if code := run([]string{"job", "revoke-project", "missing", "--simulate", "--receipt", pin, "--", "echo"}, &out, &stderr); code != 2 || !strings.Contains(stderr.String(), "Argumentos inválidos") {
+		t.Fatal(code, out.String(), stderr.String())
+	}
+	r := command(t, 2, "job", "revoke-project", "missing", "--receipt", pin, "--simulate")
+	if len(r.Reasons) == 0 || r.Reasons[0].Code != "not_found" {
+		t.Fatal(r)
+	}
+}
+
+func TestRunHelpSelectors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, args := range [][]string{{"run", "--help"}, {"run", "-h"}, {"run", "--pool", "linux-boxes", "--help"}} {
+		var out, stderr bytes.Buffer
+		if code := run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatal(args, code, stderr.String())
+		}
+		for _, flag := range []string{"--machine", "--pool", "--wait-ready", "--suite", "--reuse-only", "--on", "fleet pool receipt ID", "--machine NOME [--request-id ID]"} {
+			if !strings.Contains(out.String(), flag) {
+				t.Fatal(args, flag, out.String())
+			}
+		}
+		if strings.Contains(out.String(), "protection repõe") {
+			t.Fatal("unrelated help", out.String())
+		}
+	}
+}
+
 func TestJobCLI(t *testing.T) {
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

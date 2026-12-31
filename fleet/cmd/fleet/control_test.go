@@ -4,7 +4,85 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"fleet/internal/control"
 )
+
+func TestRevisionNextAction(t *testing.T) {
+	op := &control.Operation{Status: "uncertain", Stage: "verify", Pending: &control.Call{Action: "verify"}}
+	op.ID = "trial"
+	if operationNext(op, false) != "operation get trial" {
+		t.Fatal("changed old verify")
+	}
+	op.Task = &control.RevisionCheck{}
+	for _, reason := range []string{"internal_error", "result_not_visible", "terminal_unconfirmed"} {
+		op.Reason = reason
+		if got := operationNext(op, false); got != "operation resume trial" {
+			t.Fatal(reason, got)
+		}
+	}
+	for _, reason := range []string{"identity_mismatch", "duplicate_environment", "duplicate_identity", "missing_identity"} {
+		op.Reason = reason
+		if got := operationNext(op, false); got != "operation get trial" {
+			t.Fatal(reason, got)
+		}
+	}
+	op.Pending = nil
+	op.Reason = "internal_error"
+	if got := operationNext(op, false); got != "operation get trial" {
+		t.Fatal(got)
+	}
+}
+
+func TestTurnWaitNextAction(t *testing.T) {
+	op := &control.Operation{Stage: "bootstrap", Pending: &control.Call{Action: "bootstrap"}}
+	op.ID = "trial"
+	for _, status := range []string{"running", "uncertain"} {
+		op.Status = status
+		if got := operationNext(op, false); got != "operation get trial" {
+			t.Fatal("offered an unapproved wait", got)
+		}
+		if got := operationNext(op, true); got != "operation resume trial" {
+			t.Fatal("lost the original request", got)
+		}
+	}
+}
+
+func TestIdentityConflictCannotOfferResume(t *testing.T) {
+	for _, action := range []string{"create", "adopt", "verify"} {
+		op := &control.Operation{Status: "uncertain", Stage: action, Pending: &control.Call{Action: action}}
+		op.ID = "trial"
+		for _, reason := range []string{"identity_mismatch", "duplicate_environment", "duplicate_identity", "missing_identity"} {
+			op.Reason = reason
+			for _, wait := range []bool{false, true} {
+				if got := operationNext(op, wait); got != "operation get trial" {
+					t.Errorf("action %q reason %q wait %t: %q", action, reason, wait, got)
+				}
+			}
+		}
+		op.Reason = "lookup_inconclusive"
+		if action != "verify" && operationNext(op, false) != "operation resume trial" {
+			t.Errorf("%s lost its lookup", action)
+		}
+	}
+}
+
+func TestNextActionRequiresOriginalWorkload(t *testing.T) {
+	op := &control.Operation{Status: "blocked", Reason: "workload_mode_required"}
+	op.ID = "trial"
+	if got := operationNext(op, false); got != "operation get trial" {
+		t.Fatal(got)
+	}
+	op.Workload = "compute"
+	if got := operationNext(op, false); got != "operation resume trial" {
+		t.Fatal(got)
+	}
+	op.Status, op.Reason = "uncertain", "manual_reconciliation_required"
+	op.Pending = &control.Call{Action: "create"}
+	if got := operationNext(op, false); got != "operation get trial" {
+		t.Fatal(got)
+	}
+}
 
 func TestControlCLI(t *testing.T) {
 	home, err := filepath.EvalSymlinks(t.TempDir())

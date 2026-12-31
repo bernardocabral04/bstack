@@ -532,7 +532,10 @@ def cleanup(trial, collected, state):
             need(not any(p.is_symlink() for p in root.rglob("*")), "unexpected_file")
             if not finished.exists():
                 # Survives the folder, so the same request can never be launched again.
-                write_new(finished, {**done, "requestId": manifest["requestId"], "at": time.time()})
+                # The exported JSON can have different whitespace. Keep the
+                # same canonical manifest digest the offline reader verifies.
+                write_new(finished, {**done, "requestId": manifest["requestId"], "at": time.time(),
+                                     "manifestSha256": hashlib.sha256(canonical(manifest)).hexdigest()})
             shutil.rmtree(root)
         for file in (state / "claims").glob("*.json"):
             if json.loads(file.read_bytes())["trial"] == trial:

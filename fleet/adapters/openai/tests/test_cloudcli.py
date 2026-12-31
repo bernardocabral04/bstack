@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from test_adapter import CONFIG, HERE, OTHER, PROFILE, UUID, request
 from fleet_openai import cloudcli, config, tasks
-from fleet_openai.adapter import Adapter, main
+from test_adapter import Adapter, main
 from fleet_openai.protocol import Outcome
 from fleet_openai.state import Journal
 
@@ -117,6 +117,19 @@ class CliCase(unittest.TestCase):
 
 
 class ConfigTests(CliCase):
+    def test_explicit_creation_and_saved_resume_use_distinct_arguments(self):
+        from fleet_openai import eligibility
+        environment = WORKSPACE + "~asenvcfg_private001"
+        client = dict(workspace=WORKSPACE, user="user-12345678")
+        tail = ["--json", "--skip-git-repo-check", "-c", f'forced_chatgpt_workspace_id="{WORKSPACE}"']
+        with patch.dict(os.environ, {"CODEX_MODEL": "other", "OPENAI_MODEL": "other"}):
+            creation = cloudcli.create_args(environment, client)
+            resume = cloudcli.resume_args(UUID, client)
+        self.assertEqual(creation, ["exec", "--cloud", "--env", environment, *tail, "--model", "gpt-6-luna", "-"])
+        self.assertEqual(creation[-2], eligibility.MODEL)
+        self.assertEqual(resume, ["exec", "resume", "--cloud", *tail, UUID, "-"])
+        self.assertFalse(self.calls())
+
     def test_saved_environment_with_owner(self):
         target = self.cfg["targets"]["cloud"]
         saved = WORKSPACE + "~asenvcfg_" + "a" * 32
@@ -186,7 +199,7 @@ class LifecycleTests(CliCase):
         self.assertEqual(self.reason("lookup"), ("ok", "prepared"))
         [call] = self.calls()
         self.assertEqual(call["args"], ["exec", "--cloud", "--env", "cloudenv0001", "--json", "--skip-git-repo-check",
-                                        "-c", f'forced_chatgpt_workspace_id="{WORKSPACE}"', "-"])
+                                        "-c", f'forced_chatgpt_workspace_id="{WORKSPACE}"', "--model", "gpt-6-luna", "-"])
         self.assertIn(rec["nonce"], call["prompt"])
         self.assertTrue(call["prompt"].endswith("```"))
         self.assertFalse({"CPA_POOL_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"} & set(call["env"]))
@@ -383,14 +396,22 @@ class SubmissionTests(CliCase):
 
 
 class ProcessTests(CliCase):
-    """The real executable, killed after the send. Uses python3 because this path needs no MCP."""
+    """Real launchers refuse a turn. A disposable launcher exercises lost replies after a synthetic send."""
 
-    def run_adapter(self, action, entry="fleet-openai", **kw):
-        path = self.tmp / "openai.json"
+    def run_adapter(self, action, entry=None, **kw):
+        path = self.tmp / ".config/fleet/openai.json"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.write_text(json.dumps(self.cfg))
         path.chmod(0o600)
         env = {"HOME": str(self.tmp), "PATH": os.environ["PATH"], "FLEET_OPENAI_CONFIG": str(path)}
-        p = subprocess.Popen([sys.executable, "-B", str(HERE.parent / entry)], text=True, env=env,
+        if entry is None:
+            lab = HERE / "launcher.py"
+            program = self.tmp / "fleet-openai-cli"
+            if not program.exists():
+                program.write_text(lab.read_text().replace("@REPO@", str(HERE.parents[2])))
+        else:
+            program = HERE.parent / entry
+        p = subprocess.Popen([sys.executable, "-IBS", str(program)], text=True, env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         p.stdin.write(request(action, **kw))
         p.stdin.close()
@@ -404,11 +425,11 @@ class ProcessTests(CliCase):
             p.wait()
             return out["status"], out["reason"]
 
-        self.assertEqual(ask("fleet-openai-cli"), ("ok", "preflight_ready"))
+        self.assertEqual(ask("fleet-openai-cli"), ("blocked", "provider_turn_unconfirmed"))
         self.cfg.update(operator="Bernardo")
         self.cfg["targets"]["dev"] = CONFIG["targets"]["dev"]
-        self.assertEqual(ask("fleet-openai"), ("ok", "preflight_ready"))
-        self.assertEqual(ask("fleet-openai-cli")[0], "blocked")
+        self.assertEqual(ask("fleet-openai"), ("blocked", "provider_turn_unconfirmed"))
+        self.assertEqual(ask("fleet-openai-cli"), ("blocked", "cli_target_required"))
         self.assertEqual(self.calls(), [])
 
     def test_killed_adapter_is_reconciled_by_a_new_process(self):
@@ -486,6 +507,7 @@ class RecoverTurnTests(CliCase):
         for call in (*refused, last):
             self.assertEqual(call["args"][:3], ["exec", "resume", "--cloud"])
             self.assertEqual(call["args"][-2:], [UUID, "-"])
+            self.assertFalse({"--model", "-m", "--env", "--effort"} & set(call["args"]))
             # The follow-up has neither the script nor the challenge that an answer must contain.
             for private in ("```", "guest.py", rec["nonce"]):
                 self.assertNotIn(private, call["prompt"])

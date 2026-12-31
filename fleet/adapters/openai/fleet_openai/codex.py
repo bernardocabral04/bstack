@@ -10,7 +10,7 @@ import os
 import re
 import time
 
-from .protocol import EXTERNAL_ID, Outcome, blocked, uncertain
+from .protocol import EXTERNAL_ID, Outcome, blocked, require_emitter, uncertain
 
 START = "https://chatgpt.com/"
 TASK = re.compile(r"https://chatgpt\.com/local/(" + EXTERNAL_ID.pattern + r")")
@@ -126,8 +126,9 @@ def unavailable(s, nonce):
             and 'heading "ChatGPT said:"' not in conversation)
 
 
-async def create_task(page, environment, message, before_send):
+async def create_task(page, environment, message, before_send, *, emitter=None):
     """Send one new task. Returns its UUID. Never sends twice."""
+    sender = require_emitter(emitter)
     cfg = page.cfg
     await page.open(START)
     s = ""
@@ -173,8 +174,7 @@ async def create_task(page, environment, message, before_send):
     if not signed_in(s, cfg["operator"]) or not location(s, environment) or not model_selected(s, label):
         raise blocked("page_changed")
     send = ref(s, r'button "Send" \[ref=')
-    before_send()
-    await page.call("browser_click", target=send)
+    await sender.click(page, send, before_send)
     for _ in range(40):
         await page.sleep(0.8)
         try:
@@ -348,21 +348,29 @@ async def archive_task(page, rec, parse, mark):
 
 
 async def archived(page, url, *, strict=False):
-    """Only an explicit archive state on the original task URL is sufficient."""
+    """Require two independent views on the exact task, with no remaining active row."""
+    first = False
+    active_row = re.compile(r"^\s*- /url: (?:https://chatgpt\.com)?" + re.escape(url[len(START)-1:]) + r"(?:[?#\s]|$)", re.M)
     for _ in range(24):
         await page.sleep(1)
         s = await page.snapshot(url)
-        if strict and (re.findall(r"^- Page URL: (.*)$", s, re.M) != [url]
-                       or not signed_in(s.partition("- main [ref=")[0], page.cfg["operator"])):
+        head, main, _ = s.partition("- main [ref=")
+        if (re.findall(r"^(?:- )?Page URL: (.*)$", s, re.M) != [url]
+                or (strict and not main) or not signed_in(head, page.cfg["operator"])
+                or running(s) or active_row.search(head)
+                or "This chat is archived" not in s or 'button "Unarchive and open"' not in s):
+            first = False
             continue
-        if (signed_in(s, page.cfg["operator"]) and "This chat is archived" in s
-                and 'button "Unarchive and open"' in s):
+        if first:
             return
+        first = True
+        await page.call("browser_navigate", url=url)
     raise uncertain("archive_unconfirmed")
 
 
-async def follow_task(page, rec, previous, message, mark):
+async def follow_task(page, rec, previous, message, mark, *, emitter=None):
     """Submit at most once to an idle, identified task with its prior receipt."""
+    sender = require_emitter(emitter)
     url = task_url(rec["externalId"])
     state, prep, s = await read_task(page, rec["environment"], rec["externalId"], previous,
                                      wait=20, nonce=rec["nonce"], history=bool(rec.get("guest")))
@@ -379,8 +387,7 @@ async def follow_task(page, rec, previous, message, mark):
             or not task_environment(s, rec["environment"], rec["nonce"])):
         raise blocked("page_changed")
     send = ref(s, r'button "Send" \[ref=')
-    mark()
-    await page.call("browser_click", target=send)
+    await sender.click(page, send, mark)
 
 
 async def wait_follow(page, rec, parse):

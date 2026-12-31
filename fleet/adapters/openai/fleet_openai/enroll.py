@@ -1,14 +1,16 @@
 """Operator commands of the strict CLI route. They send no prompt and create no Cloud task.
 
     fleet-openai-cli whoami CODEX HOME    the IDs to pin, read from the login of a dedicated home
-    fleet-openai-cli check [TARGET]       every condition of a real run at once, without private IDs
+    fleet-openai-cli check [TARGET]       login and account binding, without private IDs
+    fleet-openai-cli eligibility [TARGET] read-only checks and missing Cloud permissions
+    fleet-openai-cli usage TASK [TARGET]  what a task that already ran consumed, by the service's estimate
 """
 import json
 
 from . import cloudcli, config, identity
 from .protocol import Outcome, blocked
 
-USAGE = "usage: fleet-openai-cli [whoami CODEX HOME | check [TARGET]]"
+USAGE = "usage: fleet-openai-cli [whoami CODEX HOME | check [TARGET] | eligibility [TARGET] | usage TASK [TARGET]]"
 
 
 def answer(status, **fields):
@@ -17,8 +19,10 @@ def answer(status, **fields):
 
 def whoami(path, home):
     """Shows private IDs, to the person who configures the target. `check` never does."""
-    codex = config.codex({"path": path, "version": cloudcli.REVIEWED[-1], "home": home})
-    cloudcli.check_version(codex)
+    # whoami has no configured version. Validate the paths first, then
+    # identify one reviewed version in a single read before opening the client.
+    codex = config.codex({"path": path, "version": cloudcli.LEGACY_VERSION, "home": home})
+    codex["version"] = cloudcli.read_version(codex)
     return answer("ok", **identity.read(codex, cloudcli.environment(codex)))
 
 
@@ -51,6 +55,12 @@ def check(name=""):
 
 
 def main(args):
+    if args and args[0] == "eligibility":
+        from . import eligibility
+        return eligibility.run(args[1:])
+    if args and args[0] == "usage":
+        from . import eligibility_usage
+        return eligibility_usage.run(args[1:])
     try:
         if args[0] == "whoami" and len(args) == 3:
             return whoami(*args[1:])

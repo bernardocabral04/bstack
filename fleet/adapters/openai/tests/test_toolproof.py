@@ -229,3 +229,21 @@ class Hybrid(CliCase):
                                             '    - paragraph [ref=x2]: Starting\n  - button "Ran command"')
         self.assertEqual(self.reason("bootstrap", externalId=UUID), ("ok", "prepared"))
         self.assertEqual(len(self.calls()), 1)
+
+    def test_lost_archive_rechecks_the_exact_client_log(self):
+        self.verified()
+        self.ui.lost = True
+        pending = dict(self.task, requestId="destroy-1")
+        self.assertEqual(self.reason("destroy", **pending), ("uncertain", "archive_unconfirmed"))
+        original = self.journal.get("op-1")
+        log = self.adapter.runs.events(original["nonce"])
+        raw = log.read_bytes()
+        log.write_bytes(raw.replace(b"input_tokens", b"other_tokens"))
+        self.adapter = self.new_adapter()
+        self.adapter.browser = self.ui.browser
+        self.assertEqual(self.reason("check_archive", **pending), ("uncertain", "archive_unconfirmed"))
+        self.assertEqual(self.journal.get("op-1"), original)
+        log.write_bytes(raw)
+        self.assertEqual(self.reason("check_archive", **pending), ("ok", "archived"))
+        self.assertEqual(self.journal.get("op-1"), dict(original, archive="done"))
+        self.assertEqual((self.ui.archive_count, len(self.calls()), self.worked()), (1, 1, 1))

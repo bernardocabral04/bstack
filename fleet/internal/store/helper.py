@@ -9,6 +9,7 @@ VER = 1
 MAX = 16 << 20
 SCHEMA = "CREATE TABLE state(id INTEGER PRIMARY KEY CHECK (id = 1), doc BLOB NOT NULL, sha256 TEXT NOT NULL)"
 PROTO, UNSAFE, CORRUPT, VERSION, BUSY, INVALID, LARGE, HOLD, ABORTED, IO = range(20, 30)
+BEGIN = {"read": "BEGIN", "update": "BEGIN IMMEDIATE", "exclusive": "BEGIN EXCLUSIVE"}
 
 
 class Fail(Exception):
@@ -106,7 +107,7 @@ def emit(doc):
 
 def main():
     op, path, busy, hold = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
-    if op not in ("read", "update") or not os.path.isabs(path):
+    if op not in BEGIN or not os.path.isabs(path):
         raise Fail(PROTO)
     os.umask(0o077)
     if not private(os.path.dirname(path), stat.S_IFDIR):
@@ -114,7 +115,7 @@ def main():
     if not private(path, stat.S_IFREG) and op == "read":
         emit(None)
         return
-    mode = "rwc" if op == "update" else "rw"
+    mode = "rw" if op == "read" else "rwc"
     uri = "file:" + urllib.parse.quote(path) + "?mode=" + mode
     db = sqlite3.connect(uri, uri=True, timeout=busy, isolation_level=None)
     try:
@@ -122,7 +123,7 @@ def main():
             raise Fail(UNSAFE)
         db.execute("PRAGMA trusted_schema = OFF")
         db.execute("PRAGMA synchronous = FULL")
-        db.execute("BEGIN IMMEDIATE" if op == "update" else "BEGIN")
+        db.execute(BEGIN[op])
         cur = load(db)
         emit(cur)
         if op == "read":

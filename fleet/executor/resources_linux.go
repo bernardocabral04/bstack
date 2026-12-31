@@ -47,7 +47,12 @@ func systemResources(home string, heavy bool) (Resources, error) {
 	r.FreeDisk = fs.Bavail * uint64(fs.Frsize)
 	r.Cores = runtime.NumCPU()
 	if heavy {
-		r.Scopes, err = heavyScopes()
+		rows, err := runningHeavyScopes()
+		if err != nil {
+			return r, err
+		}
+		group, _ := os.ReadFile("/proc/self/cgroup")
+		r.recordScopes(rows, string(group))
 	}
 	return r, err
 }

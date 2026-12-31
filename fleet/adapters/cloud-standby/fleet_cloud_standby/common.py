@@ -88,6 +88,21 @@ def file_digest(path):
         return sha256_bytes(f.read())
 
 
+def stray_python(path):
+    """Importable code at `path` or below it, like strayPython in internal/control/policy.go."""
+    name = os.path.basename(path)
+    if name.startswith(".") or name in ("__pycache__", "tests"):
+        return False
+    if name.endswith((".py", ".pyc", ".so")):
+        return True
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode) and any(stray_python(os.path.join(path, n)) for n in os.listdir(path))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def adapter_digest(path):
     """Same value as `fleet adapter digest` (internal/control/policy.go AdapterDigest)."""
     path = str(path)
@@ -99,12 +114,17 @@ def adapter_digest(path):
         d = os.path.dirname(path)
         files += [os.path.join(d, "fleet_host.py"), os.path.join(d, "probe.sh")]
     elif base in ("fleet-openai", "fleet-anthropic"):
-        pkg = os.path.join(os.path.dirname(path), base.replace("-", "_"))
+        folder = os.path.dirname(path)
+        pkg = os.path.join(folder, base.replace("-", "_"))
         try:
             names = sorted(os.listdir(pkg))
+            beside = [os.path.join(folder, n) for n in os.listdir(folder)]
         except OSError:
             raise Stop("blocked", "adapter_unsafe")
         files += [os.path.join(pkg, n) for n in names if n.endswith(".py")]
+        others = [f for f in beside if f != pkg] + [os.path.join(pkg, n) for n in names if not n.endswith(".py")]
+        # uv would choose the dependencies from the lock file.
+        require(not os.path.lexists(path + ".lock") and not any(map(stray_python, others)), "blocked", "adapter_unsafe")
         if len(files) == 1:
             raise Stop("blocked", "adapter_unsafe")
     h = hashlib.sha256()

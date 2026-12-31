@@ -52,10 +52,16 @@ func (e *Engine) selectPair() error {
 	if json.Unmarshal(b, &h) != nil {
 		return ErrState
 	}
-	if h.Mirror != nil && h.Mirror.ID == p.Next.ID {
+	e.selectRecordedPair(h.Mirror)
+	return nil
+}
+
+// Callers already holding the store lock must use their current snapshot
+// instead of opening a nested SQLite read to resolve the effective pair.
+func (e *Engine) selectRecordedPair(m *mirror) {
+	if p := e.Policy.Protection; p != nil && m != nil && m.ID == p.Next.ID {
 		e.Policy.Replica = &p.Next
 	}
-	return nil
 }
 
 // Transfer the observed grant into a fenced, ownerless snapshot. Consume

@@ -129,6 +129,65 @@ func TestCheckTaskIsRemovedOnFinish(t *testing.T) {
 	}
 }
 
+func TestFinishKeepsSourceUntilConfirmed(t *testing.T) {
+	for _, step := range []string{"before-delivery", "lost-reply"} {
+		t.Run(step, func(t *testing.T) {
+			p := newPair(t)
+			write(t, filepath.Join(p.srcRepo, "a.txt"), "dois\n")
+			prep := p.mustCLI(t, p.src, "sync", "beta", p.dstRepo, "--kind", "check", "--apply")
+			id := prep["id"].(string)
+			file := filepath.Join(p.src.state, "outgoing", id+".json")
+			ref := p.src.taskRefPrefix() + id
+			before, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := p.src.transport
+			attempts := 0
+			p.src.transport = func(name string, m Machine, op string, req []byte) ([]byte, error) {
+				attempts++
+				if op != "finish" || attempts != 1 {
+					t.Fatalf("unexpected request %s on attempt %d", op, attempts)
+				}
+				if step == "lost-reply" {
+					if _, err := send(name, m, op, req); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil, errorString("connection interrupted")
+			}
+			if code, _, _ := p.cli(t, p.src, "finish", id); code != 1 || attempts != 1 {
+				t.Fatalf("code=%d attempts=%d", code, attempts)
+			}
+			if after, err := os.ReadFile(file); err != nil || !bytes.Equal(after, before) {
+				t.Fatalf("outgoing record changed: %v", err)
+			}
+			if got := sh(t, p.env, p.srcRepo, "rev-parse", ref); got != prep["initial"] {
+				t.Fatalf("source ref changed: %s", got)
+			}
+			p.src.transport = send
+			pending := p.mustCLI(t, p.dst, "gc", "local")
+			if step == "before-delivery" {
+				if status, _ := pending[id].(string); !strings.HasPrefix(status, "pendente") {
+					t.Fatal(pending)
+				}
+				if result := p.mustCLI(t, p.src, "collect", id); result["final"] != prep["initial"] {
+					t.Fatal(result)
+				}
+			} else if len(pending) != 0 || !exists(filepath.Join(p.dst.state, "finished", id+".json")) {
+				t.Fatalf("missing destination receipt: %v", pending)
+			}
+			done := p.mustCLI(t, p.src, "finish", id)
+			if step == "lost-reply" && done["confirmed"] != true {
+				t.Fatalf("expected the original confirmation: %v", done)
+			}
+			if exists(file) || exists(p.dst.worktree(id)) || sh(t, p.env, p.srcRepo, "for-each-ref", ref) != "" {
+				t.Fatal("transfer still open")
+			}
+		})
+	}
+}
+
 func TestCheckTaskRefusesApplyingChanges(t *testing.T) {
 	p := newPair(t)
 	id := p.mustCLI(t, p.src, "sync", "beta", p.dstRepo, "--kind", "check", "--apply")["id"].(string)
@@ -414,5 +473,87 @@ func TestSSHTransportKeepsErrorMessage(t *testing.T) {
 	_, err := sshTransport("worker", env)("beta", Machine{Host: "beta", SSH: "beta.invalid"}, "gc", []byte(`{}`))
 	if err == nil || err.Error() != "Host key verification failed." {
 		t.Fatalf("erro %v", err)
+	}
+}
+
+func TestSSHInspectionConnectionBudget(t *testing.T) {
+	env, path := fakeSSH(t)
+	_, err := sshTransport(NativeWorker, env)("beta", Machine{Host: "beta", SSH: "beta.invalid"}, "inspect", []byte(`{"op":"inspect"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-oBatchMode=yes", "-oConnectTimeout=12", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oControlMaster=no", "-oControlPath=none", "-oControlPersist=no", "--", "beta.invalid", NativeWorker}
+	if got := strings.Split(strings.TrimSuffix(string(body), "\n"), "\n"); !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
+}
+
+func TestSSHTransferConnectionBudget(t *testing.T) {
+	env, path := fakeSSH(t)
+	send := sshTransport(NativeWorker, env)
+	split := Machine{Host: "beta", SSH: "commands.invalid", TransferSSH: "files.invalid"}
+	single := Machine{Host: "beta", SSH: "commands.invalid"}
+	for _, tc := range []struct {
+		machine Machine
+		op      string
+		alias   string
+		budget  string
+	}{
+		{split, "gc", split.TransferSSH, "12"},
+		{split, "preflight", split.TransferSSH, "12"},
+		{split, "prepare", split.TransferSSH, "12"},
+		{split, "collect", split.TransferSSH, "12"},
+		{split, "finish", split.TransferSSH, "12"},
+		{split, "inspect", split.SSH, "12"},
+		{split, "status", split.SSH, "4"},
+		{single, "finish", single.SSH, "4"},
+	} {
+		t.Run(tc.alias+"/"+tc.op, func(t *testing.T) {
+			if _, err := send("beta", tc.machine, tc.op, []byte("{}")); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			want := []string{"-oBatchMode=yes", "-oConnectTimeout=" + tc.budget, "-oStrictHostKeyChecking=yes",
+				"-oForwardAgent=no", "-oControlMaster=no", "-oControlPath=none", "-oControlPersist=no",
+				"--", tc.alias, NativeWorker}
+			if !slices.Equal(got, want) {
+				t.Fatalf("ssh: %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSSHTransferFailureIsNotRetried(t *testing.T) {
+	env, path := fakeSSH(t)
+	fake := filepath.Join(filepath.Dir(path), "ssh")
+	script := `#!/bin/sh
+printf '%s\n' "$@" >>"$FAKE_SSH_ARGS"
+/bin/cat >/dev/null
+echo 'connection timed out' >&2
+exit 255
+`
+	if err := os.WriteFile(fake, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := Machine{Host: "beta", SSH: "commands.invalid", TransferSSH: "files.invalid"}
+	_, err := sshTransport(NativeWorker, env)("beta", m, "finish", []byte("{}"))
+	if err == nil || err.Error() != "connection timed out" {
+		t.Fatalf("unexpected SSH result: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if !slices.Equal(got, sshArgs(m.TransferSSH, NativeWorker, true)) {
+		t.Fatalf("expected one attempt through the transfer entry, got %q", got)
 	}
 }

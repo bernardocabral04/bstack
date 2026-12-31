@@ -50,13 +50,13 @@ func flagsFor(args []string) (flags, error) {
 			return f, control.ErrInput
 		}
 		switch k {
-		case "--pool", "--wait", "--provision", "--on", "--external-id", "--name", "--request-id", "--file", "--profile", "--generation", "--fault", "--expect", "--diagnostic", "--sha256", "--confirm":
+		case "--pool", "--wait", "--provision", "--on", "--external-id", "--name", "--request-id", "--file", "--profile", "--generation", "--fault", "--expect", "--diagnostic", "--sha256", "--confirm", "--loss-sha256", "--receipt":
 			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 				return f, control.ErrInput
 			}
 			f.values[k] = args[0]
 			args = args[1:]
-		case "--stdin", "--notify-ready", "--json", "--simulate", "--dry-run", "--once", "--managed", "--enqueue", "--included-only", "--verify-only":
+		case "--stdin", "--notify-ready", "--json", "--simulate", "--dry-run", "--once", "--managed", "--enqueue", "--reuse-only", "--included-only", "--verify-only":
 			f.values[k] = "true"
 		default:
 			return f, control.ErrInput
@@ -183,6 +183,15 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 	if sim {
 		r.Source = "simulation"
 	}
+	operationResult := func(data any, err error) (any, error) {
+		if op, ok := data.(*control.Operation); ok && op != nil && err == nil {
+			r.RefusalDetail = e.ArdiaRefusal(op)
+			if op.Status == "uncertain" || op.Status == "running" {
+				r.Next = operationNext(op, e.ResumeTurnWait(op))
+			}
+		}
+		return data, err
+	}
 	switch a[0] {
 	case "warm":
 		if len(a) != 2 || (a[1] != "status" && a[1] != "reconcile") || !f.allows() || len(f.argv) != 0 {
@@ -198,7 +207,8 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 		return e.Warm(ctx, a[1] == "reconcile")
 	case "run", "thread":
 		if v["--pool"] != "" {
-			if len(a) != 1 || a[0] != "run" || v["--pool"] != "cloud" || !f.allows("--pool", "--request-id", "--wait", "--dry-run", "--enqueue") || len(f.argv) == 0 {
+			if len(a) != 1 || a[0] != "run" || v["--pool"] != "cloud" || !f.allows("--pool", "--request-id", "--wait", "--dry-run", "--enqueue", "--reuse-only") ||
+				v["--enqueue"] != "" && v["--reuse-only"] != "" || len(f.argv) == 0 {
 				return nil, control.ErrInput
 			}
 			r.Command = "run --pool cloud"
@@ -229,7 +239,9 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 			}
 			until := time.Now().Add(time.Duration(seconds) * time.Second)
 			run := e.CloudRun
-			if v["--enqueue"] != "" {
+			if v["--reuse-only"] != "" {
+				run = e.ReuseCloud
+			} else if v["--enqueue"] != "" {
 				run = e.EnqueueWarm
 				if v["--wait"] == "" {
 					until = time.Time{}
@@ -239,7 +251,7 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 			if dry && err == nil {
 				r.Status = "planned"
 			}
-			return reply, err
+			return operationResult(reply, err)
 		}
 		if len(a) != 1 || !f.allows("--on", "--name", "--request-id", "--stdin", "--provision", "--file", "--wait") || v["--file"] != "" && v["--provision"] == "" || v["--on"] == "" || v["--request-id"] == "" {
 			return nil, control.ErrInput
@@ -277,10 +289,20 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 		}
 		return result, err
 	case "job":
-		if len(a) != 3 || !f.allows() {
+		if len(a) == 3 && a[1] == "revoke-project" {
+			if !f.allows("--receipt") || v["--receipt"] == "" {
+				return nil, control.ErrInput
+			}
+			r.Command += " " + a[1]
+			return e.RevokeProject(ctx, a[2], v["--receipt"])
+		}
+		if len(a) != 3 || !f.allows("--loss-sha256") || v["--loss-sha256"] != "" && a[1] != "discard" {
 			return nil, control.ErrInput
 		}
 		r.Command += " " + a[1]
+		if loss := v["--loss-sha256"]; loss != "" {
+			return e.DiscardLostProject(ctx, a[2], loss)
+		}
 		if a[1] == "cancel-queued" {
 			return e.CancelWarm(a[2])
 		}
@@ -318,6 +340,10 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 				return nil, control.ErrInput
 			}
 			r.Command = "doctor cloud"
+			r.Capacity = &capacityEvidence{Basis: "local_policy"}
+			if e.Simulated {
+				r.Capacity.Basis = "simulation"
+			}
 			return e.CloudDoctor(v["--file"], v["--profile"])
 		}
 		if !f.allows("--managed") || len(a) != 1 && a[0] != "inspect" || a[0] == "inspect" && len(a) != 2 {
@@ -417,6 +443,10 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 			r.Command = "operation releases"
 			return e.Releases()
 		}
+		if len(a) == 2 && a[1] == "release-audit" && v["--json"] != "" && f.allows() {
+			r.Command = "operation release-audit"
+			return e.ReleaseAudit()
+		}
 		if len(a) == 2 && a[1] == "record-evidence" && v["--stdin"] != "" && f.allows("--stdin", "--confirm") {
 			r.Command = "operation record-evidence"
 			return e.RecordEvidence(os.Stdin, v["--confirm"])
@@ -439,9 +469,9 @@ func execute(ctx context.Context, f flags, r *result, progress io.Writer) (any, 
 		r.Command += " " + a[1]
 		switch a[1] {
 		case "get":
-			return e.Get(a[2])
+			return operationResult(e.Get(a[2]))
 		case "resume":
-			return e.Resume(ctx, a[2])
+			return operationResult(e.Resume(ctx, a[2]))
 		case "cancel":
 			return e.Cancel(a[2])
 		}
@@ -489,6 +519,25 @@ func interactive() bool {
 	fi, err := os.Stdin.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
+func operationNext(op *control.Operation, inspectWait bool) string {
+	switch {
+	case op.Stage == "cleanup_pending", op.Reason == "dispatch_withdrawn", op.Reason == "observation_expired":
+		return "inspect " + op.Name + " --managed"
+	case op.NeedsReconciliation():
+		return "operation get " + op.ID
+	case inspectWait:
+		return "operation resume " + op.ID
+	case op.Status == "running", op.Status == "queued":
+		return "operation get " + op.ID
+	case op.Status == "uncertain":
+		p := op.Pending
+		if p == nil || p.Action != "create" && p.Action != "adopt" && !op.ResumeRevisionCheck() {
+			return "operation get " + op.ID
+		}
+	}
+	return "operation resume " + op.ID
+}
+
 func controlRun(args []string, out, errOut io.Writer) int {
 	r := result{Version: 1, Source: "fleet", Status: "ok", At: time.Now().UTC(), Reasons: []fleet.Reason{}}
 	f, err := flagsFor(args)
@@ -507,6 +556,10 @@ func controlRun(args []string, out, errOut io.Writer) int {
 			code = r.fail("invalid_arguments", "", 2)
 		case errors.Is(err, control.ErrMissing):
 			code = r.fail("not_found", "", 2)
+		case errors.Is(err, control.ErrIdentity):
+			code = r.fail("identity_incomplete", "", 3)
+		case errors.Is(err, control.ErrEarlyRelease):
+			code = r.fail("release_before_retirement", "", 3)
 		case errors.Is(err, control.ErrConflict):
 			code = r.fail("request_conflict", "", 2)
 		case errors.Is(err, control.ErrTransportBlocked):
@@ -526,6 +579,11 @@ func controlRun(args []string, out, errOut io.Writer) int {
 		r.Status = "planned"
 	} else if report, ok := r.Data.(control.ReleaseReport); ok && report.Pending > 0 {
 		r.Status, code = "cleanup_pending", 5
+	} else if audit, ok := r.Data.(control.ReleaseAudit); ok && !audit.Complete {
+		r.Status, code = "unconfirmed", 5
+		for _, reason := range audit.Reasons {
+			r.Reasons = append(r.Reasons, fleet.Reason{Code: reason})
+		}
 	} else if item, ok := r.Data.(control.ReleaseCase); ok && !item.Released {
 		r.Status, r.Next, code = "cleanup_pending", "operation releases", 5
 		r.Reasons = append(r.Reasons, fleet.Reason{Code: item.Blocker})
@@ -622,13 +680,8 @@ func controlRun(args []string, out, errOut io.Writer) int {
 		case "uncertain":
 			code = 5
 		}
-		if code == 3 || code == 5 {
-			r.Next = "operation get " + op.ID
-			if op.Stage == "cleanup_pending" || op.Reason == "dispatch_withdrawn" || op.Reason == "observation_expired" {
-				r.Next = "inspect " + op.Name + " --managed"
-			} else if op.Status != "queued" && op.Status != "running" && (op.Status != "uncertain" || op.Pending != nil && (op.Pending.Action == "create" || op.Pending.Action == "adopt")) {
-				r.Next = "operation resume " + op.ID
-			}
+		if (code == 3 || code == 5) && r.Next == "" {
+			r.Next = operationNext(op, false)
 		}
 		if op.Reason != "" {
 			r.Reasons = append(r.Reasons, fleet.Reason{Code: op.Reason})
@@ -697,7 +750,7 @@ func controlRun(args []string, out, errOut io.Writer) int {
 				fmt.Fprintln(out, "  Avisos ·", strings.Join(c.Warnings, ", "))
 			}
 			if c.Uncertain+c.Cleanup > 0 {
-				fmt.Fprintf(out, "  Operações incertas %d · limpezas pendentes %d · consultar fleet status\n", c.Uncertain, c.Cleanup)
+				fmt.Fprintf(out, "  Operações incertas %d · limpezas ativas %d · arquivos sem confirmação %d · consultar fleet operation releases\n", c.Uncertain, c.CleanupActive, c.ArchivedUnverified)
 			}
 		}
 		if d.Selected == "" {
@@ -705,8 +758,28 @@ func controlRun(args []string, out, errOut io.Writer) int {
 		} else {
 			fmt.Fprintln(out, "Candidato para create auto ·", d.Selected)
 		}
+		if d.Selected != "" || d.Reuse.Slots > 0 {
+			fmt.Fprintln(out, "A seleção e as vagas resultam dos registos locais. A capacidade no fornecedor continua por confirmar.")
+		}
+		fmt.Fprintf(out, "Reutilização · %s · %d máquinas prontas · %d vagas para comandos aprovados\n", d.Reuse.State, d.Reuse.Ready, d.Reuse.Slots)
+		if d.Pool != nil {
+			fmt.Fprintln(out, "Pool configurado · relação com o perfil pedido ·", d.Pool.Relation)
+			for _, route := range d.Pool.Routes {
+				fmt.Fprintf(out, "  %s · %s · %s · comandos %d\n", route.Task, route.Effect, route.Path, route.Commands)
+				if len(route.Obstacles) > 0 {
+					fmt.Fprintln(out, "    Bloqueios locais ·", strings.Join(route.Obstacles, ", "))
+				}
+				if len(route.Unconfirmed) > 0 {
+					fmt.Fprintln(out, "    Por confirmar com o fornecedor ·", strings.Join(route.Unconfirmed, ", "))
+				}
+			}
+			fmt.Fprintln(out, "Esta leitura local não autoriza envios.")
+		}
 	case *control.Operation:
 		fmt.Fprintf(out, "%s · %s · %s · geração %d\n%s · %s · %s\n", d.ID, d.Action, d.Name, d.Generation, d.Status, d.Stage, d.Reason)
+		if r.RefusalDetail != "" {
+			fmt.Fprintln(out, "Recusa antes do envio ·", r.RefusalDetail)
+		}
 		for _, w := range d.Warnings {
 			fmt.Fprintln(out, "Aviso ·", w)
 		}
@@ -732,6 +805,11 @@ func controlRun(args []string, out, errOut io.Writer) int {
 		}
 		for _, why := range d.Obstacles {
 			fmt.Fprintln(out, "Bloqueio ·", why)
+		}
+		if x := d.Reuse; x != nil {
+			fmt.Fprintf(out, "Reutilização · candidatas %d · ocupadas %d · em retirada %d · prova desatualizada %d · sem autorização %d · executor cheio %d · outras %d\n",
+				x.Candidates, x.Occupied, x.Cleanup, x.Stale, x.Unauthorized, x.ExecutorBusy, x.Other)
+			fmt.Fprintln(out, "Recomendação ·", x.Recommendation)
 		}
 		for _, why := range d.Warnings {
 			fmt.Fprintln(out, "Aviso ·", why)

@@ -273,6 +273,8 @@ func parseRun(args []string) (suite bool, runtime *int, command []string, err er
 			runtime = &n
 		case strings.HasPrefix(a, "-"):
 			return false, nil, nil, usageError("opção desconhecida: " + a)
+		case a == "status":
+			return false, nil, nil, usageError("Usa fleet pool receipt ID --json ou indica -- antes de um programa chamado status.")
 		default:
 			return suite, runtime, args[i:], nil
 		}

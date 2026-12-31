@@ -57,11 +57,22 @@ var codes = map[int]error{
 // Read returns the committed document, or nil, nil when no state exists.
 // It never creates the directory or the file.
 func Read(path string) ([]byte, error) {
-	exists, err := check(path, false)
-	if err != nil || !exists {
+	return ReadContext(context.Background(), path)
+}
+
+// ReadContext is like Read, but cancellation interrupts the SQLite helper.
+func ReadContext(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	h, err := start("read", path)
+	exists, err := check(path, false)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ctx.Err()
+	}
+	h, err := start(ctx, "read", path)
 	if err != nil {
 		return nil, err
 	}
@@ -76,18 +87,40 @@ func Read(path string) ([]byte, error) {
 	return doc, nil
 }
 
-// Update applies mutate to the current document under an exclusive write
+// Update applies mutate to the current document under a BEGIN IMMEDIATE
 // transaction. mutate receives nil when no state exists. Returning an error
 // rolls back and returns that error unchanged. Returning the same bytes
 // writes nothing. The result must be a JSON object of at most MaxSize bytes.
 func Update(path string, mutate func([]byte) ([]byte, error)) error {
+	return UpdateContext(context.Background(), path, mutate)
+}
+
+// UpdateContext is like Update, but cancellation interrupts the SQLite helper.
+// mutate runs synchronously and must return before UpdateContext can return.
+// Once a full write has been sent, a lost commit reply can mean ErrUncertain
+// even if the caller's context has expired.
+func UpdateContext(ctx context.Context, path string, mutate func([]byte) ([]byte, error)) error {
+	return updateContext(ctx, "update", path, mutate)
+}
+
+// UpdateExclusiveContext is like UpdateContext but uses BEGIN EXCLUSIVE.
+// In rollback journal mode it waits for readers before calling mutate, so
+// checks in mutate do not precede a second wait for readers at commit.
+func UpdateExclusiveContext(ctx context.Context, path string, mutate func([]byte) ([]byte, error)) error {
+	return updateContext(ctx, "exclusive", path, mutate)
+}
+
+func updateContext(ctx context.Context, op, path string, mutate func([]byte) ([]byte, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if mutate == nil {
 		return ErrFailed
 	}
 	if _, err := check(path, true); err != nil {
 		return err
 	}
-	h, err := start("update", path)
+	h, err := start(ctx, op, path)
 	if err != nil {
 		return err
 	}
@@ -99,8 +132,14 @@ func Update(path string, mutate func([]byte) ([]byte, error)) error {
 	if heldHook != nil {
 		heldHook(h.cmd.Process)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	next, err := mutate(cur)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := validate(next); err != nil {
@@ -115,7 +154,13 @@ func Update(path string, mutate func([]byte) ([]byte, error)) error {
 	frame := make([]byte, 9, 9+len(next))
 	frame[0] = 'W'
 	binary.BigEndian.PutUint64(frame[1:], uint64(len(next)))
-	if _, err := h.in.Write(append(frame, next...)); err != nil {
+	frame = append(frame, next...)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A partial frame cannot commit. With a complete frame only the helper
+	// can tell us whether the transaction committed.
+	if n, _ := h.in.Write(frame); n != len(frame) {
 		return h.fail(ErrFailed)
 	}
 	h.sent = true
@@ -124,7 +169,7 @@ func Update(path string, mutate func([]byte) ([]byte, error)) error {
 	if _, err := io.ReadFull(h.out, ack[:]); err != nil || ack[0] != 'C' {
 		return h.fail(ErrUncertain)
 	}
-	h.finish()
+	// The acknowledgement is authoritative even if cancellation races Wait.
 	return nil
 }
 
@@ -200,6 +245,7 @@ func private(name string, dir bool) (bool, error) {
 
 type helper struct {
 	cmd    *exec.Cmd
+	parent context.Context
 	ctx    context.Context
 	cancel context.CancelFunc
 	in     io.WriteCloser
@@ -209,12 +255,12 @@ type helper struct {
 	err    error
 }
 
-func start(op, path string) (*helper, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), lockWait+holdLimit+15*time.Second)
+func start(parent context.Context, op, path string) (*helper, error) {
+	ctx, cancel := context.WithTimeout(parent, lockWait+holdLimit+15*time.Second)
 	secs := func(d time.Duration) string { return strconv.FormatFloat(d.Seconds(), 'f', 3, 64) }
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", script, op, path, secs(lockWait), secs(holdLimit))
 	cmd.WaitDelay = time.Second
-	h := &helper{cmd: cmd, ctx: ctx, cancel: cancel}
+	h := &helper{cmd: cmd, parent: parent, ctx: ctx, cancel: cancel}
 	var err error
 	if h.in, err = cmd.StdinPipe(); err == nil {
 		if h.out, err = cmd.StdoutPipe(); err == nil {
@@ -223,6 +269,9 @@ func start(op, path string) (*helper, error) {
 	}
 	if err != nil {
 		cancel()
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
 		return nil, ErrFailed
 	}
 	return h, nil
@@ -279,13 +328,24 @@ func (h *helper) finish() error {
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
-		h.err = nil
+		if !h.sent {
+			h.err = h.parent.Err()
+		}
 	case errors.As(err, &exit) && exit.Exited():
-		if h.err = codes[exit.ExitCode()]; h.err == nil {
+		code := exit.ExitCode()
+		h.err = codes[code]
+		// ABORTED (28) can mean send(C) failed after COMMIT. IO (29)
+		// and unknown exits cannot prove rollback either.
+		if h.sent && (code == 28 || code == 29 || h.err == nil) {
+			h.err = ErrUncertain
+		} else if h.err == nil {
 			h.err = ErrFailed
 		}
 	case h.sent:
+		// Only the caller that actually read 'C' can confirm this write.
 		h.err = ErrUncertain
+	case h.parent.Err() != nil:
+		h.err = h.parent.Err()
 	case expired:
 		h.err = ErrTimeout
 	default:

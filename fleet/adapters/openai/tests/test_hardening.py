@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from test_adapter import AdapterCase, CONFIG, PROFILE, UUID, ENV_ID, BOOT, FakeChrome, request
 from fleet_openai import codex, config, profile as profiles, protocol, recovery
-from fleet_openai.adapter import Adapter, main
+from test_adapter import Adapter, main
 from fleet_openai.protocol import Outcome
 from fleet_openai.state import Journal
 
@@ -196,7 +196,7 @@ class GuestFaultTests(AdapterCase):
         # A later recovery cannot change a lost directory and sends nothing.
         self.assertEqual(self.recover(requestId="r2"), ("failed", "state_lost"))
         self.assertEqual(self.chrome.sent, 2)
-        with patch.object(codex, "archive_task") as archive:
+        with patch.object(codex, "archive_task", side_effect=lambda page, rec, parse, mark: mark()) as archive:
             out = self.run_req("destroy", **dict(self.fields, requestId="d1"))
             self.assertEqual((out["status"], out["reason"]), ("blocked", "port_in_use"))
             archive.assert_not_called()
@@ -210,7 +210,7 @@ class GuestFaultTests(AdapterCase):
         self.assertEqual(self.recover(requestId="r2"), ("blocked", "boot_changed"))
         self.assertEqual(self.chrome.sent, 2)
         self.reply = self.closed
-        with patch.object(codex, "archive_task") as archive:
+        with patch.object(codex, "archive_task", side_effect=lambda page, rec, parse, mark: mark()) as archive:
             out = self.run_req("destroy", **dict(self.fields, requestId="d1"))
         self.assertEqual(out["reason"], "archived")
         self.assertTrue(archive.call_args.args[1]["prep"]["closed"])
@@ -253,7 +253,7 @@ class GuestFaultTests(AdapterCase):
         self.reply = self.closed
         self.lose = True
         destroy = dict(self.fields, requestId="d1")
-        with patch.object(codex, "archive_task") as archive:
+        with patch.object(codex, "archive_task", side_effect=lambda page, rec, parse, mark: mark()) as archive:
             self.assertEqual(self.run_req("destroy", **destroy)["status"], "uncertain")
             archive.assert_not_called()
         # The coordinator retries a pending destroy as check_archive with the same ID.
@@ -264,7 +264,7 @@ class GuestFaultTests(AdapterCase):
         out = self.run_req("check_archive", **destroy)
         self.assertEqual(out["reason"], "archive_unconfirmed")
         self.assertTrue(self.journal.get("op-1")["prep"]["closed"])
-        with patch.object(codex, "archive_task") as archive:
+        with patch.object(codex, "archive_task", side_effect=lambda page, rec, parse, mark: mark()) as archive:
             self.assertEqual(self.run_req("destroy", **dict(destroy, requestId="d2"))["reason"], "archived")
         self.assertEqual(self.chrome.sent, 2)
 
@@ -379,7 +379,7 @@ class GoWireTests(AdapterCase):
         self.assertEqual(out["status"], "ok")
         rec = self.journal.get("step-1")
         self.chrome.result = (f"FLEET_PREP {rec['nonce']} {BOOT} 1000 t3=1 env={ENV_ID} "
-                              "tools=claude:1,codex:0,git:1")
+                              "tools=claude:1,codex:0,git:1 startup=120,260")
         self.assertEqual(self.go("bootstrap", externalId=UUID)["bootId"], BOOT)
         out = self.go("verify", externalId=UUID, environmentId=ENV_ID)
         self.assertEqual((out["verified"], out["environmentId"]), (True, ENV_ID))

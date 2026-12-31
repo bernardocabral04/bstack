@@ -11,7 +11,7 @@ from support import load, make_home, TARGET
 from fake_claude import FLEET
 from test_actions import Harness, Clock, LIMITS
 from fleet_anthropic import guest, work
-from fleet_anthropic.actions import Adapter
+from anthropic_double import Adapter
 
 
 class Work(Harness):

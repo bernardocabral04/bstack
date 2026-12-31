@@ -108,11 +108,32 @@ func machinePoolCommand(args []string, in io.Reader, out, errOut io.Writer) int 
 		return 4
 	}
 	s := fleet.Snapshot{Inventory: *inv, Observations: map[string]fleet.Observation{}}
+	if opts[0] == "pool-record-check" {
+		return poolRecordCheck(home, s, c, args, out)
+	}
+	if opts[0] == "pool-receipt" {
+		if len(args) != 1 {
+			return bad()
+		}
+		return receivePoolReceipt(s, c, in, out)
+	}
+	if opts[0] == "pool" && len(opts) > 1 && opts[1] == "receipt" {
+		if split {
+			return bad()
+		}
+		return poolReceiptStatus(home, s, c, opts, out, errOut)
+	}
 	if opts[0] == "pool-exec" {
 		if len(args) != 1 {
 			return bad()
 		}
 		return receivePoolRun(home, s, c, in, out, errOut)
+	}
+	if opts[0] == "pool-admit" {
+		if len(args) != 1 {
+			return bad()
+		}
+		return receivePoolAdmission(home, s, c, "", in, out, errOut)
 	}
 	if opts[0] == "run" {
 		if slices.Contains(opts, "--machine") && (slices.Contains(opts, "--pool") || slices.Contains(opts, "--diagnostic")) {
@@ -176,6 +197,9 @@ func machinePoolCommand(args []string, in io.Reader, out, errOut io.Writer) int 
 					mode = "execução"
 				}
 				fmt.Fprintf(out, "  %s · %s · %.4f %s\n", m.Name, mode, m.Score, strings.Join(m.Blockers, ", "))
+				if m.ProbeIssue != "" {
+					fmt.Fprintln(out, "   ", probeHint(m.ProbeIssue))
+				}
 			}
 		}
 	default:

@@ -1,6 +1,6 @@
 """Copy one T3 conversation between isolated base directories. Never sends a turn.
 
-capture() reads the source database in a single read-only snapshot. restore()
+capture() builds the copy from a single read-only snapshot. restore()
 imports the same conversation only when nothing was left open. Otherwise it writes
 the history and the interruption state as context for a new conversation.
 See docs/rc55-thread.md.
@@ -16,9 +16,11 @@ import re
 import sqlite3
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 FORMAT = "fleet-thread-state/1"
+TRANSFER_FORMAT = "fleet-thread-state/2"
 DATABASE = "statev2.sqlite"
 OWNER = "server-owner.sqlite"
 MAX_RAW = 96 << 20
@@ -28,6 +30,7 @@ MAX_OPEN_ITEMS = 500
 MAX_DETAIL = 2000
 
 P = "orchestration_v2_projection_"
+TRANSFERS = P + "context_transfers"
 ACTIVE = {"queued", "preparing", "starting", "running", "waiting"}
 TERMINAL = {"completed", "interrupted", "failed", "cancelled", "rolled_back"}
 OPEN = ("pending", "running", "waiting")
@@ -61,6 +64,7 @@ COPIED = {
         )
     },
     "orchestration_v2_turn_item_positions": "thread_id = ?1",
+    TRANSFERS: "source_thread_id = ?1 AND target_thread_id = ?1",
 }
 # Written by the triggers of the tables above. Compared, never copied.
 DERIVED = (
@@ -72,7 +76,6 @@ DERIVED = (
 INSPECTED = (
     "orchestration_v2_effect_outbox",
     "orchestration_v2_thread_launch_workflows",
-    P + "context_transfers",
 )
 REQUIRED = {
     *COPIED,
@@ -222,12 +225,13 @@ def _mask(value, key=None):
 # Reading
 
 
-def _open(path):
+def _open(path, *, timeout=5):
+    db = None
     try:
         db = sqlite3.connect(
             path.absolute().as_uri() + "?mode=ro",
             uri=True,
-            timeout=5,
+            timeout=timeout,
             isolation_level=None,
         )
         db.execute("PRAGMA query_only = 1")
@@ -235,6 +239,8 @@ def _open(path):
         db.execute("SELECT count(*) FROM sqlite_master").fetchone()
         return db
     except sqlite3.Error:
+        if db is not None:
+            db.close()
         raise ThreadStateError("database_unreadable") from None
 
 
@@ -358,14 +364,32 @@ def _activity(db, tid):
     return found
 
 
+def _run_projections(db, tid):
+    """Read each turn once, checking both the indexed columns and T3's payload."""
+    runs, consistent, ordinals = [], True, set()
+    for rid, ordinal, instance, provider, status, requested, finished, raw in db.execute(
+        f"SELECT run_id,ordinal,provider_instance_id,provider_thread_id,status,requested_at,completed_at,"
+        f"payload_json FROM {P}runs WHERE thread_id=? ORDER BY ordinal", (tid,)
+    ):
+        doc = json.loads(raw)
+        if (not rid or ordinal in ordinals or type(doc.get("ordinal")) is not int
+                or doc["ordinal"] != ordinal or doc.get("threadId") != tid or doc.get("id") != rid
+                or doc.get("status") != status or doc.get("providerInstanceId") != instance
+                or doc.get("providerThreadId") != provider or doc.get("requestedAt") != requested
+                or (status == "completed" and (not requested or not finished or doc.get("completedAt") != finished))):
+            consistent = False
+        ordinals.add(ordinal)
+        runs.append(doc)
+    return runs, consistent
+
+
 def _observe(db, tid, owned):
-    runs = _payloads(db, "runs", tid)
-    runs.sort(key=lambda run: run["ordinal"])
+    runs, consistent = _run_projections(db, tid)
     last = next(
         (r for r in reversed(runs) if r["status"] != "rolled_back" and _started(r)), None
     )
     activity = _activity(db, tid)
-    if any(run["status"] not in ACTIVE | TERMINAL for run in runs):
+    if not consistent or any(run["status"] not in ACTIVE | TERMINAL for run in runs):
         state = "unknown"
     elif activity:
         # Only a free server lock proves that nobody is still working.
@@ -390,6 +414,331 @@ def _observe(db, tid, owned):
     }, runs, activity
 
 
+def _handoff_events(events, document):
+    """T3 may first record a handoff without delivery, then pending, then inline.
+
+    The body of 0.1.18 updates may be omitted. No other history, item or
+    provider references can be introduced even by a superseded event.
+    """
+    if ("bodyOmitted" in document or not isinstance(document.get("summaryText"), str)
+            or not document["summaryText"].strip() or not events):
+        return False
+    last = -1
+    for event in events:
+        delivery = event.get("delivery")
+        if "delivery" not in event:
+            stage = 0
+            expected = {k: v for k, v in document.items() if k != "delivery"}
+        elif isinstance(delivery, dict) and delivery.get("status") == "pending":
+            stage = 1
+            expected = dict(document, delivery=dict(document["delivery"], status="pending"))
+        else:
+            stage = 2
+            expected = document
+        if stage < last:
+            return False
+        last = stage
+        if stage < 2 and "updatedAt" in expected:
+            if not isinstance(event.get("updatedAt"), str):
+                return False
+            expected = dict(expected, updatedAt=event["updatedAt"])
+        if event.get("bodyOmitted") is True:
+            expected = {k: v for k, v in expected.items() if k != "history"}
+            expected.update(bodyOmitted=True, summaryText="")
+        if event != expected:
+            return False
+    return last == 2
+
+
+def _local_link(kind, entry, pairs):
+    """T3 may leave a self-transfer off the run but must not point elsewhere."""
+    if kind == "provider-thread":
+        ids = entry.get("handoffIds", [])
+        return (not entry.get("forkedFrom") and type(ids) is list and len(ids) == len(set(ids))
+                and all(pairs[k]["to_provider_thread_id"] == entry["id"] for k in ids))
+    if kind == "run":
+        ref = entry.get("contextHandoffId")
+        return ref is None or (pairs[ref]["target_run_id"] == entry["id"]
+                               and pairs[ref]["to_provider_thread_id"] == entry["providerThreadId"])
+    if kind == "turn-item":
+        ref = entry.get("contextHandoffId")
+        if entry.get("type") == "handoff":
+            return (ref in pairs and pairs[ref]["target_run_id"] == entry["runId"]
+                    and pairs[ref]["to_provider_thread_id"] == entry["providerThreadId"])
+        return ref is None
+    return True
+
+
+def _context_events(db, tid, pairs):
+    """Collect every relevant update, not only the last event for an ID."""
+    updates = {}
+    for kind, raw in db.execute(
+        "SELECT event_type, payload_json FROM orchestration_events WHERE aggregate_kind='thread'"
+        " AND stream_id=? AND event_type IN ('context-transfer.updated','context-handoff.updated',"
+        " 'turn-item.updated','message.updated','run.created','run.updated','provider-thread.updated',"
+        " 'run-attempt.created','run-attempt.updated') ORDER BY sequence", (tid,)
+    ):
+        kind = kind.split(".")[0]
+        event = json.loads(raw)
+        if (not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]
+                or not _local_link(kind, event, pairs)):
+            return None
+        if not pairs and kind not in ("context-transfer", "context-handoff"):
+            continue
+        updates.setdefault((kind, event["id"]), []).append(event)
+    return updates
+
+
+def _matches_events(updates, kind, entry, *stable):
+    events = updates.pop((kind, entry["id"]), ())
+    return (events and events[-1] == entry
+            and all(e.get(key) == entry.get(key) for e in events for key in stable))
+
+
+def _context_attempts(db, tid, updates):
+    attempts = {}
+    for aid, run, instance, provider, status, raw in db.execute(
+        f"SELECT attempt_id,run_id,provider_instance_id,provider_thread_id,status,payload_json"
+        f" FROM {P}run_attempts WHERE thread_id=?", (tid,)
+    ):
+        item = json.loads(raw)
+        # T3 can assign the native session after creating the attempt. Once
+        # assigned, every recorded value must agree with the final projection.
+        native = item.get("nativeThreadId")
+        if (not aid or item["id"] != aid or item["runId"] != run or item["status"] != status
+                or (native is not None and (not isinstance(native, str) or not native))
+                or item["providerThreadId"] != provider or item["providerInstanceId"] != instance
+                or any(e.get("nativeThreadId") not in (None, native)
+                       for e in updates.get(("run-attempt", aid), ()))
+                or not _matches_events(updates, "run-attempt", item, "providerInstanceId", "providerThreadId", "runId")):
+            return None
+        attempts[aid] = item
+    return attempts
+
+
+def _context_providers(db, tid, pairs, updates, attempts):
+    # A provider thread can have several native sessions across rotations.
+    # Only sessions seen on its own attempts may appear in the event stream.
+    known = {}
+    for item in attempts.values():
+        if item.get("nativeThreadId") is not None:
+            owner = (item["providerThreadId"], item["providerInstanceId"])
+            known.setdefault(owner, set()).add(item["nativeThreadId"])
+    providers = {}
+    for provider, instance, raw in db.execute(
+        f"SELECT provider_thread_id,provider_instance_id,payload_json FROM {P}provider_threads"
+        " WHERE thread_id=?", (tid,)
+    ):
+        entry = json.loads(raw)
+        sessions = known.get((provider, instance), set())
+        for event in updates.get(("provider-thread", provider), ()):
+            ref = event.get("nativeThreadRef")
+            if ref is not None and ref["nativeId"] not in sessions:
+                return None
+        if (not provider or not instance or entry["id"] != provider
+                or entry["providerInstanceId"] != instance or entry["appThreadId"] != tid
+                or not _local_link("provider-thread", entry, pairs)
+                or not _matches_events(updates, "provider-thread", entry, "appThreadId", "providerInstanceId")):
+            return None
+        providers[provider] = instance
+    return providers
+
+
+def _completed_context_runs(db, tid, pairs, updates):
+    """Bind the delivery to its run's own attempt, including after a further rotation."""
+    projections, consistent = _run_projections(db, tid)
+    attempts = _context_attempts(db, tid, updates)
+    if not consistent or not attempts:
+        return None
+    providers = _context_providers(db, tid, pairs, updates, attempts)
+    if not providers:
+        return None
+    runs, sessions = {}, {}
+    for entry in projections:
+        rid, instance, provider = entry["id"], entry["providerInstanceId"], entry["providerThreadId"]
+        attempt = attempts[entry["activeAttemptId"]]
+        for event in updates.get(("run", rid), ()):
+            active = event.get("activeAttemptId")
+            if active is not None and attempts[active]["runId"] != rid:
+                return None
+        if (not instance or not provider or providers.get(provider) != instance or entry["status"] != "completed"
+                or attempt["runId"] != rid or attempt["status"] != "completed"
+                or attempt["providerThreadId"] != provider or attempt["providerInstanceId"] != instance
+                or not _local_link("run", entry, pairs)
+                or not _matches_events(updates, "run", entry, "threadId", "providerInstanceId",
+                                       "providerThreadId", "ordinal")):
+            return None
+        runs[rid] = (entry["ordinal"], instance, provider)
+        sessions[rid] = attempt.get("nativeThreadId")
+    if any(runs[a["runId"]][1:] != (a["providerInstanceId"], a["providerThreadId"]) for a in attempts.values()):
+        return None
+    for pair in pairs.values():
+        target = pair["target_run_id"]
+        native = json.loads(pair["payload_json"])["delivery"]["nativeThreadId"]
+        if sessions[target] != native:
+            return None
+    return runs
+
+
+def _context_messages(db, tid, updates):
+    messages = {}
+    for key, run, role, raw in db.execute(
+        f"SELECT message_id,run_id,role,payload_json FROM {P}messages WHERE thread_id=?", (tid,)
+    ):
+        message = json.loads(raw)
+        if (not key or message["id"] != key or message["threadId"] != tid or message["role"] != role
+                or message["runId"] != run or message.get("streaming") is not False
+                or not _matches_events(updates, "message", message, "threadId", "runId", "role")):
+            return None
+        messages[key] = (run, role, message["text"])
+    return messages
+
+
+def _context_items(db, tid, runs, updates):
+    messages = _context_messages(db, tid, updates)
+    if messages is None:
+        return None
+    delivered = {}
+    items = {}
+    for key, run, provider, kind, status, raw in db.execute(
+        f"SELECT turn_item_id,run_id,provider_thread_id,type,status,payload_json FROM {P}turn_items"
+        " WHERE thread_id=? ORDER BY ordinal,turn_item_id", (tid,)
+    ):
+        item = json.loads(raw)
+        if (run not in runs or runs[run][2] != provider or status != "completed"
+                or item.get("threadId") != tid or item.get("runId") != run or item.get("id") != key
+                or item.get("providerThreadId") != provider or item.get("status") != status
+                or item.get("type") != kind):
+            return None
+        if kind == "handoff":
+            handoff = item.get("contextHandoffId")
+            events = updates.pop(("turn-item", key), ())
+            instance = runs[run][1]
+            if (not handoff or handoff in delivered or not events or any(e != item for e in events)
+                    or item.get("strategy") != "full_thread_summary"
+                    or item.get("toProviderThreadId") != provider or item.get("fromProviderThreadIds") != [provider]
+                    or item.get("toProviderInstanceId") != instance
+                    or item.get("fromProviderInstanceIds", [instance]) != [instance]
+                    or any(s.get("instanceId") != instance for s in item.get("fromModelSelections", []))):
+                return None
+            delivered[handoff] = (run, provider)
+            continue
+        if (item.get("contextHandoffId") or not _matches_events(
+                updates, "turn-item", item, "threadId", "runId", "providerThreadId", "type", "messageId",
+                "contextHandoffId")):
+            return None
+        if kind in ("user_message", "assistant_message"):
+            role = kind.removesuffix("_message")
+            if messages.pop(item["messageId"], None) != (run, role, item["text"]):
+                return None
+        if kind != "checkpoint":
+            items[key] = (run, provider, kind)
+    return None if messages else (items, delivered)
+
+
+def _complete_history(data, tid, runs, items, target):
+    number, instance, provider = runs[target]
+    history, delivery = data["history"], data["delivery"]
+    messages = history["messages"]
+    expected = [key for key, (rid, _, _) in items.items() if runs[rid][0] < number]
+    if (not expected or not isinstance(messages, list) or len(messages) != len(expected)
+            or [m["itemId"] for m in messages] != expected or delivery["itemIds"] != expected
+            or type(history["omittedItems"]) is not int or history["omittedItems"] != 0
+            or history["omittedItemIds"] != [] or delivery["omittedItemIds"] != []
+            or delivery["status"] != "inline" or delivery["runId"] != target
+            or not isinstance(delivery.get("nativeThreadId"), str) or not delivery["nativeThreadId"]
+            or data["coveredRunOrdinals"] != {"from": min(r[0] for r in runs.values()), "to": number - 1}):
+        return False
+    for message in messages:
+        run, owner, kind = items[message["itemId"]]
+        if (message["threadId"] != tid or message["providerThreadId"] != owner
+                or message["runId"] != run or runs[run][1:] != (instance, provider)
+                or message["status"] != "completed" or message["runStatus"] != "completed"
+                or message["kind"] != kind or not isinstance(message.get("text"), str)):
+            return False
+    return True
+
+
+def _context_pair(row, tid, runs, items, delivered, pairs, updates):
+    transfer_id, target = row["context_transfer_id"], row["target_run_id"]
+    _, instance, provider = runs[target]
+    doc = json.loads(row["payload_json"])
+    events = updates.pop(("context-transfer", transfer_id), ())
+    if (not transfer_id or not events or any(e != doc for e in events)
+            or row["source_thread_id"] != tid or row["target_thread_id"] != tid
+            or row["type"] != "provider_handoff" or row["status"] != "resolved_portable"
+            or any(row[k] not in (None, instance) for k in
+                   ("source_provider_instance_id", "target_provider_instance_id"))
+            or doc.get("sourceThreadId") != tid or doc.get("targetThreadId") != tid
+            or doc.get("id") != transfer_id or doc.get("targetRunId") != target
+            or doc.get("type") != row["type"] or doc.get("status") != row["status"]
+            or doc.get("sourcePoint") != {"threadId": tid} or doc.get("basePoint") is not None
+            or doc.get("sourceProviderInstanceId") != instance or doc.get("targetProviderInstanceId") != instance
+            or doc.get("error") is not None or doc.get("consumedAt") is not None):
+        return False
+    resolution = doc["resolution"]
+    handoff_id = resolution["contextHandoffId"]
+    if (not handoff_id or handoff_id not in pairs or delivered[handoff_id] != (target, provider)
+            or resolution != dict(strategy="portable_context", contextHandoffId=handoff_id)):
+        return False
+    handoff = pairs.pop(handoff_id)
+    data = json.loads(handoff["payload_json"])
+    if (handoff["target_run_id"] != target or handoff["to_provider_thread_id"] != provider
+            or handoff["strategy"] != "full_thread_summary" or handoff["status"] != "ready"
+            or data.get("threadId") != tid or data.get("id") != handoff_id or data.get("transferId") != transfer_id
+            or data.get("targetRunId") != target or data.get("status") != handoff["status"]
+            or data.get("summaryMessageId") is not None
+            or data.get("createdByProviderInstanceId") not in (None, instance)
+            or data.get("strategy") != handoff["strategy"] or data.get("toProviderThreadId") != provider
+            or data.get("fromProviderThreadIds") != [provider]):
+        return False
+    return (_complete_history(data, tid, runs, items, target)
+            and _handoff_events(updates.pop(("context-handoff", handoff_id), ()), data))
+
+
+def _local_context(db, tid):
+    """Only completed, self-contained transfers inside this conversation may travel."""
+    transfers = db.execute(
+        f"SELECT * FROM {TRANSFERS} WHERE source_thread_id=?1 OR target_thread_id=?1", (tid,)
+    )
+    columns = [field[0] for field in transfers.description]
+    rows = [dict(zip(columns, row, strict=True)) for row in transfers]
+    handoffs = db.execute(f"SELECT * FROM {P}context_handoffs WHERE thread_id=?", (tid,))
+    columns = [field[0] for field in handoffs.description]
+    pairs = {row[0]: dict(zip(columns, row, strict=True)) for row in handoffs}
+    if len(pairs) != len(rows) or len({r["target_run_id"] for r in rows}) != len(rows):
+        return False
+    try:
+        updates = _context_events(db, tid, pairs)
+        if updates is None:
+            return False
+        if not rows:
+            # A v1 snapshot has no handoffs to satisfy a reference, even if it
+            # occurs only in a projection and not in the corresponding event.
+            if updates or _exists(db, f"SELECT 1 FROM {P}turn_items WHERE thread_id=? AND type='handoff'", tid):
+                return False
+            return all(_local_link(kind, json.loads(raw), pairs)
+                       for kind, table in (("run", "runs"), ("provider-thread", "provider_threads"),
+                                           ("turn-item", "turn_items"))
+                       for (raw,) in db.execute(f"SELECT payload_json FROM {P}{table} WHERE thread_id=?", (tid,)))
+        runs = _completed_context_runs(db, tid, pairs, updates)
+        if not runs:
+            return False
+        result = _context_items(db, tid, runs, updates)
+        if result is None:
+            return False
+        items, delivered = result
+        if delivered.keys() != pairs.keys():
+            return False
+        for row in rows:
+            if not _context_pair(row, tid, runs, items, delivered, pairs, updates):
+                return False
+        return not pairs and not updates
+    except (ValueError, KeyError, TypeError, AttributeError):
+        # Malformed relationships cannot be certified or installed natively.
+        return False
+
+
 def _blockers(db, tid, thread, project, runs, seen, activity):
     """Codes that rule out the native copy. An empty list means it is allowed."""
     found = set(activity)
@@ -402,10 +751,10 @@ def _blockers(db, tid, thread, project, runs, seen, activity):
         lineage.get("parentThreadId")
         or thread.get("forkedFrom")
         or any(run.get("delegatedCompletion") or run.get("delegatedTaskId") for run in runs)
+        or not _local_context(db, tid)
         or _exists(
             db,
-            f"SELECT 1 FROM {P}context_transfers WHERE source_thread_id = ?1"
-            f" OR target_thread_id = ?1 UNION ALL SELECT 1 FROM {P}subagents"
+            f"SELECT 1 FROM {P}subagents"
             f" WHERE child_thread_id = ?1 OR (thread_id = ?1 AND child_thread_id IS NOT NULL)"
             f" UNION ALL SELECT 1 FROM {P}provider_session_bindings AS own"
             f" JOIN {P}provider_session_bindings AS other USING (provider_session_id)"
@@ -475,6 +824,8 @@ def _native(db, tid, pid):
     for table in COPIED:
         columns = _columns(db, table)
         rows = [list(row) for row in _rows(db, table, tid, pid)]
+        if table == TRANSFERS and not rows:
+            continue  # Keep ordinary snapshots readable by the v1 importer.
         size += sum(len(v) for row in rows for v in row if isinstance(v, (str, bytes)))
         if size > MAX_RAW // 2:
             raise _Fallback("too_large")
@@ -648,19 +999,63 @@ def _prompt(doc):
     return "\n\n".join([head, note, *reversed(blocks)]) + "\n"
 
 
-# Public interface
+def _checkpoint(db, data, tid, project, thread, runs, previous):
+    """Only T3's own final checkpoint for this completed run may be settling."""
+    cursor = db.execute(
+        "SELECT * FROM orchestration_v2_effect_outbox WHERE thread_id=? ORDER BY effect_id", (tid,)
+    )
+    fields = [c[0] for c in cursor.description]
+    effects = [dict(zip(fields, row, strict=True)) for row in cursor]
+    if not previous:
+        pending = [row for row in effects if row["status"] != "succeeded"]
+        if len(pending) != 1 or pending[0]["effect_type"] != "checkpoint.capture":
+            return None
+        goal = pending[0]["effect_id"]
+        payload = json.loads(pending[0]["payload_json"])
+        if (not goal or pending[0]["status"] != "running" or not pending[0]["command_id"]
+                or payload.get("type") != "checkpoint.capture" or not runs
+                or runs[-1]["status"] != "completed" or payload.get("runId") != runs[-1]["id"]):
+            return None
+    else:
+        goal = previous[0]
+    stamp = hashlib.sha256()
+    for path in (data / DATABASE, data / OWNER):
+        stat = path.stat()
+        stamp.update(_encode((stat.st_dev, stat.st_ino)))
+    stamp.update(_encode([tid, project, thread]))
+    for table in ("threads", "runs", "messages"):
+        stamp.update(_encode(table))
+        for row in db.execute(f"SELECT * FROM {P}{table} WHERE thread_id=? ORDER BY rowid", (tid,)):
+            stamp.update(_encode(row))
+    for row in effects:
+        goal_row = row["effect_id"] == goal
+        if row["last_error"] is not None:
+            return None
+        if goal_row and row["status"] == "running":
+            if row["completed_at"] is not None:
+                return None
+        elif row["status"] != "succeeded" or not row["completed_at"]:
+            return None
+        if goal_row:
+            # Acknowledging the effect releases its lease. The command, attempt,
+            # payload and every other effect must remain exactly the same.
+            for name in ("status", "updated_at", "completed_at", "lease_owner", "lease_expires_at"):
+                row.pop(name)
+        stamp.update(_encode(row))
+    return goal, stamp.digest()
 
 
-def capture(root: Path, thread_id: str, dest: Path) -> dict:
-    """Fill dest, a private empty folder. The source is only read."""
-    tid = _thread_id(thread_id)
-    dest = _private_dir(dest)
-    _require(not any(dest.iterdir()), "destination_not_empty")
-    data = Path(root) / "userdata"
-    _require((data / DATABASE).is_file(), "database_missing")
-    owned = _owned(data)
-    try:
-        with contextlib.closing(_open(data / DATABASE)) as db:
+@contextlib.contextmanager
+def _snapshot(data, tid, wait_checkpoint):
+    # A CLI response may precede the local checkpoint acknowledgement. Never
+    # sleep with a read transaction open, and never retry a write or a turn.
+    deadline = time.monotonic() + 0.25
+    previous = None
+    for attempt in range(5):
+        if previous:
+            _require(time.monotonic() < deadline, "thread_not_idle")
+        owned = _owned(data)
+        with contextlib.closing(_open(data / DATABASE, timeout=0 if previous else 5)) as db:
             _require(REQUIRED <= _tables(db), "unsupported_schema")
             row = db.execute(
                 f"SELECT project_id, payload_json, deleted_at FROM {P}threads WHERE thread_id = ?",
@@ -672,27 +1067,58 @@ def capture(root: Path, thread_id: str, dest: Path) -> dict:
             values = _rows(db, "projection_projects", tid, pid)
             _require(len(values) == 1, "project_not_found")
             project = dict(zip(_columns(db, "projection_projects"), values[0], strict=True))
-
             seen, runs, activity = _observe(db, tid, owned)
             blockers = _blockers(db, tid, thread, project, runs, seen, activity)
-            native = None
+            pending = (wait_checkpoint and owned is True and seen["lastRun"] == "completed"
+                       and blockers == ["pending_effect", "state_running"])
+            if pending or previous:
+                token = _checkpoint(db, data, tid, project, thread, runs, previous)
+                if previous:
+                    _require(owned is True and token == previous and (pending or not blockers), "source_changed")
+                    _require(time.monotonic() < deadline, "thread_not_idle")
+                previous = token
+            if not (pending and previous):
+                yield db, pid, thread, project, seen, runs, blockers, owned
+                return
+        _require(attempt < 4 and time.monotonic() + 0.05 < deadline, "thread_not_idle")
+        time.sleep(0.05)
+
+
+# Public interface
+
+
+def capture(root: Path, thread_id: str, dest: Path, *, wait_checkpoint=False) -> dict:
+    """Fill a private empty folder. Only a planned live migration may wait."""
+    tid = _thread_id(thread_id)
+    dest = _private_dir(dest)
+    _require(not any(dest.iterdir()), "destination_not_empty")
+    data = Path(root) / "userdata"
+    _require((data / DATABASE).is_file(), "database_missing")
+    try:
+        with _snapshot(data, tid, wait_checkpoint) as snapshot:
+            db, pid, thread, project, seen, runs, blockers, owned = snapshot
+            native, version = None, FORMAT
             if not blockers:
                 try:
-                    native = _pack(_native(db, tid, pid))
+                    snapshot = _native(db, tid, pid)
+                    native = _pack(snapshot)
                     if len(native) > MAX_NATIVE:
                         raise _Fallback("too_large")
+                    if TRANSFERS in snapshot["tables"]:
+                        version = TRANSFER_FORMAT
+                    del snapshot
                 except _Fallback as why:
                     native, blockers = None, [str(why)]
             handoff, masked = _mask(_handoff(db, tid, thread, project, runs, seen))
             handoff |= seen  # Identity and state are never masked.
-    except (sqlite3.Error, ValueError, KeyError, TypeError):
+    except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
         raise ThreadStateError("unsupported_schema") from None
 
     files = {"handoff.json.gz": _pack(handoff)}
     if native is not None:
         files["native.json.gz"] = native
     manifest = {
-        "format": FORMAT,
+        "format": version,
         "thread": seen,
         "blockers": blockers,
         "masked": masked,
@@ -711,6 +1137,7 @@ def capture(root: Path, thread_id: str, dest: Path) -> dict:
         raise
     return {
         **seen,
+        "format": manifest["format"],
         # Nothing has been imported yet, so neither claim can be true here.
         "restored": "handoff",
         "canResume": False,
@@ -727,7 +1154,7 @@ def _load(src, tid):
     raw = _read(src / "manifest.json", 1 << 20)
     try:
         manifest = json.loads(raw)
-        _require(manifest["format"] == FORMAT, "package_unsupported")
+        _require(manifest["format"] in (FORMAT, TRANSFER_FORMAT), "package_unsupported")
         _require(manifest["thread"]["threadId"] == tid, "thread_mismatch")
         names = set(manifest["files"])
         _require(
@@ -744,8 +1171,16 @@ def _load(src, tid):
     _require(
         all(handoff.get(k) == v for k, v in manifest["thread"].items()), "package_corrupt"
     )
-    native = blobs.get("native.json.gz")
-    return manifest, _sha(raw), handoff, native and _unpack(native)
+    native = _unpack(blobs["native.json.gz"]) if "native.json.gz" in blobs else None
+    tables = native.get("tables") if isinstance(native, dict) else None
+    if "native.json.gz" in blobs:
+        _require(isinstance(tables, dict) and not manifest["blockers"], "package_corrupt")
+    if manifest["format"] == TRANSFER_FORMAT:
+        _require(tables and set(tables) == set(COPIED) and isinstance(tables[TRANSFERS], dict)
+                 and tables[TRANSFERS].get("rows"), "package_corrupt")
+    elif tables is not None:
+        _require(set(tables) == set(COPIED) - {TRANSFERS}, "package_corrupt")
+    return manifest, _sha(raw), handoff, native
 
 
 @contextlib.contextmanager
@@ -803,6 +1238,15 @@ def _same_conversation(db, tid, native):
         and all(here.get(key) == value for key, value in copied.items()),
         "destination_conflict",
     )
+    # Older readers could install dangling links in v1. A matching message
+    # prefix alone does not establish that the existing destination is usable.
+    _require(_local_context(db, tid), "destination_conflict")
+    if TRANSFERS in native["tables"]:
+        for table in (TRANSFERS, P + "context_handoffs"):
+            saved = native["tables"][table]
+            local = set(_rows(db, table, tid, native["projectId"]))
+            _require(_columns(db, table) == saved["columns"] and all(tuple(r) in local for r in saved["rows"]),
+                     "destination_conflict")
     return True
 
 
@@ -824,8 +1268,7 @@ def _rebind(tables, workspace):
 
 def _insert(db, tid, native, workspace):
     tables, pid = native["tables"], native["projectId"]
-    _require(set(tables) == set(COPIED), "package_corrupt")
-    for table in ("projection_projects", "orchestration_events", P + "threads"):
+    for table in ("projection_projects", "orchestration_events", P + "threads", TRANSFERS, P + "context_handoffs"):
         if _exists(db, f"SELECT 1 FROM {table}"):
             raise _Fallback("destination_not_empty")
     if workspace:
@@ -854,6 +1297,8 @@ def _insert(db, tid, native, workspace):
     for table, rows in native["derived"].items():
         if sorted(map(list, _rows(db, table, tid, pid))) != rows:
             raise _Fallback("verification_failed")
+    if not _local_context(db, tid):
+        raise _Fallback("verification_failed")
     if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute(
         "PRAGMA integrity_check"
     ).fetchall() != [("ok",)]:

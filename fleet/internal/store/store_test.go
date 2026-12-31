@@ -1,11 +1,13 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,6 +124,205 @@ func TestReadWithoutStateCreatesNothing(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 0 {
 		t.Fatal("Read created files")
+	}
+}
+
+func TestContextCancelledBeforeWrite(t *testing.T) {
+	path := statePath(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unexpected := func([]byte) ([]byte, error) {
+		t.Fatal("mutate called after cancellation")
+		return nil, nil
+	}
+	if b, err := ReadContext(ctx, path); b != nil || err != context.Canceled {
+		t.Fatalf("read: %q, %v", b, err)
+	}
+	if err := UpdateContext(ctx, path, unexpected); err != context.Canceled {
+		t.Fatalf("update: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled update created a directory: %v", err)
+	}
+
+	put(t, path, `{"v":1}`)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	var helper *os.Process
+	heldHook = func(p *os.Process) {
+		helper = p
+		cancel()
+	}
+	defer func() { heldHook = nil }()
+	if err := UpdateContext(ctx, path, unexpected); err != context.Canceled {
+		t.Fatalf("before mutate: %v", err)
+	}
+	heldHook = nil
+	if helper == nil || !errors.Is(helper.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		t.Fatal("helper not reaped")
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	err := UpdateContext(ctx, path, func([]byte) ([]byte, error) {
+		cancel()
+		return []byte(`{"v":2}`), nil
+	})
+	if err != context.Canceled {
+		t.Fatalf("after mutate: %v", err)
+	}
+	want(t, path, `{"v":1}`)
+}
+
+// holdTransaction waits until a separate SQLite process has read the state.
+// Closing its stdin releases the transaction.
+func holdTransaction(t *testing.T, path, begin string) func() {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", `
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute(sys.argv[2])
+db.execute("SELECT doc FROM state").fetchall()
+print("1", end="", flush=True)
+sys.stdin.read()
+db.close()
+`, path, begin)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	var ready [1]byte
+	if _, err := io.ReadFull(out, ready[:]); err != nil || ready[0] != '1' {
+		t.Fatalf("%s: %v", begin, err)
+	}
+	return func() { in.Close() }
+}
+
+func TestContextInterruptsSQLiteLock(t *testing.T) {
+	path := statePath(t)
+	put(t, path, `{"v":1}`)
+	release := holdTransaction(t, path, "BEGIN EXCLUSIVE")
+	for _, action := range []string{"read", "update"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			var err error
+			if action == "read" {
+				var doc []byte
+				doc, err = ReadContext(ctx, path)
+				if doc != nil {
+					t.Fatal("returned a document while locked")
+				}
+			} else {
+				err = UpdateContext(ctx, path, func([]byte) ([]byte, error) {
+					t.Fatal("mutate called while locked")
+					return nil, nil
+				})
+			}
+			if elapsed := time.Since(start); err != context.DeadlineExceeded || elapsed > 3*time.Second {
+				t.Fatalf("lock wait: %v after %v", err, elapsed)
+			}
+		})
+	}
+	release()
+	want(t, path, `{"v":1}`)
+}
+
+func TestUpdateExclusiveContextWaitsForReader(t *testing.T) {
+	path := statePath(t)
+	put(t, path, `{"v":1}`)
+	release := holdTransaction(t, path, "BEGIN")
+	// Normal updates can still read and abort while the reader is active.
+	if err := Update(path, func(b []byte) ([]byte, error) { return b, nil }); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err := UpdateExclusiveContext(ctx, path, func([]byte) ([]byte, error) {
+		t.Fatal("mutate ran before the reader released its lock")
+		return nil, nil
+	})
+	if err != context.DeadlineExceeded {
+		t.Fatalf("waiting for reader: %v", err)
+	}
+
+	// Keep the same reader active for the start of an independent update.
+	releasing := make(chan struct{})
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		close(releasing)
+		release()
+	}()
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	calls := 0
+	err = UpdateExclusiveContext(ctx, path, func(b []byte) ([]byte, error) {
+		select {
+		case <-releasing:
+		default:
+			return nil, errors.New("reader still active")
+		}
+		calls++
+		if string(b) != `{"v":1}` {
+			t.Fatalf("unexpected state: %q", b)
+		}
+		return []byte(`{"v":2}`), nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("after reader: %v, calls=%d", err, calls)
+	}
+	want(t, path, `{"v":2}`)
+}
+
+func TestUpdateContextCommitReply(t *testing.T) {
+	type updateFunc func(context.Context, string, func([]byte) ([]byte, error)) error
+	for _, test := range []struct {
+		name    string
+		update  updateFunc
+		reply   string
+		wantErr error
+		expired bool
+	}{
+		{"missing", UpdateContext, "time.sleep(10)", ErrUncertain, true},
+		{"confirmed", UpdateContext, "send(b\"C\")\n        time.sleep(10)", nil, true},
+		{"aborted", UpdateContext, "os.close(1)\n        send(b\"C\")", ErrUncertain, false},
+		{"io", UpdateContext, "raise OSError()", ErrUncertain, false},
+		{"exclusive-aborted", UpdateExclusiveContext, "os.close(1)\n        send(b\"C\")", ErrUncertain, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := statePath(t)
+			// Delay or lose the reply in a test-only copy of the helper.
+			// SQLite commits in every case.
+			original := script
+			defer func() { script = original }()
+			script = strings.Replace(original, `send(b"C")`, test.reply, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := test.update(ctx, path, func([]byte) ([]byte, error) {
+				return []byte(`{"v":1}`), nil
+			})
+			if err != test.wantErr || (ctx.Err() == context.DeadlineExceeded) != test.expired {
+				t.Fatalf("commit: %v, context: %v", err, ctx.Err())
+			}
+			script = original
+			want(t, path, `{"v":1}`)
+		})
 	}
 }
 

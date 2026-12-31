@@ -14,11 +14,10 @@ from support import load, make_home, TARGET
 from fake_claude import FLEET
 from test_actions import Harness, Clock, LIMITS
 from fleet_anthropic import bun, guest, project, work
-from fleet_anthropic.actions import Adapter
-from fleet_anthropic.config import CHECKOUT
+from anthropic_double import Adapter
 from fleet_anthropic.protocol import Stop
 
-SAMPLE = CHECKOUT / "tests/cloud/rc34/bun/project"
+SAMPLE = Path(__file__).resolve().parent / "bun-project"
 FILES = {"package.json": '{"name":"sample","private":true}', "a.test.ts": 'import "bun:test";\n'}
 
 

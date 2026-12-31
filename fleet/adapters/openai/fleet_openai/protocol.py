@@ -3,7 +3,7 @@ import json
 import re
 
 ACTIONS = ("preflight", "create", "lookup", "observe", "bootstrap", "verify", "wake", "recover", "check_recovery", "destroy", "check_archive",
-           "cancel", "capabilities")
+           "cancel", "capabilities", "check_bootstrap", "check_attachment", "continue_bootstrap")
 STATUSES = ("ok", "blocked", "failed", "uncertain")
 REQUEST_KEYS = {"version", "action", "requestId", "name", "generation", "provider", "target",
                 "externalId", "environmentId", "profile", "port"}
@@ -19,6 +19,9 @@ BOOT_ID = re.compile(r"[0-9a-f]{64}")
 REFERENCE = re.compile(r"(acct|proj)-[0-9a-f]{24}")
 LEVEL = re.compile(r"[a-z]{4,16}")
 MAX_INPUT = 64 * 1024
+# Selects one approved read-only operation. Only a launcher that asks for this field accepts it.
+GIT_OBJECT = re.compile("(?!0{40})[0-9a-f]{40}")
+REVISION_TASK = {"operation": re.compile("git-revision-v1"), "project": NAME, "revision": GIT_OBJECT}
 
 
 class Outcome(Exception):
@@ -36,6 +39,13 @@ def blocked(reason, **fields):
     return Outcome("blocked", reason, **fields)
 
 
+def require_emitter(emitter):
+    """No ordinary launcher currently has evidence sufficient to issue a Cloud turn."""
+    if emitter is None:
+        raise blocked("provider_turn_unconfirmed")
+    return emitter
+
+
 def failed(reason, **fields):
     return Outcome("failed", reason, **fields)
 
@@ -44,7 +54,12 @@ def uncertain(reason, **fields):
     return Outcome("uncertain", reason, **fields)
 
 
-def parse(raw):
+def revision_task(value):
+    return (isinstance(value, dict) and set(value) == set(REVISION_TASK)
+            and all(isinstance(value[k], str) and p.fullmatch(value[k]) for k, p in REVISION_TASK.items()))
+
+
+def parse(raw, *, task=False):
     """Return a validated request dict, or raise a failed Outcome."""
     if len(raw) > MAX_INPUT:
         raise failed("request_too_large")
@@ -54,7 +69,7 @@ def parse(raw):
         raise failed("invalid_json") from None
     if not isinstance(req, dict):
         raise failed("invalid_request")
-    unknown = set(req) - REQUEST_KEYS
+    unknown = set(req) - REQUEST_KEYS - ({"task"} if task else set())
     if unknown:
         raise failed("unknown_field")
     if req.get("version") != 1:
@@ -62,7 +77,9 @@ def parse(raw):
     if req.get("provider") != "openai":
         raise failed("wrong_provider")
     action = req.get("action")
-    if action not in ACTIONS:
+    if task and action == "continue_wait" and "task" not in req:
+        raise failed("request_conflict")
+    if action not in ACTIONS and not (task and action == "continue_wait"):
         raise failed("unknown_action")
     out = {"action": action}
     for key, pattern, required in [
@@ -92,7 +109,12 @@ def parse(raw):
     if not isinstance(profile, dict):
         raise failed("invalid_profile")
     out["profile"] = profile
-    if action in ("observe", "bootstrap", "verify", "wake", "recover", "check_recovery", "destroy", "check_archive", "cancel") and not out["externalId"]:
+    if "task" in req:
+        if not revision_task(req["task"]):
+            raise failed("invalid_task")
+        out["task"] = req["task"]
+    if action in ("observe", "bootstrap", "check_bootstrap", "check_attachment", "continue_bootstrap", "continue_wait", "verify", "wake", "recover",
+                  "check_recovery", "destroy", "check_archive", "cancel") and not out["externalId"]:
         raise failed("missing_external_id")
     if action in ("preflight", "capabilities") and (out["externalId"] or out["environmentId"]):
         raise failed("invalid_request")
@@ -126,6 +148,16 @@ def response(status, reason="", **fields):
     assert not verified or (status == "ok" and doc.get("externalId") and doc.get("environmentId"))
     if verified:
         doc["verified"] = True
+    if fields.get("probeId"):
+        if (status, reason) in (("uncertain", "attachment_unconfirmed"), ("uncertain", "turn_unfinished"),
+                               ("ok", "terminal_armed")):
+            assert doc.get("externalId") and not doc.get("environmentId") and not doc.get("bootId")
+            assert re.fullmatch(r"ardia-[a-f0-9]{64}", fields["probeId"])
+        else:
+            assert status == "ok" and reason == "prepared" and all(doc.get(k) for k in checks)
+        assert not verified
+        assert REQUEST_ID.fullmatch(fields["probeId"])
+        doc["probeId"] = fields["probeId"]
     # Only the `capabilities` action has these. The other answers keep the coordinator's exact fields.
     for key in ("accountRef", "projectRef"):
         if fields.get(key):

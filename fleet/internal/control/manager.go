@@ -82,6 +82,12 @@ func (e *Engine) recoverQueue(s *State, now time.Time) {
 			if o.Until.After(now) {
 				continue
 			}
+			if ardiaPending(o) {
+				o.set("uncertain", "interrupted", now)
+				if !ardiaWaiting(o) || !e.ardiaApproved(s, o, o.Pending) {
+					continue
+				}
+			}
 			if !e.inspectable(o) {
 				o.set("uncertain", "manual_reconciliation_required", now)
 				continue
@@ -330,7 +336,17 @@ func (e *Engine) manage(ctx context.Context, once, watch bool) (failure error) {
 		}
 	}
 	cancel()
-	pulseErr := <-done
+	return e.finishManager(ctx, g, err, <-done, stopped)
+}
+
+func (e *Engine) finishManager(ctx context.Context, g grant, err, pulseErr error, stopped bool) error {
+	// A cancellation can coincide with a committed write whose reply
+	// was lost. Keep the grant for observation even on a requested stop.
+	// A simultaneous refusal (busy, policy, conflict) must not take
+	// precedence over the uncertain outcome in the CLI exit code.
+	if errors.Is(err, store.ErrUncertain) || errors.Is(pulseErr, store.ErrUncertain) {
+		return store.ErrUncertain
+	}
 	if ctx.Err() == nil {
 		if pulseErr != nil && !errors.Is(pulseErr, context.Canceled) {
 			return pulseErr
@@ -344,6 +360,9 @@ func (e *Engine) manage(ctx context.Context, once, watch bool) (failure error) {
 	release, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
 	_, rerr := e.exchangeManager(release, "release", g)
+	if errors.Is(rerr, store.ErrUncertain) {
+		return store.ErrUncertain
+	}
 	if stopped {
 		return errors.Join(err, rerr)
 	}

@@ -16,7 +16,7 @@ from fake_cli import ACCOUNT, POOL, VERSION, FakeClient, session_hash
 from support import ROOT, TARGET, load, make_home, request
 from test_actions import LIMITS, Clock
 from fleet_anthropic import claude_code, journal, work
-from fleet_anthropic.actions import Adapter
+from anthropic_double import Adapter
 from fleet_anthropic.protocol import Stop, parse_request
 
 ENOTFOUND = "Cloud session create failed: getaddrinfo ENOTFOUND api.anthropic.com"
@@ -409,6 +409,7 @@ class HybridTests(CliHarness):
         self.assertEqual(self.outcome("lookup"), ("failed", "not_found"))
 
     def test_continue_a_chrome_session_and_archive_with_chrome(self):
+        self.client.save(usage=dict(limits=[dict(kind="weekly", percent=20)], extra_usage=dict(is_enabled=False)))
         target = self.client.target(create=False)
         self.web = FakeClaude()
         self.configure(TARGET)
@@ -457,18 +458,19 @@ class ConfigTests(CliHarness):
 
     def test_both_executables_use_the_route_end_to_end(self):
         for entry in ("fleet-anthropic", "fleet-anthropic-cli"):
-            self.assertEqual(self.execute(entry), {"version": 1, "status": "ok", "reason": "preflight_ready"})
+            self.assertEqual(self.execute(entry), {"version": 1, "status": "blocked", "reason": "provider_turn_unconfirmed"})
+        self.assertEqual(self.execute("tests/anthropic_double.py"), {"version": 1, "status": "ok", "reason": "preflight_ready"})
 
     def test_strict_entry_refuses_any_chrome_target(self):
         path = self.home / ".config/fleet/anthropic.json"
         path.write_text(json.dumps({"version": 1, "targets": {"default": self.client.target(), "old": TARGET}}))
-        self.assertEqual(self.execute("fleet-anthropic")["reason"], "preflight_ready")
+        self.assertEqual(self.execute("fleet-anthropic")["reason"], "provider_turn_unconfirmed")
         r = self.execute("fleet-anthropic-cli", "lookup")
         self.assertEqual((r["status"], r["reason"]), ("blocked", "cli_target_required"))
 
     def test_killed_adapter_is_reconciled_by_a_new_process(self):
         self.client.save(mode="slow")
-        p = subprocess.Popen([sys.executable, "-IB", str(ROOT / "fleet-anthropic-cli")], stdin=subprocess.PIPE,
+        p = subprocess.Popen([sys.executable, "-IB", str(ROOT / "tests/anthropic_double.py")], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
         self.addCleanup(p.stdout.close)
         p.stdin.write(request("create"))

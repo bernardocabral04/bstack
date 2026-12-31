@@ -22,7 +22,7 @@ const warmQueueLimit = 1024
 
 func (e *Engine) warmQueuePolicy() string {
 	p, w := e.Policy.CloudPool, e.Policy.Warm
-	if p == nil || !p.UseWarm && !p.UseWarmProjects || !p.valid() || !w.Valid() || w.Profile != p.Profile || w.Drain {
+	if p == nil || !p.UseWarm && !p.UseWarmProjects || !p.valid() || !w.Valid() || w.Profile != p.Profile || w.Drain || e.unconfirmedTurnDriver(e.Policy.Workloads.Compute) {
 		return ""
 	}
 	if p.UseWarmProjects {
@@ -121,7 +121,7 @@ func (j Job) validWaiting() bool {
 	return j.Status == "queued" && j.Mode == "compute" && nameRE.MatchString(j.Profile) &&
 		j.Queue.Order > 0 && journalHash.MatchString(j.Queue.Policy) &&
 		j.JobReply == (JobReply{JobIdentity: JobIdentity{Version: 1, ID: j.ID}, Status: "queued"}) &&
-		j.ProjectSource == "" &&
+		j.ProjectSource == "" && j.ProjectRevocation == "" &&
 		j.ProjectClosed == "" && j.Authority == "" && j.CheckedEpoch == 0 && !j.Updated.IsZero()
 }
 
@@ -165,6 +165,9 @@ func (e *Engine) EnqueueWarm(ctx context.Context, id string, args []string, dry 
 		}
 		if count >= warmQueueLimit || last == ^uint64(0) {
 			return ErrBusy
+		}
+		if !e.admissionPolicyCurrent(s) {
+			return ErrPolicy
 		}
 		reply = JobReply{JobIdentity: JobIdentity{Version: 1, ID: id}, Status: "queued"}
 		if !dry {
@@ -274,7 +277,7 @@ func (e *Engine) dispatchWarmQueue(ctx context.Context, head Job) error {
 			// elected writer may retire the unchanged, still waiting head.
 			return worker.update(func(s *State) error {
 				old := s.warmHead()
-				if old.ID == head.ID && old.Queue.same(*head.Queue) && old.Intent == head.Intent {
+				if old.ID == head.ID && old.Queue.same(*head.Queue) && old.Intent == head.Intent && worker.admissionPolicyCurrent(s) {
 					old.stopWaiting("dispatch_withdrawn", worker.now())
 					s.Jobs[old.ID] = old
 				}

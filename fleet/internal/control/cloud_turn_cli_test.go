@@ -13,8 +13,9 @@ import (
 	"fleet/internal/profile"
 )
 
-// turnCLI drives the strict adapter exactly as installed. Only the `codex`
-// executable is a stand-in, whose Cloud side survives the death of a client.
+// Exercise the adapter with the test-only emitter and a fake Codex whose
+// Cloud side survives the death of a client. Installed launchers are covered
+// separately and cannot start turns.
 func turnCLI(t *testing.T, supports ...string) (*Engine, string, map[string]any) {
 	t.Helper()
 	e := lab(t)
@@ -50,7 +51,12 @@ func turnCLI(t *testing.T, supports ...string) (*Engine, string, map[string]any)
 	raw, _ := json.Marshal(map[string]any{"version": 1, "defaultTarget": "cloud", "targets": map[string]any{"cloud": target},
 		"codex": map[string]any{"path": filepath.Join(home, "bin/codex"), "version": "0.177.4"}})
 	put(t, home, ".config/fleet/openai.json", string(raw), 0600)
-	path := filepath.Join(repo, "adapters/openai/fleet-openai-cli")
+	launcher, err := os.ReadFile(filepath.Join(repo, "adapters/openai/tests/launcher.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, home, "test-provider", strings.Replace(string(launcher), "@REPO@", repo, 1), 0700)
+	path := filepath.Join(home, "test-provider")
 	var refs map[string]any
 	cmd := exec.Command(path)
 	cmd.Stdin = strings.NewReader(`{"version":1,"provider":"openai","action":"capabilities","requestId":"c","name":"c","generation":1}`)

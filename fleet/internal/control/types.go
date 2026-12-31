@@ -29,6 +29,12 @@ var (
 	ErrBusy     = errors.New("operation_in_progress")
 	ErrPolicy   = errors.New("invalid_policy")
 	ErrState    = errors.New("invalid_state")
+	// ErrIdentity is a conflict in which the document does name the resource of
+	// this generation, but the manager never learned its environment.
+	ErrIdentity = fmt.Errorf("identity_incomplete: %w", ErrConflict)
+	// ErrEarlyRelease is a conflict in which only the stated release time is
+	// wrong: it precedes the retirement of this generation.
+	ErrEarlyRelease = fmt.Errorf("release_before_retirement: %w", ErrConflict)
 )
 
 func NewID() string {
@@ -77,6 +83,11 @@ type Link struct {
 	Expires             time.Time `json:"expiresAt"`
 }
 type Request struct {
+	// Task is the exact approved revision check. Without it, a turn runs the
+	// historical fixed task and keeps its original fingerprint.
+	Task *RevisionCheck `json:"task,omitempty"`
+
+	ArdiaPolicy    string `json:"ardiaPolicy,omitempty"`
 	WakePolicy     string `json:"wakePolicy,omitempty"`
 	DispatchPolicy string `json:"dispatchPolicy,omitempty"`
 	JobID          string `json:"jobId,omitempty"`
@@ -100,7 +111,11 @@ type Plan struct {
 	Warnings  []string            `json:"warnings"`
 	Cost      int                 `json:"costCents"`
 	CostKnown bool                `json:"costKnown"`
+	CostBasis string              `json:"costBasis,omitempty"`
 	Excluded  map[string][]string `json:"excluded,omitempty"`
+	// Only a preview limited to existing targets can explain a refusal.
+	// This includes target-only grants without a dedicated fallback.
+	Reuse *ReuseExclusions `json:"reuseExclusions,omitempty"`
 }
 type Event struct {
 	At     time.Time `json:"at"`
@@ -109,6 +124,7 @@ type Event struct {
 	Reason string    `json:"reason,omitempty"`
 }
 type Operation struct {
+	Workload         string            `json:"workload,omitempty"`
 	Retirement       *retirementRecord `json:"retirement,omitempty"`
 	BootChanged      bool              `json:"bootChanged,omitempty"`
 	AutomaticProbe   bool              `json:"automaticProbe,omitempty"`
@@ -195,7 +211,7 @@ func (e *Engine) decode(b []byte) (*State, error) {
 			}
 		}
 		for key, o := range v.Operations {
-			if o == nil || key != o.ID || o.Index < 0 || o.Index > len(o.Steps) || o.Receipt != nil && (o.Pending == nil || o.Status != "running" || o.Ticket == "") {
+			if o == nil || !v.validReservation(o) || o.Task != nil && !o.Task.valid() || key != o.ID || o.Index < 0 || o.Index > len(o.Steps) || o.Receipt != nil && (o.Pending == nil || o.Status != "running" || o.Ticket == "") {
 				return nil, ErrState
 			}
 		}
@@ -227,7 +243,13 @@ func (e *Engine) Read() (*State, error) {
 	if e.source() {
 		return e.readSource()
 	}
-	raw, err := store.Read(e.Path)
+	return e.readLocal(context.Background())
+}
+func (e *Engine) readLocal(ctx context.Context) (*State, error) {
+	if e.source() {
+		return nil, ErrPolicy
+	}
+	raw, err := store.ReadContext(ctx, e.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +266,14 @@ func (e *Engine) commit(fn func(*State) error, seed, promote bool) error {
 	if err := os.MkdirAll(filepath.Dir(filepath.Dir(e.Path)), 0700); err != nil {
 		return err
 	}
-	mutate := func(b []byte) ([]byte, error) {
+	if e.source() {
+		return e.replicate(e.mutation(fn, seed, promote))
+	}
+	return store.Update(e.Path, e.mutation(fn, seed, promote))
+}
+
+func (e *Engine) mutation(fn func(*State) error, seed, promote bool) func([]byte) ([]byte, error) {
+	return func(b []byte) ([]byte, error) {
 		s, err := e.decode(b)
 		if err != nil {
 			return nil, err
@@ -296,11 +325,8 @@ func (e *Engine) commit(fn func(*State) error, seed, promote bool) error {
 		if err = fn(s); err != nil {
 			return nil, err
 		}
+		e.releaseReservations(s)
 		s.Version = s.schemaVersion()
 		return json.Marshal(s)
 	}
-	if e.source() {
-		return e.replicate(mutate)
-	}
-	return store.Update(e.Path, mutate)
 }
