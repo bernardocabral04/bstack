@@ -16,11 +16,11 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401
-from fleet_anthropic import cloud_gate as gate, cloud_machines as cloud
+from fleet_anthropic import cloud_beat as beat, cloud_gate as gate, cloud_machines as cloud
 
 CONFIG = {"version": 1, "repository": "nodes", "environment": "Cloud", "container": "work", "tag": "tag:cloud", "networkSecret": "/nope", "poolHost": "100.64.0.9",
           "keys": "", "profiles": "", "fleet": "", "gate": ["127.0.0.1", 1],
-          "publisher": "box", "login": "",
+          "publishers": ["box"], "keeper": "box", "login": "",
           "machines": {"desk": {"user": "me", "address": "100.64.0.1", "port": 3775, "environment": "env-desk"},
                        "box": {"user": "me", "ssh": "box", "address": "100.64.0.2", "port": 3775, "environment": "env-box"}}}
 
@@ -92,7 +92,7 @@ class Controller(Home):
             self.machine(name, said=time.time())
         cloud.save("cloud-2", said=0)
         cloud.save("cloud-4", keep=False)
-        self.patch(mock.patch.object(cloud, "answers", side_effect=lambda name: name != "cloud-3"))
+        self.patch(mock.patch.object(cloud, "answers", side_effect=lambda name: None if name == "cloud-3" else {"heard": 0}))
         self.patch(mock.patch.object(cloud, "Tab"))
         self.patch(mock.patch.object(cloud, "renew"))
         say = self.patch(mock.patch.object(cloud, "message"))
@@ -167,17 +167,19 @@ class Controller(Home):
         cloud.mesh()
         self.assertEqual({path for _, path in calls}, {"/peers"})
         # Each key is written once in each machine of the owner, for the private network only.
-        self.assertEqual(at.call_count, 4)
-        self.assertTrue(all(call.args[2].startswith('from="100.64.0.0/10" ssh-ed25519 ') for call in at.call_args_list))
+        self.assertEqual(at.call_count, 5)
+        self.assertTrue(all(call.args[2].startswith('from="100.64.0.0/10" ssh-ed25519 ') for call in at.call_args_list[:4]))
+        self.assertEqual(json.loads(at.call_args[0][2]), {"cloud-1": "session_x", "cloud-2": "session_x"})
 
     def test_off_takes_back_every_access(self):
         self.machine("cloud-1", goes={"desk": ["env-desk", "env-cloud-1"]}, comes={"box": ["env-cloud-1", "cloud-1.net"]})
         self.machine("cloud-2", goes={"cloud-1": ["env-cloud-1", "env-cloud-2"]})
-        call, own, t3 = (self.patch(mock.patch.object(cloud, name)) for name in ("call", "own", "t3"))
+        call, own, t3, at = (self.patch(mock.patch.object(cloud, name)) for name in ("call", "own", "t3", "at"))
         cloud.off("cloud-1")
         call.assert_called_once_with("cloud-1", "/leave", {"environments": ["env-desk"]})
         own.assert_called_once_with("box", "environment", "unlink", "env-cloud-1")
         t3.assert_called_once_with("unlink", "env-cloud-1")
+        self.assertEqual(json.loads(at.call_args_list[0][0][2]), {"cloud-2": "session_x"})
         self.assertEqual((cloud.held("cloud-1")["keep"], cloud.held("cloud-2")["goes"]), (False, {}))
 
     def test_two_machines_never_share_an_identity(self):
@@ -286,11 +288,12 @@ class Publish(Node):
             (self.home / name).mkdir(parents=True, exist_ok=True)
         publish = Path(cloud.__file__).with_name("cloud_publish.py")
         self.write(self.home / "bin/fleet-cloud-publish", f'#!/bin/sh\nHOME={self.home}/server exec {sys.executable} {publish} "$@"\n', 0o755)
-        self.write(self.home / "bin/ssh", '#!/bin/sh\nshift\nexec env -i HOME="$HOME" PATH="$PATH" sh -c "$*"\n', 0o755)
+        # The other machine has its own home and programs.
+        self.write(self.home / "bin/ssh", f'#!/bin/sh\n[ "$1" = -n ] && shift\n[ "$1" = gone ] && exit 255\nshift\nexec env -i HOME="{self.home}/server" PATH="{self.home}/bin:{os.environ["PATH"]}" sh -c "$*"\n', 0o755)
         self.write(self.home / "bin/gh-real", '#!/bin/sh\necho local "$@"\n', 0o755)
         self.write(self.home / "server/.local/bin/gh", '#!/bin/sh\necho "$GH_REPO" "$@"\n', 0o755)
-        for name in ("git-remote-fleet", "gh"):
-            text = {"git-remote-fleet": self.node.REMOTE, "gh": self.node.GH}[name].replace("{publisher}", "box").replace("{real}", str(self.home / "bin/gh-real"))
+        for name, text in {"git-remote-fleet": self.node.REMOTE, "gh": self.node.GH, "fleet-cloud-door": self.node.DOOR, "fleet": self.node.FLEET}.items():
+            text = text.replace("{doors}", "gone box").replace("{real}", str(self.home / "bin/gh-real"))
             self.write(self.home / "agent/.local/bin" / name, text, 0o755)
         github = f'[url "file://{self.home}/github/"]\n insteadOf = https://github.com/\n'
         self.write(self.home / "server/.gitconfig", github)
@@ -349,11 +352,41 @@ class Publish(Node):
         self.assertEqual(gh("pr", "close", "7"), "me/demo pr close 7")
         self.assertEqual(gh("auth", "status"), "local auth status")
 
+    def test_groups_are_asked_to_a_machine_that_knows_them(self):
+        self.write(self.home / "bin/fleet", '#!/bin/sh\necho there "$@"\n', 0o755)
+
+        def fleet(*args):
+            done = subprocess.run([self.home / "agent/.local/bin/fleet", *args], env=self.env, capture_output=True, text=True, timeout=60)
+            return done.stdout.strip() or done.returncode
+        self.assertEqual(fleet("run", "--pool", "local", "--home", "--", "echo", "a b", "$HOME"), "there run --pool local --home -- echo a b $HOME")
+        self.assertEqual(fleet("pool", "list"), "there pool list")
+        self.assertEqual(fleet("inventory", "status"), "local inventory status")
+        self.assertEqual(fleet("run", "--", "echo", "--pool"), "local run -- echo --pool")
+        self.assertEqual(fleet("run", "--pool", "local", "--", "ls"), 1)
+
     def test_only_a_repository_name_is_accepted(self):
         for name in ("../x", "me/../x", "me", "me/.git", "-x/y;id"):
             done = subprocess.run([self.home / "bin/fleet-cloud-publish", "receive", name], env=self.env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(done.returncode, 0, name)
         self.assertFalse((self.home / "server/.local/share").exists())
+
+
+class Beat(unittest.TestCase):
+    def test_speaks_in_time_and_slows_down_with_failures(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(beat, "send") as send, mock.patch("builtins.print"):
+            folder, state = Path(folder), {}
+            beat.turn(folder, state, 0)
+            (folder / "sessions.json").write_text('{"a": "session_a", "b": "session_b"}')
+            send.side_effect = lambda _, session: "archived" if session == "session_b" else None
+            for now in range(0, 3600, 10):
+                beat.turn(folder, state, now)
+            sent = [call.args[1] for call in send.call_args_list]
+            self.assertEqual(sent.count("session_a"), 24)
+            self.assertLess(sent.count("session_b"), 9)
+            (folder / "sessions.json").write_text("{}")
+            send.reset_mock()
+            beat.turn(folder, state, 9999)
+            send.assert_not_called()
 
 
 class Gate(unittest.IsolatedAsyncioTestCase):

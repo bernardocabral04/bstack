@@ -40,7 +40,7 @@ from . import cloud_gate
 
 CONFIG, STATE = ".config/fleet/cloud.json", ".local/state/fleet/cloud"
 API = "https://api.tailscale.com/api/v2"
-FIELDS = {"version": int, "repository": str, "environment": str, "container": str, "tag": str, "networkSecret": str, "poolHost": str, "keys": str, "profiles": str, "fleet": str, "machines": dict, "gate": list, "publisher": str, "login": str}
+FIELDS = {"version": int, "repository": str, "environment": str, "container": str, "tag": str, "networkSecret": str, "poolHost": str, "keys": str, "profiles": str, "fleet": str, "machines": dict, "gate": list, "publishers": list, "keeper": str, "login": str}
 EVERY = 150
 NAME = re.compile(r"[a-z][a-z0-9-]{2,30}")
 
@@ -301,7 +301,16 @@ def ports():
     return known
 
 
-PUBLISHER = ".local/bin/fleet-cloud-publish"
+PUBLISHER, KEEPER = ".local/bin/fleet-cloud-publish", ".local/state/fleet/cloud-beat"
+UNIT = """[Unit]
+Description=Keep the owner's cloud machines awake
+[Service]
+ExecStart=/usr/bin/env python3 -IB %h/{0}/beat.py %h/{0}
+Restart=always
+RestartSec=20
+[Install]
+WantedBy=default.target
+""".format(KEEPER)
 
 
 def at(peer, script, text=None):
@@ -317,10 +326,10 @@ def ssh(name, others):
     """SSH between this machine and every other one, in both directions, and GitHub through the publisher."""
     cfg = config()
     hosts = [[peer, spec["address"], spec["user"]] for peer, spec in cfg["machines"].items()] + [[other, held(other)["address"], "root"] for other in others]
-    want = hashlib.sha256(json.dumps([hosts, cfg["publisher"]]).encode()).hexdigest()
+    want = hashlib.sha256(json.dumps([hosts, cfg["publishers"]]).encode()).hexdigest()
     if held(name).get("ssh") == want:
         return
-    key = call(name, "/ssh", {"name": name, "hosts": hosts, "publisher": cfg["publisher"]}, timeout=360)["key"]
+    key = call(name, "/ssh", {"name": name, "hosts": hosts, "doors": cfg["publishers"]}, timeout=360)["key"]
     if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,80} fleet-cloud-" + name, key):
         raise Problem("unexpected key")
     for peer in cfg["machines"]:
@@ -390,14 +399,26 @@ def mesh():
         attempt(name, "SSH", lambda: ssh(name, others))
         for other in others:
             attempt(name, other, lambda: goes_to(name, other, [held(other)["link"][0], me[0]], lambda: call(other, "/pair")["credential"], local[other]))
+    beat()
     if failed:
         raise Problem("no link between " + ", ".join(failed))
+
+
+def beat():
+    """The list of what the keeper wakes, when it changed."""
+    keeper = config()["keeper"]
+    text = json.dumps({name: held(name)["session"].rsplit("/", 1)[-1] for name in machines() if held(name).get("keep")})
+    path = here() / "beat.json"
+    if keeper and (not path.exists() or path.read_text() != text):
+        at(keeper, f"umask 077; mkdir -p ~/{KEEPER} && cat > ~/{KEEPER}/sessions.new && mv ~/{KEEPER}/sessions.new ~/{KEEPER}/sessions.json", text)
+        private(path, text)
 
 
 def off(name):
     """Take back every access before letting the session go."""
     doc = held(name)
     save(name, keep=False)
+    beat()
     try:
         call(name, "/leave", {"environments": [there[0] for there in doc.get("goes", {}).values()]})
     except (Problem, OSError, ValueError) as error:
@@ -423,9 +444,13 @@ def gate():
 
 
 def publish():
-    """The program of the machines, in the private repository that they start from, and the one of the publisher."""
-    at(config()["publisher"], f"umask 077; mkdir -p ~/.local/bin && cat > ~/{PUBLISHER}.new && chmod 700 ~/{PUBLISHER}.new && mv ~/{PUBLISHER}.new ~/{PUBLISHER}",
-       "#!/usr/bin/env python3\n" + Path(__file__).with_name("cloud_publish.py").read_text())
+    """The program of the machines, in the private repository that they start from, and those of the publishers and the keeper."""
+    for peer in config()["publishers"]:
+        at(peer, f"umask 077; mkdir -p ~/.local/bin && cat > ~/{PUBLISHER}.new && chmod 700 ~/{PUBLISHER}.new && mv ~/{PUBLISHER}.new ~/{PUBLISHER}",
+           "#!/usr/bin/env python3\n" + Path(__file__).with_name("cloud_publish.py").read_text())
+    if keeper := config()["keeper"]:
+        at(keeper, f"umask 077; mkdir -p ~/{KEEPER} ~/.config/systemd/user && cat > ~/{KEEPER}/beat.py", Path(__file__).with_name("cloud_beat.py").read_text())
+        at(keeper, "cat > ~/.config/systemd/user/fleet-cloud-beat.service && systemctl --user daemon-reload && systemctl --user enable -q fleet-cloud-beat && systemctl --user restart fleet-cloud-beat", UNIT)
     program_file = Path(__file__).with_name("cloud_node.py")
     with tempfile.TemporaryDirectory() as folder:
         def git(*args):
@@ -567,9 +592,9 @@ def keep():
         doc = held(name)
         if not doc.get("keep"):
             continue
-        if answers(name):
+        if now := answers(name):
             # A session pauses about five minutes after its last message, and what was running stops with it.
-            if time.time() - doc.get("said", 0) > EVERY:
+            if time.time() - max(doc.get("said", 0), now.get("heard", 0)) > EVERY + 60 * bool(config()["keeper"]):
                 try:
                     try:
                         message(name)

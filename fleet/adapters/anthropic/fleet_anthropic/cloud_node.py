@@ -302,12 +302,13 @@ def profile(folder, doc):
             raise RuntimeError(f"{Path(argv[0]).name} {argv[1]}: " + (done.stderr or done.stdout).strip()[-400:])
         return done.stdout.strip()
 
-    fleet, bundle = OWN / ".local/bin/fleet", OWN / ".local/share/agent-home-profile.bundle"
-    for path in (bundle.parent, OWN / ".config"):
+    fleet, bundle = OWN / ".local/opt/fleet-cli/fleet", OWN / ".local/share/agent-home-profile.bundle"
+    for path in (bundle.parent, fleet.parent, OWN / ".config"):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copyfile(folder / "fleet", fleet.with_name("fleet.new"))
     fleet.with_name("fleet.new").chmod(0o700)
     os.replace(fleet.with_name("fleet.new"), fleet)
+    command("fleet", FLEET, real=fleet)
     os.replace(shutil.copyfile(folder / "profile.bundle", bundle.with_name("profile.new")), bundle)
     environment = (OWN / ".t3/userdata/environment-id").read_text().strip()
     machine = {"host": socket.gethostname(), "ssh": socket.gethostname(), "environment": environment, "agentHomeProfile": doc["profile"],
@@ -392,19 +393,24 @@ def link(doc):
     return {}
 
 
+DOOR = """#!/bin/sh
+# The first machine of the owner that answers. The connection stays open for what comes next.
+for host in {doors}; do ssh -n "$host" true 2>/dev/null && echo "$host" && exit 0; done
+echo "none of the owner's machines answers: {doors}" >&2; exit 1
+"""
 REMOTE = """#!/bin/sh
-# git push of a GitHub repository, through the owner's machine that publishes. $2 is its address.
+# git push of a GitHub repository, through a machine of the owner that publishes. $2 is its address.
 while read -r line; do
   case "$line" in
     capabilities) printf 'connect\\n\\n' ;;
-    "connect git-receive-pack") echo; exec ssh {publisher} fleet-cloud-publish receive "$(printf %s "$2" | sed -E 's#^https://github.com/##; s#/+$##; s#[.]git$##')" ;;
+    "connect git-receive-pack") door=$(fleet-cloud-door) || exit 1; echo; exec ssh "$door" fleet-cloud-publish receive "$(printf %s "$2" | sed -E 's#^https://github.com/##; s#/+$##; s#[.]git$##')" ;;
     connect*) echo fallback ;;
     *) exit 1 ;;
   esac
 done
 """
 GH = '''#!/usr/bin/env python3
-"""gh as the owner. The network of this session limits the GitHub API, so the commands run in the machine that publishes."""
+"""gh as the owner. The network of this session limits the GitHub API, so the commands run in a machine of the owner."""
 import os, re, shlex, subprocess, sys
 
 args, real = sys.argv[1:], "{real}"
@@ -423,12 +429,38 @@ if args[0] in ("pr", "issue", "release"):
     for name, text in (("--body-file", "--body"), ("--notes-file", "--notes")):
         for at in [at for at, part in enumerate(args[:-1]) if part == name and args[at + 1] != "-"]:
             args[at:at + 2] = [text, open(args[at + 1]).read()]
-os.execvp("ssh", ["ssh", "{publisher}", shlex.join(["fleet-cloud-publish", "gh", found[1] if found else "-", *args])])
+door = subprocess.run(["fleet-cloud-door"], stdout=subprocess.PIPE, text=True).stdout.strip() or sys.exit(1)
+os.execvp("ssh", ["ssh", door, shlex.join(["fleet-cloud-publish", "gh", found[1] if found else "-", *args])])
 '''
 
 
+FLEET = '''#!/usr/bin/env python3
+"""Fleet in a cloud machine. Groups and other machines are asked to a machine of the owner, which knows them all."""
+import os, shlex, subprocess, sys
+
+args, real = sys.argv[1:], "{real}"
+own = args[:args.index("--")] if "--" in args else args
+away = args[:1] in (["pool"], ["route"], ["inspect"]) or args[:1] == ["run"] and any(part.split("=")[0] in ("--pool", "--machine") for part in own)
+if not away:
+    os.execv(real, [real, *args])
+if args[0] == "run" and "--home" not in own:
+    sys.exit("This folder does not exist in the other machines. Add --home, and give full paths or a repository to the command.")
+door = subprocess.run(["fleet-cloud-door"], stdout=subprocess.PIPE, text=True).stdout.strip() or sys.exit(1)
+os.execvp("ssh", ["ssh", door, "PATH=$HOME/.local/bin:$PATH " + shlex.join(["fleet", *args])])
+'''
+
+
+def command(name, text, **values):
+    path = OWN / ".local/bin" / name
+    for key, value in values.items():
+        text = text.replace("{" + key + "}", str(value))
+    path.unlink(missing_ok=True)
+    path.write_text(text)
+    path.chmod(0o700)
+
+
 def ssh(doc):
-    """SSH to every other machine and from them, and GitHub through the one that publishes. Returns the public key."""
+    """SSH to every other machine and from them, and GitHub and the groups of machines through `doors`. Returns the public key."""
     if not shutil.which("ssh"):
         for args in (("update", "-qq"), ("install", "-y", "-qq", "openssh-client")):
             subprocess.run(["apt-get", *args], capture_output=True, timeout=150, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
@@ -441,15 +473,14 @@ def ssh(doc):
     for name, address, user in doc["hosts"]:
         rows += [f"Host {name}", f"  HostName {address}", f"  User {user}"]
     rows += ["Host *", f"  ProxyCommand {BIN}/tailscale/tailscale --socket {SOCKET} nc %h %p", f"  IdentityFile {key}", "  StrictHostKeyChecking accept-new",
-             "  ConnectTimeout 15", "  ServerAliveInterval 20"]
+             "  ConnectTimeout 8", "  ServerAliveInterval 20", "  ControlMaster auto", f"  ControlPath {folder}/open-%C", "  ControlPersist 120"]
     (folder / "config").write_text("\n".join(rows) + "\n")
     tailscale("set", "--ssh")
-    if doc.get("publisher"):
-        programs = OWN / ".local/bin"
+    if doc.get("doors"):
         real = next((path for path in ("/usr/local/bin/gh", "/usr/bin/gh") if os.path.exists(path)), "gh")
-        for name, text in (("git-remote-fleet", REMOTE), ("gh", GH)):
-            (programs / name).write_text(text.replace("{publisher}", doc["publisher"]).replace("{real}", real))
-            (programs / name).chmod(0o700)
+        command("fleet-cloud-door", DOOR, doors=" ".join(doc["doors"]))
+        command("git-remote-fleet", REMOTE)
+        command("gh", GH, real=real)
         subprocess.run(["git", "config", "--global", "url.fleet::https://github.com/.pushInsteadOf", "https://github.com/"], env=clean(), check=True, timeout=20)
     return {"key": key.with_suffix(".pub").read_text().strip()}
 
@@ -507,9 +538,10 @@ def boot():
 
 def status():
     state, address = network()
+    heard = HOME / "heard"
     joined = json.loads((HOME / "node.json").read_text()) if (HOME / "node.json").exists() else {}
     return {"name": joined.get("name"), "network": state, "address": address, "boot": boot(), "uptime": int(float(Path("/proc/uptime").read_text().split()[0])),
-            "t3": answers(T3_PORT, "/"), "load": os.getloadavg()[0], "at": int(time.time())}
+            "t3": answers(T3_PORT, "/"), "load": os.getloadavg()[0], "at": int(time.time()), "heard": int(heard.stat().st_mtime) if heard.exists() else 0}
 
 
 def join(name, key, digest):
@@ -541,6 +573,8 @@ def hook():
         if prompt is not None:
             update()
         started, missing = ensure()
+        if asked:
+            (HOME / "heard").touch()
         line = {"started": started, "missing": missing}
         if asked and asked.re is JOIN:
             line["join"] = join(*asked.groups())
