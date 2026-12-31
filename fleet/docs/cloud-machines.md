@@ -22,20 +22,22 @@ Criar uma máquina demorou 53 segundos com um perfil de trabalho e 70 com o perf
 4. O perfil chega pela rede privada, num pacote Git. Os pools são os que o perfil declara em `config/cpa.json`, e os agentes os que estão em `config.json`.
 5. O T3 e os agentes têm uma pasta pessoal própria e um ambiente limpo. Não usam a conta da sessão alojada.
 
-Uma sessão adormece poucos minutos depois da última mensagem. Os ficheiros ficam, os processos param. `fleet cloud keep` envia uma mensagem antes disso e acorda as que deixaram de responder. Agenda-o uma vez por minuto na máquina que tem o browser.
+Uma sessão adormece poucos minutos depois da última mensagem. Os ficheiros ficam, os processos param. `fleet cloud keep` envia uma mensagem antes disso e acorda as que deixaram de responder. Usa a linha de comandos do Claude Code, com o login da pasta indicada em `login`, e recorre ao browser só se a máquina não voltar sozinha. Agenda-o uma vez por minuto.
 
 ## Preparar
 
 - **Configuração.** Copia o [exemplo](../examples/cloud.json) para `~/.config/fleet/cloud.json`, com modo `0600`. As chaves ficam em ficheiros à parte, também `0600`.
 - **Repositório.** Cria um repositório privado com o nome indicado, um `.claude/settings.json` que chame `python3 -I "$CLAUDE_PROJECT_DIR/node.py" hook` em `SessionStart` e `UserPromptSubmit`, e corre `fleet cloud publish`.
 - **Ambiente alojado.** Cria-o com o nome indicado e autoriza `*.tailscale.com` e os gestores de pacotes.
-- **Rede.** Declara a etiqueta e uma credencial OAuth só com escrita de `auth_keys`. Abre apenas a porta 19000 das máquinas da cloud, a porta do controlador (18881) a partir da máquina que corre o Fleet, os pools e a porta 3775 das outras máquinas.
+- **Rede.** Declara a etiqueta e uma credencial OAuth só com escrita de `auth_keys`. Abre as portas 19000 e 22 das máquinas da cloud, a porta do controlador (18881) a partir da máquina que corre o Fleet, os pools e as portas 3775 e 22 das outras máquinas. As máquinas da cloud usam o SSH do Tailscale, que precisa de uma regra própria.
+- **Login.** Corre `CLAUDE_CONFIG_DIR=PASTA claude auth login` com a conta que abre as sessões.
+- **Publicação.** `fleet cloud publish` instala também o programa que recebe os pushes na máquina `publisher`. Essa máquina precisa de `git` e de `gh` com sessão iniciada.
 - **Porta do T3.** O T3 escuta só em loopback. `fleet cloud gate` abre-o nesta máquina a quem tenha a etiqueta. Nas outras corre [cloud_gate.py](../adapters/anthropic/fleet_anthropic/cloud_gate.py) com o endereço, a porta e a etiqueta.
 
 ## Limites
 
-- **Acesso total.** Um agente numa máquina ligada pode lançar trabalho em qualquer outra. Liga só máquinas em que confias. `off` termina os acessos dos dois lados.
+- **Acesso total.** Um agente numa máquina ligada pode lançar trabalho em qualquer outra e entrar nela por SSH. Liga só máquinas em que confias. `off` termina os acessos dos dois lados.
 - **Trabalho por guardar.** O fornecedor pode retirar uma sessão parada. Guarda o trabalho no Git.
-- **GitHub.** Uma máquina lê os repositórios da conta com uma chave que o controlador renova. A rede da sessão alojada recusa o push e a API para repositórios que não estejam associados à sessão. Associa-os ao criar a sessão, ou faz o push noutra máquina.
+- **GitHub.** A rede da sessão alojada deixa ler os repositórios da conta e recusa o push e a API dos que não estão associados à sessão. `git push` e `gh` passam por SSH para a máquina indicada em `publisher`, que publica com a conta do dono. Um ficheiro local só é aceite em `--body-file` e `--notes-file`. `gh pr checkout` corre na própria máquina.
 - **Uma só sessão com um só repositório.** Com vários repositórios, o fornecedor não carrega os hooks.
 - **Conta.** O uso segue os termos e os limites do plano da conta que abre as sessões.

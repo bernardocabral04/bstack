@@ -3,7 +3,7 @@
     node.py install     download the pinned T3 Code and Tailscale (setup script, or the first start)
     node.py hook        Claude Code hook: start what is missing, and answer the messages below without the model
     node.py agent       small server for the owner's Mac: GET /status, POST /pair, and the way to the pools and to the other machines
-                        POST /setup, /github, /peers, /link and /leave
+                        POST /setup, /github, /peers, /link, /ssh and /leave
 
 Messages: `fleet wake` starts what stopped. `fleet join NAME KEY DIGEST` enters the owner's private network once, with a
 one-use key. DIGEST is the SHA-256 of the token that the Mac shows to the agent. Everything listens on 127.0.0.1 only and is
@@ -392,11 +392,73 @@ def link(doc):
     return {}
 
 
+REMOTE = """#!/bin/sh
+# git push of a GitHub repository, through the owner's machine that publishes. $2 is its address.
+while read -r line; do
+  case "$line" in
+    capabilities) printf 'connect\\n\\n' ;;
+    "connect git-receive-pack") echo; exec ssh {publisher} fleet-cloud-publish receive "$(printf %s "$2" | sed -E 's#^https://github.com/##; s#/+$##; s#[.]git$##')" ;;
+    connect*) echo fallback ;;
+    *) exit 1 ;;
+  esac
+done
+"""
+GH = '''#!/usr/bin/env python3
+"""gh as the owner. The network of this session limits the GitHub API, so the commands run in the machine that publishes."""
+import os, re, shlex, subprocess, sys
+
+args, real = sys.argv[1:], "{real}"
+if not args or args[0] in ("auth", "config", "version", "--version", "help", "--help", "completion") or args[:2] == ["pr", "checkout"]:
+    os.execv(real, [real, *args])
+git = lambda *more: subprocess.run(["git", *more], capture_output=True, text=True).stdout.strip()
+found = re.fullmatch(r"(?:https://github[.]com/|git@github[.]com:)([^/]+/[^/]+?)(?:[.]git)?/?", git("config", "remote.origin.url"))
+branch = git("branch", "--show-current")
+if args[0] == "pr" and len(args) > 1 and branch:
+    if args[1] == "create" and not {"--head", "-H"} & set(args) and not any(part.startswith("--head=") for part in args):
+        args += ["--head", branch]
+    elif args[1] in ("view", "diff", "checks", "merge", "close", "edit", "ready", "comment", "reopen") and (len(args) == 2 or args[2].startswith("-")):
+        args.insert(2, branch)
+if args[0] in ("pr", "issue", "release"):
+    # A file of this machine does not exist there.
+    for name, text in (("--body-file", "--body"), ("--notes-file", "--notes")):
+        for at in [at for at, part in enumerate(args[:-1]) if part == name and args[at + 1] != "-"]:
+            args[at:at + 2] = [text, open(args[at + 1]).read()]
+os.execvp("ssh", ["ssh", "{publisher}", shlex.join(["fleet-cloud-publish", "gh", found[1] if found else "-", *args])])
+'''
+
+
+def ssh(doc):
+    """SSH to every other machine and from them, and GitHub through the one that publishes. Returns the public key."""
+    if not shutil.which("ssh"):
+        for args in (("update", "-qq"), ("install", "-y", "-qq", "openssh-client")):
+            subprocess.run(["apt-get", *args], capture_output=True, timeout=150, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+    folder = Path.home() / ".ssh"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    key = folder / "fleet"
+    if not key.exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fleet-cloud-" + doc["name"], "-f", key], check=True, timeout=30)
+    rows = ["# Written by Fleet"]
+    for name, address, user in doc["hosts"]:
+        rows += [f"Host {name}", f"  HostName {address}", f"  User {user}"]
+    rows += ["Host *", f"  ProxyCommand {BIN}/tailscale/tailscale --socket {SOCKET} nc %h %p", f"  IdentityFile {key}", "  StrictHostKeyChecking accept-new",
+             "  ConnectTimeout 15", "  ServerAliveInterval 20"]
+    (folder / "config").write_text("\n".join(rows) + "\n")
+    tailscale("set", "--ssh")
+    if doc.get("publisher"):
+        programs = OWN / ".local/bin"
+        real = next((path for path in ("/usr/local/bin/gh", "/usr/bin/gh") if os.path.exists(path)), "gh")
+        for name, text in (("git-remote-fleet", REMOTE), ("gh", GH)):
+            (programs / name).write_text(text.replace("{publisher}", doc["publisher"]).replace("{real}", real))
+            (programs / name).chmod(0o700)
+        subprocess.run(["git", "config", "--global", "url.fleet::https://github.com/.pushInsteadOf", "https://github.com/"], env=clean(), check=True, timeout=20)
+    return {"key": key.with_suffix(".pub").read_text().strip()}
+
+
 def leave(doc):
     """End the access to the other machines, forget every key and go out of the private network."""
     for environment in doc["environments"]:
         t3("unlink", environment)
-    for path in (HOME / "keys", OWN / ".config/gh", HOME / "relays.json"):
+    for path in (HOME / "keys", OWN / ".config/gh", Path.home() / ".ssh/fleet", HOME / "relays.json"):
         shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
     threading.Timer(2, tailscale, ("logout",)).start()
     return {}
@@ -517,7 +579,7 @@ class Agent(BaseHTTPRequestHandler):
         self.answer(200, status())
 
     def do_POST(self):
-        simple = {"/github": github, "/peers": lambda doc: relays("peers", doc["peers"]), "/link": link, "/leave": leave}
+        simple = {"/github": github, "/peers": lambda doc: relays("peers", doc["peers"]), "/link": link, "/ssh": ssh, "/leave": leave}
         if self.path not in ("/pair", "/setup", *simple) or not self.allowed():
             return self.answer(403, {})
         if self.path in simple:

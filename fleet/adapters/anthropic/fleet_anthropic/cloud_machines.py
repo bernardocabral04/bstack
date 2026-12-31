@@ -40,7 +40,7 @@ from . import cloud_gate
 
 CONFIG, STATE = ".config/fleet/cloud.json", ".local/state/fleet/cloud"
 API = "https://api.tailscale.com/api/v2"
-FIELDS = {"version": int, "repository": str, "environment": str, "container": str, "tag": str, "networkSecret": str, "poolHost": str, "keys": str, "profiles": str, "fleet": str, "machines": dict, "gate": list}
+FIELDS = {"version": int, "repository": str, "environment": str, "container": str, "tag": str, "networkSecret": str, "poolHost": str, "keys": str, "profiles": str, "fleet": str, "machines": dict, "gate": list, "publisher": str, "login": str}
 EVERY = 150
 NAME = re.compile(r"[a-z][a-z0-9-]{2,30}")
 
@@ -301,6 +301,38 @@ def ports():
     return known
 
 
+PUBLISHER = ".local/bin/fleet-cloud-publish"
+
+
+def at(peer, script, text=None):
+    """A shell line in a machine of the owner: this one, or another by SSH."""
+    alias = config()["machines"][peer].get("ssh")
+    done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias, script] if alias else ["/bin/sh", "-c", script], input=text, capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        raise Problem(f"{peer}: " + done.stderr.strip()[-200:])
+    return done.stdout
+
+
+def ssh(name, others):
+    """SSH between this machine and every other one, in both directions, and GitHub through the publisher."""
+    cfg = config()
+    hosts = [[peer, spec["address"], spec["user"]] for peer, spec in cfg["machines"].items()] + [[other, held(other)["address"], "root"] for other in others]
+    want = hashlib.sha256(json.dumps([hosts, cfg["publisher"]]).encode()).hexdigest()
+    if held(name).get("ssh") == want:
+        return
+    key = call(name, "/ssh", {"name": name, "hosts": hosts, "publisher": cfg["publisher"]}, timeout=360)["key"]
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{60,80} fleet-cloud-" + name, key):
+        raise Problem("unexpected key")
+    for peer in cfg["machines"]:
+        at(peer, FORGET.format(name) + "; cat >> ~/.ssh/authorized_keys", f'from="100.64.0.0/10" {key}\n')
+    save(name, ssh=want)
+    log(name, "SSH with every machine")
+
+
+# The file is rewritten in place, with its mode and owner.
+FORGET = "f=~/.ssh/authorized_keys; t=$(mktemp) && grep -v ' fleet-cloud-{}$' $f > $t; cat $t > $f; rm -f $t"
+
+
 def goes_to(name, peer, there, mint, local):
     """The agents of `name` may work in `peer`. The first visit can take longer than T3 waits, so there are two tries."""
     goes = held(name).get("goes", {})
@@ -355,6 +387,7 @@ def mesh():
             # This Mac has its own link since the machine was created.
             if spec.get("ssh"):
                 attempt(name, peer, lambda: comes_from(name, peer, me))
+        attempt(name, "SSH", lambda: ssh(name, others))
         for other in others:
             attempt(name, other, lambda: goes_to(name, other, [held(other)["link"][0], me[0]], lambda: call(other, "/pair")["credential"], local[other]))
     if failed:
@@ -369,6 +402,8 @@ def off(name):
         call(name, "/leave", {"environments": [there[0] for there in doc.get("goes", {}).values()]})
     except (Problem, OSError, ValueError) as error:
         log(name, "did not close its side: " + str(error)[:200])
+    for peer in config()["machines"] if doc.get("ssh") else ():
+        at(peer, FORGET.format(name))
     for peer in doc.get("comes", {}):
         own(peer, "environment", "unlink", doc["link"][0])
     for other in machines():
@@ -388,7 +423,9 @@ def gate():
 
 
 def publish():
-    """The program of the machines, in the private repository that their sessions start from."""
+    """The program of the machines, in the private repository that they start from, and the one of the publisher."""
+    at(config()["publisher"], f"umask 077; mkdir -p ~/.local/bin && cat > ~/{PUBLISHER}.new && chmod 700 ~/{PUBLISHER}.new && mv ~/{PUBLISHER}.new ~/{PUBLISHER}",
+       "#!/usr/bin/env python3\n" + Path(__file__).with_name("cloud_publish.py").read_text())
     program_file = Path(__file__).with_name("cloud_node.py")
     with tempfile.TemporaryDirectory() as folder:
         def git(*args):
@@ -473,6 +510,35 @@ def create(name, profile):
     log(name, f"ready in {time.monotonic() - begun:.0f} s")
 
 
+def message(name):
+    """`fleet wake` by the command line of Claude Code, with its own login. No browser, and the hook answers as always."""
+    login = Path(config()["login"]).expanduser()
+    if not login.is_dir():
+        raise Problem("no login for the command line")
+    env = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "USER": os.environ.get("USER", ""), "CLAUDE_CONFIG_DIR": str(login)}
+    done = subprocess.run([program("claude", Path.home() / ".local/bin/claude"), "-p", "fleet wake", "--cloud", held(name)["session"].rsplit("/", 1)[-1], "--output-format", "json"],
+                          env=env, cwd=here(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    try:
+        sent = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        sent = {"error": done.stderr[-200:]}
+    if sent.get("ok") is not True:
+        raise Problem("command line: " + str(sent.get("error"))[:200])
+
+
+def rouse(name):
+    """Wake it without a browser. False when it does not come back to the private network by itself."""
+    begun = time.monotonic()
+    message(name)
+    while time.monotonic() - begun < 90:
+        if now := answers(name):
+            save(name, boot=now["boot"], said=int(time.time()))
+            log(name, f"awake in {time.monotonic() - begun:.0f} s without a browser")
+            return True
+        time.sleep(2)
+    return False
+
+
 def wake(name):
     begun, before = time.monotonic(), held(name).get("boot")
     with Tab(held(name)["session"]) as tab:
@@ -505,8 +571,12 @@ def keep():
             # A session pauses about five minutes after its last message, and what was running stops with it.
             if time.time() - doc.get("said", 0) > EVERY:
                 try:
-                    with Tab(doc["session"]) as tab:
-                        say(tab, "fleet wake")
+                    try:
+                        message(name)
+                    except Problem as problem:
+                        log(name, str(problem))
+                        with Tab(doc["session"]) as tab:
+                            say(tab, "fleet wake")
                     renew(name)
                     save(name, said=int(time.time()), failures=0)
                 except (Problem, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
@@ -518,7 +588,13 @@ def keep():
         save(name, tried=int(time.time()))
         log(name, "silent, waking")
         try:
-            wake(name)
+            try:
+                back = rouse(name)
+            except Problem as problem:
+                log(name, str(problem))
+                back = False
+            if not back:
+                wake(name)
             save(name, failures=0)
             # It may be back with another address or as a new T3.
             if (held(name).get("link") or None) != doc.get("link"):

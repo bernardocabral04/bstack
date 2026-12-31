@@ -11,7 +11,9 @@
   "fleet": "~/.local/share/fleet/fleet-linux-amd64",
   "gate": ["100.64.0.1", 3775],
   "machines": {
-    "laptop": {"address": "100.64.0.1", "port": 3775, "environment": "ID_DO_AMBIENTE_T3"},
-    "server": {"ssh": "server", "address": "100.64.0.2", "port": 3775, "environment": "ID_DO_AMBIENTE_T3"}
-  }
+    "laptop": {"address": "100.64.0.1", "port": 3775, "environment": "ID_DO_AMBIENTE_T3", "user": "me"},
+    "server": {"ssh": "server", "address": "100.64.0.2", "port": 3775, "environment": "ID_DO_AMBIENTE_T3", "user": "me"}
+  },
+  "publisher": "server",
+  "login": "~/.config/fleet/claude-cloud"
 }

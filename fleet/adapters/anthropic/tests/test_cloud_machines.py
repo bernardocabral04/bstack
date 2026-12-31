@@ -20,8 +20,9 @@ from fleet_anthropic import cloud_gate as gate, cloud_machines as cloud
 
 CONFIG = {"version": 1, "repository": "nodes", "environment": "Cloud", "container": "work", "tag": "tag:cloud", "networkSecret": "/nope", "poolHost": "100.64.0.9",
           "keys": "", "profiles": "", "fleet": "", "gate": ["127.0.0.1", 1],
-          "machines": {"desk": {"address": "100.64.0.1", "port": 3775, "environment": "env-desk"},
-                       "box": {"ssh": "box", "address": "100.64.0.2", "port": 3775, "environment": "env-box"}}}
+          "publisher": "box", "login": "",
+          "machines": {"desk": {"user": "me", "address": "100.64.0.1", "port": 3775, "environment": "env-desk"},
+                       "box": {"user": "me", "ssh": "box", "address": "100.64.0.2", "port": 3775, "environment": "env-box"}}}
 
 
 class Home(unittest.TestCase):
@@ -94,14 +95,36 @@ class Controller(Home):
         self.patch(mock.patch.object(cloud, "answers", side_effect=lambda name: name != "cloud-3"))
         self.patch(mock.patch.object(cloud, "Tab"))
         self.patch(mock.patch.object(cloud, "renew"))
-        say = self.patch(mock.patch.object(cloud, "say", return_value=("", {})))
+        say = self.patch(mock.patch.object(cloud, "message"))
+        page = self.patch(mock.patch.object(cloud, "say", return_value=("", {})))
+        rouse = self.patch(mock.patch.object(cloud, "rouse", return_value=False))
         wake = self.patch(mock.patch.object(cloud, "wake", side_effect=cloud.Problem("no")))
         cloud.keep()
         self.assertEqual((say.call_count, [call.args for call in wake.call_args_list]), (1, [("cloud-3",)]))
         self.assertGreater(cloud.held("cloud-2")["said"], 0)
         cloud.keep()
-        # A failure waits before the next try.
+        page.assert_not_called()
+        # The browser is only for a machine that does not come back by itself. A failure waits before the next try.
+        rouse.assert_called_once_with("cloud-3")
         self.assertEqual((say.call_count, wake.call_count, cloud.held("cloud-3")["failures"]), (1, 1, 1))
+
+    def test_command_line_wakes_without_a_browser(self):
+        self.machine("cloud-1")
+        login = self.home / "login"
+        login.mkdir()
+        self.write(self.home / cloud.CONFIG, json.dumps({**CONFIG, "login": str(login)}))
+        self.patch(mock.patch.object(cloud, "program", return_value="claude"))
+        run = self.patch(mock.patch.object(cloud.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"ok":true}\n', "")))
+        self.patch(mock.patch.object(cloud, "answers", side_effect=[None, {"boot": "new"}]))
+        self.patch(mock.patch.object(cloud.time, "sleep"))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "other"}):
+            self.assertTrue(cloud.rouse("cloud-1"))
+        self.assertEqual(run.call_args[0][0][1:5], ["-p", "fleet wake", "--cloud", "session_x"])
+        self.assertEqual((run.call_args[1]["env"]["CLAUDE_CONFIG_DIR"], "ANTHROPIC_API_KEY" in run.call_args[1]["env"]), (str(login), False))
+        self.assertEqual(cloud.held("cloud-1")["boot"], "new")
+        run.return_value = subprocess.CompletedProcess([], 1, '{"ok":false,"error":"archived"}\n', "")
+        with self.assertRaisesRegex(cloud.Problem, "archived"):
+            cloud.message("cloud-1")
 
     def test_page_program_never_leaves_a_session_open(self):
         self.patch(mock.patch.object(cloud, "program", return_value="ardia"))
@@ -123,12 +146,15 @@ class Controller(Home):
         self.patch(mock.patch.object(cloud, "answers", return_value={"t3": True}))
         calls, box = [], [False]
 
-        def call(name, path, doc=None):
+        def call(name, path, doc=None, timeout=0):
             calls.append((name, path))
+            if path == "/ssh":
+                return {"key": "ssh-ed25519 " + "A" * 68 + " fleet-cloud-" + name}
             if path == "/link" and doc["local"] == cloud.ports()["box"] and not box[0]:
                 raise cloud.Problem("closed")
             return {"credential": "C"}
         self.patch(mock.patch.object(cloud, "call", side_effect=call))
+        at = self.patch(mock.patch.object(cloud, "at"))
         self.patch(mock.patch.object(cloud, "own", side_effect=lambda peer, *args, **_: json.dumps({"credential": "C"}) if "pairing" in args else ""))
         with self.assertRaises(cloud.Problem) as stopped:
             cloud.mesh()
@@ -140,6 +166,9 @@ class Controller(Home):
         calls.clear()
         cloud.mesh()
         self.assertEqual({path for _, path in calls}, {"/peers"})
+        # Each key is written once in each machine of the owner, for the private network only.
+        self.assertEqual(at.call_count, 4)
+        self.assertTrue(all(call.args[2].startswith('from="100.64.0.0/10" ssh-ed25519 ') for call in at.call_args_list))
 
     def test_off_takes_back_every_access(self):
         self.machine("cloud-1", goes={"desk": ["env-desk", "env-cloud-1"]}, comes={"box": ["env-cloud-1", "cloud-1.net"]})
@@ -246,6 +275,85 @@ class Node(Home):
         self.node.relays("peers", [[21000, "100.64.0.7", 3775]])
         self.assertEqual((opened.call_count, self.node.RELAYS[21000]), (2, ["100.64.0.7", 3775]))
         self.assertEqual(set(json.loads((self.home / ".fleet-node/relays.json").read_text())), {"peers", "pools"})
+
+
+class Publish(Node):
+    """git push and gh of a cloud machine, with a GitHub made of folders and an `ssh` that runs here."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("github", "bin", "server", "agent/.local/bin"):
+            (self.home / name).mkdir(parents=True, exist_ok=True)
+        publish = Path(cloud.__file__).with_name("cloud_publish.py")
+        self.write(self.home / "bin/fleet-cloud-publish", f'#!/bin/sh\nHOME={self.home}/server exec {sys.executable} {publish} "$@"\n', 0o755)
+        self.write(self.home / "bin/ssh", '#!/bin/sh\nshift\nexec env -i HOME="$HOME" PATH="$PATH" sh -c "$*"\n', 0o755)
+        self.write(self.home / "bin/gh-real", '#!/bin/sh\necho local "$@"\n', 0o755)
+        self.write(self.home / "server/.local/bin/gh", '#!/bin/sh\necho "$GH_REPO" "$@"\n', 0o755)
+        for name in ("git-remote-fleet", "gh"):
+            text = {"git-remote-fleet": self.node.REMOTE, "gh": self.node.GH}[name].replace("{publisher}", "box").replace("{real}", str(self.home / "bin/gh-real"))
+            self.write(self.home / "agent/.local/bin" / name, text, 0o755)
+        github = f'[url "file://{self.home}/github/"]\n insteadOf = https://github.com/\n'
+        self.write(self.home / "server/.gitconfig", github)
+        # The agents read from GitHub and push through the helper, as in ssh().
+        self.write(self.home / "agent/.gitconfig", github + '[url "fleet::https://github.com/"]\n pushInsteadOf = https://github.com/\n[user]\n name = x\n email = x@example.invalid\n[init]\n defaultBranch = main\n')
+        self.env = {"HOME": str(self.home / "agent"), "PATH": f"{self.home}/agent/.local/bin:{self.home}/bin:" + os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}
+        self.bare = self.home / "github/me/demo.git"
+        self.git(self.home, "init", "-q", "--bare", self.bare)
+        self.work = self.home / "work"
+        self.git(self.home, "clone", "-q", "https://github.com/me/demo.git", self.work)
+
+    def git(self, folder, *args, ok=True):
+        done = subprocess.run(["git", "-C", folder, *args], env=self.env, capture_output=True, text=True, timeout=60)
+        if ok:
+            self.assertEqual(done.returncode, 0, done.stderr)
+        return done if not ok else done.stdout.strip()
+
+    def commit(self, text):
+        (self.work / "a").write_text(text)
+        self.git(self.work, "add", "-A")
+        self.git(self.work, "commit", "-qm", text)
+        return self.git(self.work, "rev-parse", "HEAD")
+
+    def test_push_reaches_github_or_fails(self):
+        first = self.commit("one")
+        self.git(self.work, "push", "-q", "-u", "origin", "main")
+        self.assertEqual(self.git(self.bare, "rev-parse", "main"), first)
+        self.git(self.work, "switch", "-qc", "topic")
+        self.commit("two"), self.commit("three")
+        self.git(self.work, "push", "-q", "origin", "topic")
+        self.assertEqual(self.git(self.bare, "rev-list", "--count", "topic"), "3")
+        self.git(self.work, "commit", "-q", "--amend", "-m", "other")
+        self.assertNotEqual(self.git(self.work, "push", "origin", "topic", ok=False).returncode, 0)
+        self.git(self.work, "push", "-q", "--force-with-lease", "origin", "topic")
+        self.assertEqual(self.git(self.bare, "rev-parse", "topic"), self.git(self.work, "rev-parse", "HEAD"))
+        # A rule of GitHub refuses it here too.
+        self.write(self.bare / "hooks/pre-receive", "#!/bin/sh\necho protected >&2\nexit 1\n", 0o755)
+        self.commit("four")
+        refused = self.git(self.work, "push", "origin", "topic", ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("protected", refused.stderr)
+        (self.bare / "hooks/pre-receive").unlink()
+        self.git(self.work, "push", "-q", "origin", "topic")
+        self.git(self.work, "push", "-q", "origin", ":topic")
+        self.assertEqual(self.git(self.bare, "branch", "--list", "topic"), "")
+
+    def test_gh_runs_in_the_publisher(self):
+        self.commit("one")
+        self.git(self.work, "switch", "-qc", "topic")
+        self.write(self.work / "body.md", "it's $HOME\nand more")
+
+        def gh(*args):
+            return subprocess.run(["gh", *args], cwd=self.work, env=self.env, capture_output=True, text=True, timeout=60).stdout.strip()
+        self.assertEqual(gh("pr", "create", "--title", "a b", "--body-file", "body.md"), "me/demo pr create --title a b --body it's $HOME\nand more --head topic")
+        self.assertEqual(gh("pr", "view", "--json", "url"), "me/demo pr view topic --json url")
+        self.assertEqual(gh("pr", "close", "7"), "me/demo pr close 7")
+        self.assertEqual(gh("auth", "status"), "local auth status")
+
+    def test_only_a_repository_name_is_accepted(self):
+        for name in ("../x", "me/../x", "me", "me/.git", "-x/y;id"):
+            done = subprocess.run([self.home / "bin/fleet-cloud-publish", "receive", name], env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(done.returncode, 0, name)
+        self.assertFalse((self.home / "server/.local/share").exists())
 
 
 class Gate(unittest.IsolatedAsyncioTestCase):
