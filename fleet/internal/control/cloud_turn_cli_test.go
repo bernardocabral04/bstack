@@ -13,6 +13,26 @@ import (
 	"fleet/internal/profile"
 )
 
+func turnPython(t *testing.T) string {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is required")
+	}
+	return python
+}
+
+// The driver uses a restricted PATH. Pin the launcher to the same interpreter
+// as the fake client so the fixture identity check also holds on CI.
+func putTurnProvider(t *testing.T, home, name, repo string, script []byte) {
+	t.Helper()
+	_, body, ok := strings.Cut(string(script), "\n")
+	if !ok || !strings.HasPrefix(string(script), "#!") {
+		t.Fatal("missing test provider shebang")
+	}
+	put(t, home, name, "#!"+turnPython(t)+" -IBS\n"+strings.Replace(body, "@REPO@", repo, 1), 0700)
+}
+
 // Exercise the adapter with the test-only emitter and a fake Codex whose
 // Cloud side survives the death of a client. Installed launchers are covered
 // separately and cannot start turns.
@@ -32,10 +52,7 @@ func turnCLI(t *testing.T, supports ...string) (*Engine, string, map[string]any)
 	poll := turnPoll
 	turnPoll = 50 * time.Millisecond
 	t.Cleanup(func() { turnPoll = poll })
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is required")
-	}
+	python := turnPython(t)
 	repo, err := filepath.EvalSymlinks("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +72,7 @@ func turnCLI(t *testing.T, supports ...string) (*Engine, string, map[string]any)
 	if err != nil {
 		t.Fatal(err)
 	}
-	put(t, home, "test-provider", strings.Replace(string(launcher), "@REPO@", repo, 1), 0700)
+	putTurnProvider(t, home, "test-provider", repo, launcher)
 	path := filepath.Join(home, "test-provider")
 	var refs map[string]any
 	cmd := exec.Command(path)

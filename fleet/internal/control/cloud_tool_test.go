@@ -44,7 +44,7 @@ func TestCloudTurnToolConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	put(t, home, "provider", strings.Replace(string(script), "@REPO@", repo, 1), 0700)
+	putTurnProvider(t, home, "provider", repo, script)
 	d.Path = filepath.Join(home, "provider")
 	d.SHA, err = AdapterDigest(d.Path)
 	if err != nil {
