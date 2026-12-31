@@ -21,6 +21,7 @@ go build -o bin/fleet ./cmd/fleet
 `fleet version --json` identifica o executável instalado e os resumos do pacote. A publicação das fontes não altera a instalação. Para ativar uma versão segue o [guia de instalação](docs/install.md). As referências a instalações anteriores nos guias são históricas.
 
 - Consulta a [skill de operação](plugin/skills/manage/SKILL.md) para confirmar a admissão e acompanhar uma execução pelo recibo.
+- `fleet cloud` cria e mantém [máquinas da cloud no T3 Code](docs/cloud-machines.md), com os contextos, as skills e os pools de um perfil do Agent Home.
 - `fleet cloud-check status` consulta a política local de verificações de projetos. O envio de trabalho depende da autorização do operador em `~/.config/fleet/cloud-checks.json`. Mantém esse ficheiro privado.
 - Para ensaios offline usa os simuladores e os programas de teste dos adaptadores. Os lançadores de teste ficam fora dos pacotes de instalação.
 

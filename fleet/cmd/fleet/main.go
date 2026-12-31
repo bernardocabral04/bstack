@@ -295,6 +295,9 @@ func run(args []string, out, errOut io.Writer) int {
 	if len(args) > 0 && args[0] == "cloud-check" {
 		return cloudCheck(args[1:], out, errOut)
 	}
+	if len(args) > 0 && args[0] == "cloud" {
+		return cloudMachines(args[1:], out, errOut)
+	}
 	// A live diagnostic is opt-in. Never open the state, select a driver
 	// from a policy or start the manager for this operation.
 	if len(args) >= 2 && args[0] == "doctor" && args[1] == "provider" {

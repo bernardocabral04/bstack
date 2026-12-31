@@ -40,8 +40,12 @@ func cloudCheckArgs(args []string) ([]string, string, bool) {
 // The policy that allows a send is read by the adapter. Here only the program
 // is chosen, and it is always the one of this very package.
 func cloudCheck(args []string, out, errOut io.Writer) int {
+	return packagedCloud("cloud-check", cloudCheckUsage, cloudCheckArgs, args, out, errOut)
+}
+
+func packagedCloud(command, usage string, parse func([]string) ([]string, string, bool), args []string, out, errOut io.Writer) int {
 	if len(args) == 1 && helpFlag(args[0]) {
-		fmt.Fprintln(out, cloudCheckUsage)
+		fmt.Fprintln(out, usage)
 		return 0
 	}
 	refuse := func(reason string) int {
@@ -50,9 +54,9 @@ func cloudCheck(args []string, out, errOut io.Writer) int {
 		}
 		return 2
 	}
-	args, pin, ok := cloudCheckArgs(args)
+	args, pin, ok := parse(args)
 	if !ok {
-		fmt.Fprintln(errOut, cloudCheckUsage)
+		fmt.Fprintln(errOut, usage)
 		return refuse("arguments_invalid")
 	}
 	home, err := os.UserHomeDir()
@@ -72,9 +76,9 @@ func cloudCheck(args []string, out, errOut io.Writer) int {
 	entry := filepath.Join(filepath.Dir(cli), "fleet-anthropic")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	cmd := exec.CommandContext(ctx, python, append([]string{"-IBS", entry, "cloud-check"}, args...)...)
+	cmd := exec.CommandContext(ctx, python, append([]string{"-IBS", entry, command}, args...)...)
 	cmd.Env = []string{"HOME=" + home, "PATH=" + providerPath, "LANG=C.UTF-8", "FLEET_CLI=" + exe}
-	for _, name := range []string{"USER", "TMPDIR", "T3CODE_THREAD_ID", "FLEET_ANTHROPIC_CONFIG"} {
+	for _, name := range []string{"USER", "TMPDIR", "T3CODE_THREAD_ID", "FLEET_ANTHROPIC_CONFIG", "SSH_AUTH_SOCK"} {
 		if v := os.Getenv(name); v != "" {
 			cmd.Env = append(cmd.Env, name+"="+v)
 		}
@@ -93,7 +97,9 @@ func cloudCheck(args []string, out, errOut io.Writer) int {
 	case cmd.ProcessState != nil && cmd.ProcessState.Exited():
 		return cmd.ProcessState.ExitCode()
 	case errors.As(err, &exit):
-		fmt.Fprintln(errOut, "cloud-check interrompido. Corre finish antes de voltar a usar run.")
+		if command == "cloud-check" {
+			fmt.Fprintln(errOut, "cloud-check interrompido. Corre finish antes de voltar a usar run.")
+		}
 		return 2
 	}
 	return refuse("adapter_not_started")

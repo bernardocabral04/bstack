@@ -6,6 +6,7 @@ session-request                keep one cloud request to one send, from plan to 
 session-copy                   make a disposable copy of chosen files, or read back its one commit as a diff. Offline
 session-send                   check a recorded request on the page, on stdin. Sending needs an emitter, not supplied here
 cloud-check status|run|finish  run an authorised project check in a hosted session. See check_auto.py
+cloud create|wake|list|keep    hosted sessions as machines of T3 Code. See cloud_machines.py
 eligibility [TARGET]           diagnostic only. Never grants a turn or starts a cloud session
 check [TARGET]                 creation gate, currently blocked. Use eligibility for read-only diagnostics
 receive [TARGET]               run the receiver in the foreground, for own runners or for `delivery`
@@ -225,6 +226,9 @@ def run(args):
     if args[0] == "cloud-check":
         from . import check_auto
         return check_auto.main(args[1:])
+    if args[0] == "cloud":
+        from . import cloud_machines
+        return cloud_machines.main(args[1:])
     if args[0] == "machine-spawn" and len(args) == 2:
         return spawn(args[1:])
     command, low, high = COMMANDS.get(args[0], (None, 0, 0))
