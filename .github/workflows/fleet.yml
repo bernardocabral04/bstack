@@ -22,7 +22,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 75 || 45 }}
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 105 || 45 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -45,7 +45,8 @@ jobs:
             # Replica helpers run with a restricted PATH. Load the system
             # Python before the timed exchanges and avoid competing test binaries.
             /usr/bin/python3 -IB -c 'import sqlite3'
-            go test -p 1 -timeout 45m ./...
+            # The full control package alone exceeds 45 minutes on Intel runners.
+            go test -p 1 -timeout 65m ./...
           else
             go test -timeout 25m ./...
           fi
