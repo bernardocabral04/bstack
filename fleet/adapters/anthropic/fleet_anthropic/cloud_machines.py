@@ -146,7 +146,12 @@ class Tab:
     def run(self, body, **values):
         source = ("let t; for(let i=0;i<30&&!t;i++){ t=(await listTabs()).find(t=>t.appTabId===" + json.dumps(self.id) + "); if(!t) await new Promise(r=>setTimeout(r,500)); }\n"
                   "const input={...(" + json.dumps(values) + "),tab:t.tabId};\n" + HELPERS + body)
-        out = ardia("browse", "script", "--json", text=source)
+        # A page program leaves a session and a process open, and the browser allows only a few.
+        session = "fleet-" + self.id
+        try:
+            out = ardia("--session", session, "browse", "script", "--json", text=source)
+        finally:
+            subprocess.run([program("ardia", Path.home() / ".local/bin/ardia"), "--session", session, "browse", "close"], capture_output=True, timeout=30)
         found = json.loads(out)
         value = found
         for key in ("data", "value"):

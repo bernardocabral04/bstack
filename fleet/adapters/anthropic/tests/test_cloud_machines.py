@@ -103,6 +103,21 @@ class Controller(Home):
         # A failure waits before the next try.
         self.assertEqual((say.call_count, wake.call_count, cloud.held("cloud-3")["failures"]), (1, 1, 1))
 
+    def test_page_program_never_leaves_a_session_open(self):
+        self.patch(mock.patch.object(cloud, "program", return_value="ardia"))
+        calls = []
+
+        def run(argv, **_):
+            calls.append(argv[1:])
+            if "script" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "tskey-auth-secret failed")
+            return subprocess.CompletedProcess(argv, 0, "tabs:\n  - tab-abc1\n", "")
+        self.patch(mock.patch.object(cloud.subprocess, "run", side_effect=run))
+        with self.assertRaisesRegex(cloud.Problem, "^KEY failed$"), cloud.Tab("https://claude.ai/code") as tab:
+            tab.run("return {}")
+        self.assertEqual([call[:4] for call in calls[1:3]], [["--session", "fleet-tab-abc1", "browse", "script"], ["--session", "fleet-tab-abc1", "browse", "close"]])
+        self.assertIn("tab.close", calls[3][-1])
+
     def test_mesh_links_everything_once_and_survives_one_failure(self):
         self.machine("cloud-1"), self.machine("cloud-2")
         self.patch(mock.patch.object(cloud, "answers", return_value={"t3": True}))
