@@ -145,7 +145,9 @@ exec /bin/sleep 60
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", h+":/usr/bin:/bin:/usr/sbin:/sbin")
-	args := []string{"run", "--pool", "mixed", "--wait-ready", "4", "--home", "--request-id", "probe-only",
+	// Leave room for local inspection on slower Intel runners, but stay
+	// below the 15s SSH probe timeout so waiting out the prompt still fails.
+	args := []string{"run", "--pool", "mixed", "--wait-ready", "10", "--home", "--request-id", "probe-only",
 		"--require-handshake", "--dry-run", "--", "/bin/true"}
 	var out, diag bytes.Buffer
 	if code := run(args, &out, &diag); code != 0 || diag.Len() != 0 || !json.Valid(out.Bytes()) ||
