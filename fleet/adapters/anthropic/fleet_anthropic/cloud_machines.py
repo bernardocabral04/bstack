@@ -4,27 +4,32 @@
     fleet cloud setup NAME [PROFILE]  send the profile and the pool keys again
     fleet cloud wake NAME             wake it now and repair what is missing
     fleet cloud mesh                  link every machine with every other, in both directions, with full access
-    fleet cloud gate                  the door of this T3 for machines with the tag of the cloud ones. Runs until stopped
-    fleet cloud publish               send cloud_node.py to the private repository. Machines take it with their next messages
     fleet cloud list                  what answers now
+    fleet cloud off NAME              take back its access, stop keeping it and unlink it. The session stays in Claude
     fleet cloud keep                  one pass over every kept machine. Meant for a scheduler, once a minute
-    fleet cloud off NAME              stop keeping it and unlink it from T3. The session stays in Claude
+    fleet cloud gate                  the door of this T3 for machines with the tag of the cloud ones. Runs until stopped
+    fleet cloud publish               send cloud_node.py to its private repository, and cloud_publish.py to the publishers
+    fleet cloud deploy                install this controller in the machine named as `controller`, with its schedule
 
-cloud_node.py runs in the session, from a private repository of the owner. Its hook answers these messages, so they reach no
-model. A profile is a Git bundle of an Agent Home, with contexts, skills, plugins and, in config/cpa.json, its pools. `personal` is
-the one installed here. Git there acts as this user of gh, whose key is sent again whenever it changes.
-~/.config/fleet/cloud.json names the repository, the environment, the network tag, and where bundles and keys are. Secrets
-stay in private files, and each machine has a private folder in ~/.local/state/fleet/cloud. One process uses the browser.
+With `controller` in the configuration, everything but gate and deploy runs there by SSH, so that one machine has the state.
+The sessions are opened and woken by the command line of Claude Code, with its own login. cloud_node.py runs in them, from a
+private repository of the owner. Its hook answers these messages, so they reach no model. A profile is a Git bundle of an Agent
+Home, with contexts, skills, plugins and, in config/cpa.json, its pools. `personal` is the one installed here. Git there acts
+as this user of gh, whose key is sent again whenever it changes. ~/.config/fleet/cloud.json names everything. Secrets stay in
+private files, and each machine has a private folder in ~/.local/state/fleet/cloud.
 """
 import asyncio
+import base64
 import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import secrets
+import select
 import shlex
 import shutil
 import subprocess
@@ -40,38 +45,9 @@ from . import cloud_gate
 
 CONFIG, STATE = ".config/fleet/cloud.json", ".local/state/fleet/cloud"
 API = "https://api.tailscale.com/api/v2"
-FIELDS = {"version": int, "repository": str, "environment": str, "container": str, "tag": str, "networkSecret": str, "poolHost": str, "keys": str, "profiles": str, "fleet": str, "machines": dict, "gate": list, "publishers": list, "keeper": str, "login": str}
+FIELDS = {"version": int, "repository": str, "environmentId": str, "tag": str, "networkSecret": str, "poolHost": str, "keys": str, "profiles": str, "fleet": str, "machines": dict, "gate": list, "publishers": list, "controller": str, "login": str}
 EVERY = 150
 NAME = re.compile(r"[a-z][a-z0-9-]{2,30}")
-
-HELPERS = r"""
-const nap=ms=>new Promise(r=>setTimeout(r,ms));
-const p=await attachTab(input.tab);
-const rows=async()=>String(await p.snapshot({interactive:true})).split('\n');
-const ref=l=>'@'+l.match(/ref=(e\d+)/)[1];
-const one=async(re,tries=25)=>{ let f=[]; for(let i=0;i<tries;i++){ f=(await rows()).filter(x=>re.test(x)); if(f.length===1) return f[0]; await nap(700); } throw new Error('found '+f.length+' of '+re); };
-const tap=async re=>{ await p.click(ref(await one(re))); await nap(1000); };
-const shut=async()=>{ for(let i=0;i<4&&(await rows()).some(x=>/menuitem/.test(x));i++){ await p.keyboard.press('Escape'); await nap(500); } };
-// The page repeats an answer in places that come and go, so the newest is told by its own clock and not by counting.
-const newest=async()=>{ let best=null; for(const x of String(await p.read()).match(/FLEET_NODE \{[^\n]*/g)||[]) { try { const d=JSON.parse(x.slice(11)); if(!best || (d.at||0)>=best.at) best={at:d.at||0,line:x.slice(11)}; } catch(e) {} } return best||{at:0,line:null}; };
-"""
-FORM = r"""
-const picker=/button "(Environment|Repository|Repositories|Folder)[^"]*: /;
-await tap(picker); await p.getByRole('textbox',{name:'Search repos and environments'}).fill(input.repository); await nap(2500);
-const item=await one(new RegExp('menuitem(checkbox|radio) "'+input.repository+'[ "]'));
-if(!/checked=true/.test(item)) { await p.click(ref(item)); await nap(1200); } await shut();
-if(!(await rows()).some(x=>x.includes('button "Runs on: '+input.environment+'"'))) {
-  await tap(picker); await tap(/menuitem "Environments"/); await tap(new RegExp('menuitemradio "'+input.environment+'[ "]')); await shut();
-}
-const form=(await rows()).join('\n');
-if(!form.includes('button "Repository: '+input.repository+'"') || !form.includes('button "Runs on: '+input.environment+'"') || !/button "Model: Haiku/.test(form)) return {problem:'form', seen:form.match(/button "(Repository|Repositories|Runs on|Model)[^"]*"/g)};
-"""
-SAY = r"""
-await one(/textbox "Prompt"/); let seen=null; for(let i=0;i<12;i++){ const n=await newest(); if(seen && n.at===seen.at && (n.at||input.fresh)) break; seen=n; await nap(1000); }
-await p.fill(ref(await one(/textbox "Prompt"/)),input.text); await nap(800); await p.click(ref(await one(/button "Send[^"]*"/)));
-const end=Date.now()+input.wait; while(Date.now()<end){ await nap(1500); const now=await newest(); if(now.line && now.at>seen.at) return {url:String(await p.evaluate(()=>location.href)), line:now.line}; }
-return {problem:'no answer', url:String(await p.evaluate(()=>location.href))};
-"""
 
 
 class Problem(Exception):
@@ -95,7 +71,7 @@ def config():
     try:
         doc = json.loads(private_text(Path.home() / CONFIG))
         good = (set(doc) == set(FIELDS) and all(type(doc[name]) is kind for name, kind in FIELDS.items()) and doc["version"] == 1
-                and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", doc["repository"]) and re.fullmatch(r"[A-Za-z0-9 ._-]{1,60}", doc["environment"])
+                and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", doc["repository"]) and re.fullmatch(r"env_[A-Za-z0-9]{10,60}", doc["environmentId"])
                 and re.fullmatch(r"tag:[a-z0-9-]{1,50}", doc["tag"]) and re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", doc["poolHost"]))
     except FileNotFoundError:
         raise Problem("missing ~/" + CONFIG) from None
@@ -117,48 +93,6 @@ def missing(name):
 
 def t3(*args, **more):
     return subprocess.run([program("t3", Path.home() / ".t3/bin/t3"), "environment", *args], capture_output=True, text=True, timeout=60, **more)
-
-
-def ardia(*args, text=None, timeout=130):
-    done = subprocess.run([program("ardia", Path.home() / ".local/bin/ardia"), *args], input=text, capture_output=True, text=True, timeout=timeout)
-    if done.returncode:
-        raise Problem(re.sub(r"tskey-\S+", "KEY", (done.stderr or done.stdout))[-400:])
-    return done.stdout
-
-
-class Tab:
-    """A background tab of our own, in the approved container, closed at the end."""
-
-    def __init__(self, url):
-        self.url = url
-
-    def __enter__(self):
-        self.id = re.search(r"\btab-[a-z0-9-]+", self.apply({"op": "open", "urls": [self.url], "container": config()["container"], "activate": False}))[0]
-        return self
-
-    def __exit__(self, *_):
-        self.apply({"op": "tab.close", "tabs": [self.id]})
-
-    @staticmethod
-    def apply(op):
-        return ardia("call", "apply", "--params", json.dumps({"ops": [op]}))
-
-    def run(self, body, **values):
-        source = ("let t; for(let i=0;i<30&&!t;i++){ t=(await listTabs()).find(t=>t.appTabId===" + json.dumps(self.id) + "); if(!t) await new Promise(r=>setTimeout(r,500)); }\n"
-                  "const input={...(" + json.dumps(values) + "),tab:t.tabId};\n" + HELPERS + body)
-        # A page program leaves a session and a process open, and the browser allows only a few.
-        session = "fleet-" + self.id
-        try:
-            out = ardia("--session", session, "browse", "script", "--json", text=source)
-        finally:
-            subprocess.run([program("ardia", Path.home() / ".local/bin/ardia"), "--session", session, "browse", "close"], capture_output=True, timeout=30)
-        found = json.loads(out)
-        value = found
-        for key in ("data", "value"):
-            value = value.get(key, value) if isinstance(value, dict) else value
-        if not isinstance(value, dict) or "problem" in value:
-            raise Problem(json.dumps(value)[:400])
-        return value
 
 
 def private(path, text):
@@ -224,21 +158,96 @@ def host(address):
     return next(peer["DNSName"].rstrip(".") for peer in json.loads(done.stdout)["Peer"].values() if address in peer["TailscaleIPs"])
 
 
-def say(tab, text, fresh=False):
-    reply = tab.run((FORM if fresh else "") + SAY, text=text, wait=80000, fresh=fresh, repository=config()["repository"], environment=config()["environment"])
-    return reply["url"], json.loads(reply["line"])
+def claude(*args):
+    """The command line of Claude Code with the login of these sessions, and nothing of another account."""
+    login = Path(config()["login"]).expanduser()
+    if not login.is_dir():
+        raise Problem("no login for the command line")
+    env = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "USER": os.environ.get("USER", ""), "TERM": "xterm-256color", "CLAUDE_CONFIG_DIR": str(login)}
+    return [program("claude", Path.home() / ".local/bin/claude"), *args], env
 
 
-def settle(name, tab, now):
-    """Network, then T3 link. Only what is missing."""
-    if now.get("network") != "Running" or now.get("name") != name:
-        _, now = say(tab, join_text(name))
-        if now.get("join") != "joined":
-            raise Problem("join: " + str(now.get("join") or now.get("error")))
-        log(name, "entered the private network")
-    save(name, address=now["address"], boot=now["boot"])
-    if not any(answers(name) or time.sleep(2) for _ in range(5)):
-        raise Problem("the machine does not answer in the private network")
+def message(name, text="fleet wake"):
+    """One message to the session, by stdin, so that a key never shows in the list of processes."""
+    argv, env = claude("-p", "--cloud", held(name)["session"].rsplit("/", 1)[-1], "--output-format", "json")
+    done = subprocess.run(argv, input=text, env=env, cwd=here(), capture_output=True, text=True, timeout=60)
+    try:
+        sent = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        sent = {"error": done.stderr[-200:]}
+    if sent.get("ok") is not True:
+        raise Problem("command line: " + re.sub(r"tskey-\S+", "KEY", str(sent.get("error")))[:200])
+
+
+def begin():
+    """A new session in the chosen environment. The command needs a terminal and a checkout, which stays empty here."""
+    cfg, folder = config(), here() / "checkout"
+    if not (folder / ".git").exists():
+        # Without files, nothing of that repository can run in this machine.
+        output("git", "clone", "-q", "--no-checkout", f"https://github.com/{output('gh', 'api', 'user', '-q', '.login')}/{cfg['repository']}.git", str(folder))
+    argv, env = claude("--cloud", "fleet wake", "--model", "haiku", "--settings", json.dumps({"remote": {"defaultEnvironmentId": cfg["environmentId"]}}))
+    # A new login would stop at the welcome screens.
+    welcome = Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+    doc = json.loads(welcome.read_text()) if welcome.exists() else {}
+    if not doc.get("hasCompletedOnboarding"):
+        private(welcome, json.dumps({**doc, "hasCompletedOnboarding": True}))
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.chdir(folder)
+        os.execvpe(argv[0], argv, env)
+    seen, trusted, end = "", False, time.monotonic() + 90
+    try:
+        while time.monotonic() < end:
+            if select.select([terminal], [], [], 0.5)[0]:
+                # The end is an empty read or an error, depending on the system.
+                try:
+                    part = os.read(terminal, 65536)
+                except OSError:
+                    part = b""
+                if not part:
+                    break
+                seen += part.decode(errors="replace")
+            # Terminals draw the spaces in different ways.
+            if not trusted and "Yes,Itrustthisfolder" in re.sub(r"\x1b\[[0-9;?<>=]*[A-Za-z]|\s", "", seen):
+                trusted = True
+                for key in (b"\x1b[B", b"\r"):
+                    time.sleep(0.7)
+                    os.write(terminal, key)
+            if found := re.search(r"claude\.ai/code/(session_[A-Za-z0-9]{10,})[^A-Za-z0-9]", seen):
+                return "https://claude.ai/code/" + found[1]
+    finally:
+        # It is the leader of its own group, and the session already lives in the cloud.
+        try:
+            os.killpg(pid, 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        os.close(terminal)
+        os.waitpid(pid, 0)
+    raise Problem("no session: " + re.sub(r"\x1b\[[0-9;?<>=]*[A-Za-z]|\s+", " ", seen)[-200:])
+
+
+def addresses(name):
+    """Where the private network has a machine with this name."""
+    done = subprocess.run([program("tailscale"), "status", "--json"], capture_output=True, text=True, timeout=20)
+    return {ip for peer in (json.loads(done.stdout)["Peer"] or {}).values() if peer["HostName"] == name for ip in peer["TailscaleIPs"] if "." in ip}
+
+
+def connect(name):
+    """Enter the private network with a new key. Nobody reads the answer: the machine shows up in the network."""
+    before, end = addresses(name), time.monotonic() + 120
+    message(name, join_text(name))
+    while time.monotonic() < end:
+        for address in addresses(name) - before or addresses(name):
+            save(name, address=address)
+            if answers(name):
+                return log(name, "in the private network")
+        time.sleep(1)
+    raise Problem("the machine did not enter the private network")
+
+
+def settle(name):
+    """Link with T3. Only what is missing."""
+    now = {"address": held(name)["address"]}
     environment = fetch(f"http://{now['address']}:19000/.well-known/t3/environment")["environmentId"]
     # After a long sleep the machine comes back with another address, or as another T3.
     if any(other != name and held(other).get("keep") and (held(other).get("link") or [""])[0] == environment for other in machines()):
@@ -260,11 +269,19 @@ def output(*argv):
 
 
 def packed_profile(profile):
-    """The Git bundle of a profile. The personal one is made from the published revision installed here."""
-    if profile != "personal":
-        path = Path(config()["profiles"]).expanduser() / (profile + ".bundle")
+    """The Git bundle of a profile, from its private repository or from a folder of bundles. The personal one is made from here."""
+    where = config()["profiles"]
+    if profile != "personal" and not where.startswith("https://"):
+        path = Path(where).expanduser() / (profile + ".bundle")
         if not path.is_file():
             raise Problem("no bundle of the profile " + profile)
+        return path
+    if profile != "personal":
+        path, source = here() / (profile + ".bundle"), here() / "profiles" / profile
+        if not source.exists():
+            output("git", "clone", "-q", "--bare", "--branch", "main", where.replace("{}", profile), str(source))
+        output("git", "-C", str(source), "fetch", "-q", "origin", "+main:main")
+        output("git", "-C", str(source), "bundle", "create", "-q", str(path), "main")
         return path
     path = here() / "personal.bundle"
     source = str(Path.home() / ".agents")
@@ -301,16 +318,28 @@ def ports():
     return known
 
 
-PUBLISHER, KEEPER = ".local/bin/fleet-cloud-publish", ".local/state/fleet/cloud-beat"
-UNIT = """[Unit]
-Description=Keep the owner's cloud machines awake
+PUBLISHER, CONTROLLER = ".local/bin/fleet-cloud-publish", ".local/share/fleet/cloud-controller"
+LAUNCHER = """#!/bin/sh
+PATH="$HOME/.local/bin:$HOME/.t3/bin:$PATH" exec python3 -IB -c 'import os, sys
+sys.path.insert(0, os.path.expanduser("~/{0}"))
+from fleet_anthropic import cloud_machines
+sys.exit(cloud_machines.main(sys.argv[1:]))' "$@"
+""".replace("{0}", CONTROLLER)
+SERVICE = """[Unit]
+Description=Keep the owner's cloud machines awake and linked
 [Service]
-ExecStart=/usr/bin/env python3 -IB %h/{0}/beat.py %h/{0}
-Restart=always
-RestartSec=20
+Type=oneshot
+ExecStart=%h/.local/bin/fleet-cloud keep
+TimeoutStartSec=600
+"""
+TIMER = """[Unit]
+Description=Every minute
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=45
 [Install]
-WantedBy=default.target
-""".format(KEEPER)
+WantedBy=timers.target
+"""
 
 
 def at(peer, script, text=None):
@@ -326,7 +355,8 @@ def ssh(name, others):
     """SSH between this machine and every other one, in both directions, and GitHub through the publisher."""
     cfg = config()
     hosts = [[peer, spec["address"], spec["user"]] for peer, spec in cfg["machines"].items()] + [[other, held(other)["address"], "root"] for other in others]
-    want = hashlib.sha256(json.dumps([hosts, cfg["publishers"]]).encode()).hexdigest()
+    local = next(peer for peer, spec in cfg["machines"].items() if not spec.get("ssh"))
+    want = hashlib.sha256(json.dumps([hosts, cfg["publishers"], local]).encode()).hexdigest()
     if held(name).get("ssh") == want:
         return
     key = call(name, "/ssh", {"name": name, "hosts": hosts, "doors": cfg["publishers"]}, timeout=360)["key"]
@@ -393,32 +423,20 @@ def mesh():
         for peer, spec in fixed.items():
             attempt(name, peer, lambda: goes_to(name, peer, [spec["environment"], me[0]], lambda: json.loads(
                 own(peer, "auth", "pairing", "create", "--ttl", "5m", "--label", name, "--json"))["credential"], local[peer]))
-            # This Mac has its own link since the machine was created.
+            # The controller has its own link since the machine was created.
             if spec.get("ssh"):
                 attempt(name, peer, lambda: comes_from(name, peer, me))
         attempt(name, "SSH", lambda: ssh(name, others))
         for other in others:
             attempt(name, other, lambda: goes_to(name, other, [held(other)["link"][0], me[0]], lambda: call(other, "/pair")["credential"], local[other]))
-    beat()
     if failed:
         raise Problem("no link between " + ", ".join(failed))
-
-
-def beat():
-    """The list of what the keeper wakes, when it changed."""
-    keeper = config()["keeper"]
-    text = json.dumps({name: held(name)["session"].rsplit("/", 1)[-1] for name in machines() if held(name).get("keep")})
-    path = here() / "beat.json"
-    if keeper and (not path.exists() or path.read_text() != text):
-        at(keeper, f"umask 077; mkdir -p ~/{KEEPER} && cat > ~/{KEEPER}/sessions.new && mv ~/{KEEPER}/sessions.new ~/{KEEPER}/sessions.json", text)
-        private(path, text)
 
 
 def off(name):
     """Take back every access before letting the session go."""
     doc = held(name)
     save(name, keep=False)
-    beat()
     try:
         call(name, "/leave", {"environments": [there[0] for there in doc.get("goes", {}).values()]})
     except (Problem, OSError, ValueError) as error:
@@ -444,13 +462,10 @@ def gate():
 
 
 def publish():
-    """The program of the machines, in the private repository that they start from, and those of the publishers and the keeper."""
+    """The program of the machines, in the private repository that they start from, and the one of the publishers."""
     for peer in config()["publishers"]:
         at(peer, f"umask 077; mkdir -p ~/.local/bin && cat > ~/{PUBLISHER}.new && chmod 700 ~/{PUBLISHER}.new && mv ~/{PUBLISHER}.new ~/{PUBLISHER}",
            "#!/usr/bin/env python3\n" + Path(__file__).with_name("cloud_publish.py").read_text())
-    if keeper := config()["keeper"]:
-        at(keeper, f"umask 077; mkdir -p ~/{KEEPER} ~/.config/systemd/user && cat > ~/{KEEPER}/beat.py", Path(__file__).with_name("cloud_beat.py").read_text())
-        at(keeper, "cat > ~/.config/systemd/user/fleet-cloud-beat.service && systemctl --user daemon-reload && systemctl --user enable -q fleet-cloud-beat && systemctl --user restart fleet-cloud-beat", UNIT)
     program_file = Path(__file__).with_name("cloud_node.py")
     with tempfile.TemporaryDirectory() as folder:
         def git(*args):
@@ -462,6 +477,21 @@ def publish():
         git("-c", "user.name=Fleet", "-c", "user.email=fleet@example.invalid", "commit", "-qam", "Update from Fleet")
         git("push", "-q")
         print("published " + git("rev-parse", "--short", "HEAD"))
+
+
+def deploy():
+    """This very version in the controller. Its configuration and its secrets are the owner's to put there."""
+    peer = config()["controller"]
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w") as tar:
+        for path in sorted(Path(__file__).parent.glob("cloud_*.py")) + [Path(__file__).with_name("__init__.py")]:
+            tar.add(path, "fleet_anthropic/" + path.name)
+    at(peer, f"umask 077; rm -rf ~/{CONTROLLER}.new && mkdir -p ~/{CONTROLLER}.new ~/.local/bin ~/.config/systemd/user && base64 -d | tar -x -C ~/{CONTROLLER}.new && rm -rf ~/{CONTROLLER} && mv ~/{CONTROLLER}.new ~/{CONTROLLER}",
+       base64.b64encode(packed.getvalue()).decode())
+    for path, text in ((".local/bin/fleet-cloud", LAUNCHER), (".config/systemd/user/fleet-cloud-keep.service", SERVICE), (".config/systemd/user/fleet-cloud-keep.timer", TIMER)):
+        at(peer, f"cat > ~/{path}", text)
+    at(peer, "chmod 700 ~/.local/bin/fleet-cloud && systemctl --user daemon-reload && systemctl --user enable -q --now fleet-cloud-keep.timer")
+    print("installed in " + peer)
 
 
 def account():
@@ -494,7 +524,7 @@ def setup(name, profile):
     cfg = config()
     bundle, owner = packed_profile(profile), account()
     given, active = pools(bundle, profile)
-    doc = json.dumps({"machine": name, "profile": profile, "host": cfg["poolHost"], "pools": given, "agents": active, "github": owner,
+    doc = json.dumps({"machine": name, "profile": profile, "host": cfg["poolHost"], "pools": given, "agents": active, "github": owner, "controller": next(peer for peer, spec in cfg["machines"].items() if not spec.get("ssh")),
                       **({"inventory": json.loads(output(os.environ.get("FLEET_CLI", "fleet"), "inventory", "export", "--json"))["data"]} if profile == "personal" else {})}).encode()
     packed = io.BytesIO()
     with tarfile.open(fileobj=packed, mode="w:gz") as tar:
@@ -523,54 +553,26 @@ def create(name, profile):
     pools(packed_profile(profile), profile)
     begun = time.monotonic()
     (here() / name).mkdir(mode=0o700, exist_ok=True)
-    with Tab("https://claude.ai/code") as tab:
-        url, now = say(tab, "fleet wake", fresh=True)
-        if not re.fullmatch(r"https://claude\.ai/code/session_[A-Za-z0-9]+", url):
-            raise Problem("no session address")
-        save(name, session=url, keep=True, created=int(time.time()))
-        settle(name, tab, now)
+    save(name, session=begin(), keep=True, created=int(time.time()))
+    connect(name)
+    settle(name)
     setup(name, profile)
     mesh()
     save(name, said=int(time.time()))
     log(name, f"ready in {time.monotonic() - begun:.0f} s")
 
 
-def message(name):
-    """`fleet wake` by the command line of Claude Code, with its own login. No browser, and the hook answers as always."""
-    login = Path(config()["login"]).expanduser()
-    if not login.is_dir():
-        raise Problem("no login for the command line")
-    env = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "USER": os.environ.get("USER", ""), "CLAUDE_CONFIG_DIR": str(login)}
-    done = subprocess.run([program("claude", Path.home() / ".local/bin/claude"), "-p", "fleet wake", "--cloud", held(name)["session"].rsplit("/", 1)[-1], "--output-format", "json"],
-                          env=env, cwd=here(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-    try:
-        sent = json.loads(done.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        sent = {"error": done.stderr[-200:]}
-    if sent.get("ok") is not True:
-        raise Problem("command line: " + str(sent.get("error"))[:200])
-
-
-def rouse(name):
-    """Wake it without a browser. False when it does not come back to the private network by itself."""
+def wake(name):
+    """A message, and a new key only when it does not come back to the private network by itself."""
     begun = time.monotonic()
     message(name)
-    while time.monotonic() - begun < 90:
-        if now := answers(name):
-            save(name, boot=now["boot"], said=int(time.time()))
-            log(name, f"awake in {time.monotonic() - begun:.0f} s without a browser")
-            return True
-        time.sleep(2)
-    return False
-
-
-def wake(name):
-    begun, before = time.monotonic(), held(name).get("boot")
-    with Tab(held(name)["session"]) as tab:
-        _, now = say(tab, "fleet wake")
-        settle(name, tab, now)
+    while not answers(name) and time.monotonic() - begun < 60:
+        time.sleep(1)
+    if not answers(name):
+        connect(name)
+    settle(name)
     save(name, said=int(time.time()))
-    log(name, f"awake in {time.monotonic() - begun:.0f} s, " + ("same start" if now["boot"] == before else "new start") + f", started {now['started']}")
+    log(name, f"awake in {time.monotonic() - begun:.0f} s")
 
 
 def machines():
@@ -594,14 +596,9 @@ def keep():
             continue
         if now := answers(name):
             # A session pauses about five minutes after its last message, and what was running stops with it.
-            if time.time() - max(doc.get("said", 0), now.get("heard", 0)) > EVERY + 60 * bool(config()["keeper"]):
+            if time.time() - max(doc.get("said", 0), now.get("heard", 0)) > EVERY:
                 try:
-                    try:
-                        message(name)
-                    except Problem as problem:
-                        log(name, str(problem))
-                        with Tab(doc["session"]) as tab:
-                            say(tab, "fleet wake")
+                    message(name)
                     renew(name)
                     save(name, said=int(time.time()), failures=0)
                 except (Problem, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
@@ -613,13 +610,7 @@ def keep():
         save(name, tried=int(time.time()))
         log(name, "silent, waking")
         try:
-            try:
-                back = rouse(name)
-            except Problem as problem:
-                log(name, str(problem))
-                back = False
-            if not back:
-                wake(name)
+            wake(name)
             save(name, failures=0)
             # It may be back with another address or as a new T3.
             if (held(name).get("link") or None) != doc.get("link"):
@@ -630,6 +621,11 @@ def keep():
 
 
 def run(args):
+    if args == ["deploy"]:
+        return deploy() or 0
+    if args != ["gate"] and (peer := config()["controller"]):
+        alias = config()["machines"][peer]["ssh"]
+        return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, shlex.join([".local/bin/fleet-cloud", *args])], stdin=subprocess.DEVNULL).returncode
     if args == ["list"]:
         for name in machines():
             now, doc = answers(name), held(name)

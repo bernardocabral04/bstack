@@ -294,6 +294,18 @@ for (const name of process.argv.slice(1)) {
 """
 
 
+def renew(bundle, go):
+    """The new revision. A bundle with another history takes the place of a checkout that nobody changed here."""
+    go("git", "fetch", "-q")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=OWN / ".agents", env=clean(), capture_output=True, timeout=30).returncode == 0:
+        return go("git", "merge", "-q", "--ff-only", "origin/main")
+    if go("git", "status", "--porcelain"):
+        raise RuntimeError("the profile was changed in this machine")
+    with tempfile.TemporaryDirectory(dir=OWN) as aside:
+        (OWN / ".agents").rename(Path(aside) / "old")
+        go("git", "clone", "-q", "-b", "main", str(bundle), str(OWN / ".agents"))
+
+
 def profile(folder, doc):
     """The owner's Agent Home, from a Git bundle, installed and checked by its own programs."""
     def go(*argv, **more):
@@ -308,7 +320,7 @@ def profile(folder, doc):
     shutil.copyfile(folder / "fleet", fleet.with_name("fleet.new"))
     fleet.with_name("fleet.new").chmod(0o700)
     os.replace(fleet.with_name("fleet.new"), fleet)
-    command("fleet", FLEET, real=fleet)
+    command("fleet", FLEET, real=fleet, controller=doc["controller"])
     os.replace(shutil.copyfile(folder / "profile.bundle", bundle.with_name("profile.new")), bundle)
     environment = (OWN / ".t3/userdata/environment-id").read_text().strip()
     machine = {"host": socket.gethostname(), "ssh": socket.gethostname(), "environment": environment, "agentHomeProfile": doc["profile"],
@@ -326,7 +338,7 @@ def profile(folder, doc):
         if not (OWN / ".agents").exists():
             go("git", "clone", "-q", "-b", "main", str(bundle), str(OWN / ".agents"))
         else:
-            go("git", "pull", "-q", "--ff-only")
+            renew(bundle, go)
         go("bin/agent-home", "install", "--apply", *doc["agents"])
         go("python3", "-IB", "-c", CATALOG)
         go("node", "--input-type=module", "-e", LAUNCHERS, *doc["agents"])
@@ -335,7 +347,7 @@ def profile(folder, doc):
     if not (OWN / ".agents").exists():
         go("git", "clone", "-q", "-b", "main", str(bundle), str(OWN / ".agents"))
     else:
-        go("git", "pull", "-q", "--ff-only")
+        renew(bundle, go)
     go("bin/profile-sync", "--apply", "--offline")
     said = go("bin/profile-sync", "--check", "--offline").splitlines()[-1]
     return said + ", " + go("python3", "-IB", "-c", PROJECTS).splitlines()[-1]
@@ -441,6 +453,8 @@ import os, shlex, subprocess, sys
 args, real = sys.argv[1:], "{real}"
 own = args[:args.index("--")] if "--" in args else args
 away = args[:1] in (["pool"], ["route"], ["inspect"]) or args[:1] == ["run"] and any(part.split("=")[0] in ("--pool", "--machine") for part in own)
+if args[:1] == ["cloud"]:
+    os.execvp("ssh", ["ssh", "{controller}", shlex.join([".local/bin/fleet-cloud", *args[1:]])])
 if not away:
     os.execv(real, [real, *args])
 if args[0] == "run" and "--home" not in own:

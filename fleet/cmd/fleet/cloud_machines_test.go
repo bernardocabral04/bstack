@@ -8,7 +8,7 @@ import (
 
 func TestCloudMachinesArguments(t *testing.T) {
 	pin := strings.Repeat("a", 64)
-	for _, good := range [][]string{{"list"}, {"mesh"}, {"keep"}, {"gate"}, {"publish"}, {"create", "cloud-1", "work"}, {"wake", "cloud-1"}, {"off", "cloud-1"},
+	for _, good := range [][]string{{"list"}, {"mesh"}, {"keep"}, {"gate"}, {"publish"}, {"deploy"}, {"create", "cloud-1", "work"}, {"wake", "cloud-1"}, {"off", "cloud-1"},
 		{"setup", "cloud-1"}, {"setup", "cloud-1", "work"}, {"list", "--manifest-sha256", pin}} {
 		if _, _, ok := cloudMachinesArgs(good); !ok {
 			t.Fatal(good)

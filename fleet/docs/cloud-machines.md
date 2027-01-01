@@ -12,7 +12,7 @@ fleet cloud mesh                    # liga cada máquina a todas as outras
 fleet cloud off cloud-1             # retira os acessos e deixa de a manter
 ```
 
-Criar uma máquina demorou 53 segundos com um perfil de trabalho e 70 com o perfil completo, em 31 de dezembro de 2026.
+Criar uma máquina demorou entre 53 e 76 segundos, conforme o perfil, em 31 de dezembro de 2026 e 1 de janeiro de 2027. Não precisa de browser. Dentro de uma máquina da cloud, `fleet cloud` funciona da mesma forma.
 
 Dentro de uma máquina da cloud, os grupos do Fleet correm comandos nas outras.
 
@@ -30,16 +30,18 @@ O pedido vai por SSH à primeira máquina de `publishers` que responder. É ela 
 4. O perfil chega pela rede privada, num pacote Git. Os pools são os que o perfil declara em `config/cpa.json`, e os agentes os que estão em `config.json`.
 5. O T3 e os agentes têm uma pasta pessoal própria e um ambiente limpo. Não usam a conta da sessão alojada.
 
-Uma sessão adormece poucos minutos depois da última mensagem. Os ficheiros ficam, os processos param. `fleet cloud keep` envia uma mensagem antes disso e acorda as que deixaram de responder. Usa a linha de comandos do Claude Code, com o login da pasta indicada em `login`, e recorre ao browser só se a máquina não voltar sozinha. Agenda-o uma vez por minuto. Com `keeper` definido, as mensagens saem dessa máquina, que deve estar sempre ligada, e `keep` fica como reserva. Essa máquina precisa de um login próprio em `~/.local/state/fleet/cloud-beat/login`.
+Uma só máquina do dono, a indicada em `controller`, abre as sessões, guarda o estado e as chaves e corre `keep` uma vez por minuto. Nas outras, `fleet cloud` pede-lhe tudo por SSH. Convém que esteja sempre ligada.
+
+Uma sessão adormece poucos minutos depois da última mensagem. Os ficheiros ficam, os processos param. `keep` envia uma mensagem antes disso e acorda as que deixaram de responder. As sessões são abertas e acordadas pela linha de comandos do Claude Code, com um login próprio.
 
 ## Preparar
 
 - **Configuração.** Copia o [exemplo](../examples/cloud.json) para `~/.config/fleet/cloud.json`, com modo `0600`. As chaves ficam em ficheiros à parte, também `0600`.
 - **Repositório.** Cria um repositório privado com o nome indicado, um `.claude/settings.json` que chame `python3 -I "$CLAUDE_PROJECT_DIR/node.py" hook` em `SessionStart` e `UserPromptSubmit`, e corre `fleet cloud publish`.
-- **Ambiente alojado.** Cria-o com o nome indicado e autoriza `*.tailscale.com` e os gestores de pacotes.
-- **Rede.** Declara a etiqueta e uma credencial OAuth só com escrita de `auth_keys`. Abre as portas 19000 e 22 das máquinas da cloud, a porta do controlador (18881) a partir da máquina que corre o Fleet, os pools e as portas 3775 e 22 das outras máquinas. As máquinas da cloud usam o SSH do Tailscale, que precisa de uma regra própria.
-- **Login.** Corre `CLAUDE_CONFIG_DIR=PASTA claude auth login` com a conta que abre as sessões.
-- **Publicação.** `fleet cloud publish` instala também o programa que recebe os pushes nas máquinas de `publishers` e o serviço que mantém as sessões acordadas na de `keeper`. As primeiras precisam de `git` e de `gh` com sessão iniciada.
+- **Ambiente alojado.** Cria-o em claude.ai/code, autoriza `*.tailscale.com` e os gestores de pacotes, e indica o seu ID em `environmentId`. `/remote-env` mostra-o na linha de comandos.
+- **Rede.** Declara a etiqueta e uma credencial OAuth só com escrita de `auth_keys`. Abre as portas 19000 e 22 das máquinas da cloud, a porta 18881 a partir do controlador, os pools e as portas 3775 e 22 das outras máquinas. As máquinas da cloud usam o SSH do Tailscale, que precisa de uma regra própria.
+- **Controlador.** Na máquina indicada em `controller`, põe um `cloud.json` com `controller` vazio, a mesma lista de máquinas vista a partir dela (sem `ssh` na própria), as chaves dos pools, a credencial da rede e o executável Linux do Fleet. Corre lá `CLAUDE_CONFIG_DIR=PASTA claude auth login`, com a conta que abre as sessões. Precisa de `git`, de `gh` com sessão iniciada, do T3, do Tailscale e de SSH para as outras.
+- **Instalar.** `fleet cloud deploy` instala lá o controlador e o agendamento. `fleet cloud publish` envia o programa das máquinas e o que recebe os pushes em `publishers`.
 - **Porta do T3.** O T3 escuta só em loopback. `fleet cloud gate` abre-o nesta máquina a quem tenha a etiqueta. Nas outras corre [cloud_gate.py](../adapters/anthropic/fleet_anthropic/cloud_gate.py) com o endereço, a porta e a etiqueta.
 
 ## Limites

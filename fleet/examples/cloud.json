@@ -1,13 +1,12 @@
 {
   "version": 1,
   "repository": "fleet-cloud-node",
-  "environment": "Fleet Cloud",
-  "container": "default-work",
+  "environmentId": "env_ID_DO_AMBIENTE",
   "tag": "tag:fleet-cloud",
   "networkSecret": "~/.config/fleet/tailscale-oauth",
   "poolHost": "100.64.0.9",
   "keys": "~/.config/fleet/pool-keys",
-  "profiles": "~/.local/state/profiles",
+  "profiles": "https://github.com/DONO/perfil-{}.git",
   "fleet": "~/.local/share/fleet/fleet-linux-amd64",
   "gate": ["100.64.0.1", 3775],
   "machines": {
@@ -15,6 +14,6 @@
     "server": {"ssh": "server", "address": "100.64.0.2", "port": 3775, "environment": "ID_DO_AMBIENTE_T3", "user": "me"}
   },
   "publishers": ["server", "laptop"],
-  "keeper": "server",
+  "controller": "server",
   "login": "~/.config/fleet/claude-cloud"
 }

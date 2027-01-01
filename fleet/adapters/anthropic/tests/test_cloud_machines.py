@@ -16,11 +16,11 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401
-from fleet_anthropic import cloud_beat as beat, cloud_gate as gate, cloud_machines as cloud
+from fleet_anthropic import cloud_gate as gate, cloud_machines as cloud
 
-CONFIG = {"version": 1, "repository": "nodes", "environment": "Cloud", "container": "work", "tag": "tag:cloud", "networkSecret": "/nope", "poolHost": "100.64.0.9",
+CONFIG = {"version": 1, "repository": "nodes", "environmentId": "env_0123456789", "tag": "tag:cloud", "networkSecret": "/nope", "poolHost": "100.64.0.9",
           "keys": "", "profiles": "", "fleet": "", "gate": ["127.0.0.1", 1],
-          "publishers": ["box"], "keeper": "box", "login": "",
+          "publishers": ["box"], "controller": "", "login": "",
           "machines": {"desk": {"user": "me", "address": "100.64.0.1", "port": 3775, "environment": "env-desk"},
                        "box": {"user": "me", "ssh": "box", "address": "100.64.0.2", "port": 3775, "environment": "env-box"}}}
 
@@ -52,7 +52,7 @@ class Home(unittest.TestCase):
 class Controller(Home):
     def test_configuration_is_private_and_exact(self):
         self.assertEqual(cloud.config()["tag"], "tag:cloud")
-        for change in ({"tag": "tag:x y"}, {"poolHost": "pool"}, {"extra": 1}, {"environment": 'a"b'}):
+        for change in ({"tag": "tag:x y"}, {"poolHost": "pool"}, {"extra": 1}, {"environmentId": "x"}):
             self.write(self.home / cloud.CONFIG, json.dumps({**CONFIG, **change}))
             self.assertRaises(cloud.Problem, cloud.config)
         self.write(self.home / cloud.CONFIG, json.dumps(CONFIG), 0o644)
@@ -93,53 +93,68 @@ class Controller(Home):
         cloud.save("cloud-2", said=0)
         cloud.save("cloud-4", keep=False)
         self.patch(mock.patch.object(cloud, "answers", side_effect=lambda name: None if name == "cloud-3" else {"heard": 0}))
-        self.patch(mock.patch.object(cloud, "Tab"))
         self.patch(mock.patch.object(cloud, "renew"))
         say = self.patch(mock.patch.object(cloud, "message"))
-        page = self.patch(mock.patch.object(cloud, "say", return_value=("", {})))
-        rouse = self.patch(mock.patch.object(cloud, "rouse", return_value=False))
         wake = self.patch(mock.patch.object(cloud, "wake", side_effect=cloud.Problem("no")))
         cloud.keep()
-        self.assertEqual((say.call_count, [call.args for call in wake.call_args_list]), (1, [("cloud-3",)]))
+        self.assertEqual((say.call_args_list, wake.call_args_list), ([mock.call("cloud-2")], [mock.call("cloud-3")]))
         self.assertGreater(cloud.held("cloud-2")["said"], 0)
         cloud.keep()
-        page.assert_not_called()
-        # The browser is only for a machine that does not come back by itself. A failure waits before the next try.
-        rouse.assert_called_once_with("cloud-3")
+        # A failure waits before the next try.
         self.assertEqual((say.call_count, wake.call_count, cloud.held("cloud-3")["failures"]), (1, 1, 1))
 
-    def test_command_line_wakes_without_a_browser(self):
-        self.machine("cloud-1")
+    def command(self, text):
+        """A `claude` made for the test, with its login."""
         login = self.home / "login"
         login.mkdir()
         self.write(self.home / cloud.CONFIG, json.dumps({**CONFIG, "login": str(login)}))
-        self.patch(mock.patch.object(cloud, "program", return_value="claude"))
-        run = self.patch(mock.patch.object(cloud.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"ok":true}\n', "")))
-        self.patch(mock.patch.object(cloud, "answers", side_effect=[None, {"boot": "new"}]))
-        self.patch(mock.patch.object(cloud.time, "sleep"))
+        return self.write(self.home / ".local/bin/claude", "#!/bin/sh\n" + text, 0o755)
+
+    def test_message_goes_by_stdin_with_its_own_login(self):
+        self.machine("cloud-1")
+        self.command('echo "$@" > $HOME/args; cat > $HOME/stdin; env > $HOME/env; echo \'{"ok":true}\'\n')
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "other"}):
-            self.assertTrue(cloud.rouse("cloud-1"))
-        self.assertEqual(run.call_args[0][0][1:5], ["-p", "fleet wake", "--cloud", "session_x"])
-        self.assertEqual((run.call_args[1]["env"]["CLAUDE_CONFIG_DIR"], "ANTHROPIC_API_KEY" in run.call_args[1]["env"]), (str(login), False))
-        self.assertEqual(cloud.held("cloud-1")["boot"], "new")
-        run.return_value = subprocess.CompletedProcess([], 1, '{"ok":false,"error":"archived"}\n', "")
-        with self.assertRaisesRegex(cloud.Problem, "archived"):
+            cloud.message("cloud-1", "fleet join cloud-1 tskey-auth-SECRET")
+        self.assertEqual((self.home / "args").read_text(), "-p --cloud session_x --output-format json\n")
+        self.assertEqual((self.home / "stdin").read_text(), "fleet join cloud-1 tskey-auth-SECRET")
+        self.assertIn(f"CLAUDE_CONFIG_DIR={self.home}/login", (self.home / "env").read_text())
+        self.assertNotIn("ANTHROPIC_API_KEY", (self.home / "env").read_text())
+        self.write(self.home / ".local/bin/claude", """#!/bin/sh\necho '{"ok":false,"error":"bad tskey-auth-SECRET"}'\n""", 0o755)
+        with self.assertRaisesRegex(cloud.Problem, "bad KEY"):
             cloud.message("cloud-1")
 
-    def test_page_program_never_leaves_a_session_open(self):
-        self.patch(mock.patch.object(cloud, "program", return_value="ardia"))
-        calls = []
+    def test_session_opens_without_running_the_repository_here(self):
+        self.command("""pwd > $HOME/where; echo "$@" > $HOME/args; printf 'Yes,\\033[1CI trust\\033[1Cthis folder\\n'; stty raw; dd bs=1 count=4 2>/dev/null | od -An -c > $HOME/keys
+echo 'View: https://claude.ai/code/session_0123456789abc?from=cli'; sleep 30\n""")
+        made = []
+        self.patch(mock.patch.object(cloud, "output", side_effect=lambda *args: made.append(args) or ((Path(args[-1]) / ".git").mkdir(parents=True) if "clone" in args else None) or "me"))
+        self.assertEqual(cloud.begin(), "https://claude.ai/code/session_0123456789abc")
+        self.assertIn("--no-checkout", next(args for args in made if "clone" in args))
+        self.assertIn('"defaultEnvironmentId": "env_0123456789"', (self.home / "args").read_text())
+        self.assertEqual((self.home / "where").read_text().strip(), str(cloud.here() / "checkout"))
+        self.assertEqual((self.home / "keys").read_text().split(), ["033", "[", "B", "\\r"])
+        self.write(self.home / ".local/bin/claude", "#!/bin/sh\necho 'no quota left'\n", 0o755)
+        with self.assertRaisesRegex(cloud.Problem, "no quota left"):
+            cloud.begin()
 
-        def run(argv, **_):
-            calls.append(argv[1:])
-            if "script" in argv:
-                return subprocess.CompletedProcess(argv, 1, "", "tskey-auth-secret failed")
-            return subprocess.CompletedProcess(argv, 0, "tabs:\n  - tab-abc1\n", "")
-        self.patch(mock.patch.object(cloud.subprocess, "run", side_effect=run))
-        with self.assertRaisesRegex(cloud.Problem, "^KEY failed$"), cloud.Tab("https://claude.ai/code") as tab:
-            tab.run("return {}")
-        self.assertEqual([call[:4] for call in calls[1:3]], [["--session", "fleet-tab-abc1", "browse", "script"], ["--session", "fleet-tab-abc1", "browse", "close"]])
-        self.assertIn("tab.close", calls[3][-1])
+    def test_machine_enters_with_a_new_address(self):
+        self.machine("cloud-1")
+        self.patch(mock.patch.object(cloud, "join_text", return_value="join"))
+        say = self.patch(mock.patch.object(cloud, "message"))
+        self.patch(mock.patch.object(cloud, "addresses", side_effect=[{"100.64.9.1"}, {"100.64.9.1", "100.64.9.2"}]))
+        self.patch(mock.patch.object(cloud, "answers", return_value={"t3": True}))
+        cloud.connect("cloud-1")
+        say.assert_called_once_with("cloud-1", "join")
+        self.assertEqual(cloud.held("cloud-1")["address"], "100.64.9.2")
+
+    def test_everything_but_the_door_runs_in_the_controller(self):
+        self.write(self.home / cloud.CONFIG, json.dumps({**CONFIG, "controller": "box"}))
+        run = self.patch(mock.patch.object(cloud.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)))
+        self.assertEqual(cloud.main(["create", "cloud-1", "work"]), 3)
+        self.assertEqual(run.call_args[0][0][-2:], ["box", ".local/bin/fleet-cloud create cloud-1 work"])
+        gate_ = self.patch(mock.patch.object(cloud, "gate", return_value=0))
+        cloud.main(["gate"])
+        gate_.assert_called_once_with()
 
     def test_mesh_links_everything_once_and_survives_one_failure(self):
         self.machine("cloud-1"), self.machine("cloud-2")
@@ -167,9 +182,8 @@ class Controller(Home):
         cloud.mesh()
         self.assertEqual({path for _, path in calls}, {"/peers"})
         # Each key is written once in each machine of the owner, for the private network only.
-        self.assertEqual(at.call_count, 5)
-        self.assertTrue(all(call.args[2].startswith('from="100.64.0.0/10" ssh-ed25519 ') for call in at.call_args_list[:4]))
-        self.assertEqual(json.loads(at.call_args[0][2]), {"cloud-1": "session_x", "cloud-2": "session_x"})
+        self.assertEqual(at.call_count, 4)
+        self.assertTrue(all(call.args[2].startswith('from="100.64.0.0/10" ssh-ed25519 ') for call in at.call_args_list))
 
     def test_off_takes_back_every_access(self):
         self.machine("cloud-1", goes={"desk": ["env-desk", "env-cloud-1"]}, comes={"box": ["env-cloud-1", "cloud-1.net"]})
@@ -179,7 +193,7 @@ class Controller(Home):
         call.assert_called_once_with("cloud-1", "/leave", {"environments": ["env-desk"]})
         own.assert_called_once_with("box", "environment", "unlink", "env-cloud-1")
         t3.assert_called_once_with("unlink", "env-cloud-1")
-        self.assertEqual(json.loads(at.call_args_list[0][0][2]), {"cloud-2": "session_x"})
+        at.assert_not_called()
         self.assertEqual((cloud.held("cloud-1")["keep"], cloud.held("cloud-2")["goes"]), (False, {}))
 
     def test_two_machines_never_share_an_identity(self):
@@ -187,7 +201,7 @@ class Controller(Home):
         self.patch(mock.patch.object(cloud, "answers", return_value={"t3": True}))
         self.patch(mock.patch.object(cloud, "fetch", return_value={"environmentId": "env-cloud-1"}))
         with self.assertRaisesRegex(cloud.Problem, "same T3 identity"):
-            cloud.settle("cloud-2", None, {"network": "Running", "name": "cloud-2", "address": "100.64.1.2", "boot": "b"})
+            cloud.settle("cloud-2")
 
     def test_new_github_key_is_sent_once(self):
         self.machine("cloud-1", github=hashlib.sha256(b"old").hexdigest())
@@ -254,6 +268,30 @@ class Node(Home):
         self.assertIn("127.0.0.1:8318/v1", doc["providerInstances"]["codex-work"]["config"]["launchArgs"])
         self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
 
+    def test_profile_follows_its_bundle_even_with_another_history(self):
+        def bundle(*texts):
+            repo = Path(tempfile.mkdtemp(dir=self.home))
+            run = lambda *args: subprocess.run(["git", "-C", repo, "-c", "user.name=x", "-c", "user.email=x@example.invalid", *args], check=True, capture_output=True)
+            run("init", "-q", "-b", "main")
+            for text in texts:
+                (repo / "a").write_text(text)
+                run("add", "-A"), run("commit", "-qm", text)
+            run("bundle", "create", "-q", self.home / "b", "main")
+
+        def go(*args):
+            return subprocess.run(args, cwd=agents if agents.is_dir() else self.home, check=True, capture_output=True, text=True).stdout.strip()
+        agents = self.home / "agent/.agents"
+        bundle("one")
+        go("git", "clone", "-q", "-b", "main", str(self.home / "b"), str(agents))
+        bundle("other", "history")
+        self.node.renew(self.home / "b", go)
+        self.assertEqual((agents / "a").read_text(), "history")
+        (agents / "a").write_text("mine")
+        bundle("third")
+        with self.assertRaisesRegex(RuntimeError, "changed in this machine"):
+            self.node.renew(self.home / "b", go)
+        self.assertEqual((agents / "a").read_text(), "mine")
+
     def test_requests_need_the_token(self):
         self.write(self.home / ".fleet-node/node.json", json.dumps({"name": "cloud-1", "token": hashlib.sha256(b"right").hexdigest()}))
         self.patch(mock.patch.object(self.node, "status", return_value={"name": "cloud-1"}))
@@ -289,11 +327,11 @@ class Publish(Node):
         publish = Path(cloud.__file__).with_name("cloud_publish.py")
         self.write(self.home / "bin/fleet-cloud-publish", f'#!/bin/sh\nHOME={self.home}/server exec {sys.executable} {publish} "$@"\n', 0o755)
         # The other machine has its own home and programs.
-        self.write(self.home / "bin/ssh", f'#!/bin/sh\n[ "$1" = -n ] && shift\n[ "$1" = gone ] && exit 255\nshift\nexec env -i HOME="{self.home}/server" PATH="{self.home}/bin:{os.environ["PATH"]}" sh -c "$*"\n', 0o755)
+        self.write(self.home / "bin/ssh", f'#!/bin/sh\n[ "$1" = -n ] && shift\n[ "$1" = gone ] && exit 255\nshift\ncd "{self.home}/server"; exec env -i HOME="{self.home}/server" PATH="{self.home}/bin:{os.environ["PATH"]}" sh -c "$*"\n', 0o755)
         self.write(self.home / "bin/gh-real", '#!/bin/sh\necho local "$@"\n', 0o755)
         self.write(self.home / "server/.local/bin/gh", '#!/bin/sh\necho "$GH_REPO" "$@"\n', 0o755)
         for name, text in {"git-remote-fleet": self.node.REMOTE, "gh": self.node.GH, "fleet-cloud-door": self.node.DOOR, "fleet": self.node.FLEET}.items():
-            text = text.replace("{doors}", "gone box").replace("{real}", str(self.home / "bin/gh-real"))
+            text = text.replace("{doors}", "gone box").replace("{controller}", "box").replace("{real}", str(self.home / "bin/gh-real"))
             self.write(self.home / "agent/.local/bin" / name, text, 0o755)
         github = f'[url "file://{self.home}/github/"]\n insteadOf = https://github.com/\n'
         self.write(self.home / "server/.gitconfig", github)
@@ -360,6 +398,8 @@ class Publish(Node):
             return done.stdout.strip() or done.returncode
         self.assertEqual(fleet("run", "--pool", "local", "--home", "--", "echo", "a b", "$HOME"), "there run --pool local --home -- echo a b $HOME")
         self.assertEqual(fleet("pool", "list"), "there pool list")
+        self.write(self.home / "server/.local/bin/fleet-cloud", '#!/bin/sh\necho controller "$@"\n', 0o755)
+        self.assertEqual(fleet("cloud", "create", "cloud-9", "work"), "controller create cloud-9 work")
         self.assertEqual(fleet("inventory", "status"), "local inventory status")
         self.assertEqual(fleet("run", "--", "echo", "--pool"), "local run -- echo --pool")
         self.assertEqual(fleet("run", "--pool", "local", "--", "ls"), 1)
@@ -369,24 +409,6 @@ class Publish(Node):
             done = subprocess.run([self.home / "bin/fleet-cloud-publish", "receive", name], env=self.env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(done.returncode, 0, name)
         self.assertFalse((self.home / "server/.local/share").exists())
-
-
-class Beat(unittest.TestCase):
-    def test_speaks_in_time_and_slows_down_with_failures(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(beat, "send") as send, mock.patch("builtins.print"):
-            folder, state = Path(folder), {}
-            beat.turn(folder, state, 0)
-            (folder / "sessions.json").write_text('{"a": "session_a", "b": "session_b"}')
-            send.side_effect = lambda _, session: "archived" if session == "session_b" else None
-            for now in range(0, 3600, 10):
-                beat.turn(folder, state, now)
-            sent = [call.args[1] for call in send.call_args_list]
-            self.assertEqual(sent.count("session_a"), 24)
-            self.assertLess(sent.count("session_b"), 9)
-            (folder / "sessions.json").write_text("{}")
-            send.reset_mock()
-            beat.turn(folder, state, 9999)
-            send.assert_not_called()
 
 
 class Gate(unittest.IsolatedAsyncioTestCase):
